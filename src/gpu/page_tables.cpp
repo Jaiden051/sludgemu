@@ -2407,6 +2407,10 @@ struct Upload {
     u32 run_count;
     u32 staged_bytes; // bytes staged in g_pt.staging for this unit
     u16 upload_mask;  // 4 KiB sub-pages safe to upload (excludes already-taken GPU-written sub-pages)
+    // A whole page of physical memory whose chunk the GPU reaches in place (gpu_window_open_frame): the
+    // copy into the tile reads the chunk's buffer, and nothing is staged.
+    ID3D12Resource* window;
+    u64 window_offset;
 };
 
 struct WorkCandidate {
@@ -2610,11 +2614,23 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
     s_runs.count = 0;
     for (u32 i = 0; i < s_uploads.count; i++) {
         Upload& up = s_uploads.items[i];
+        up.window = nullptr;
         if (!up.host) {
             up.staged_bytes = 0;
             continue;
         }
         if (!up.changed && up.upload_mask == 0xFFFFu) {
+            // The GPU copies the page from title memory itself where it can. It reads the page when the
+            // copy runs, which may be after writes that follow this flush: those ended the page's watch,
+            // so the page goes up again before any work submitted after them, and work submitted before
+            // them reads memory the title was still writing on console too.
+            GpuAddress w;
+            if ((up.key & FRAME_KEY) && gpu_window_open_frame((void*)up.host, &w) && w.available >= GPU_TILE_SIZE) {
+                up.window = w.buffer;
+                up.window_offset = w.offset;
+                up.staged_bytes = 0;
+                continue;
+            }
             up.staged_bytes = GPU_TILE_SIZE;
             bytes += GPU_TILE_SIZE;
             continue;
@@ -2705,18 +2721,46 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
     bool recorded = false;
     bool used_wc = false;
     ID3D12Resource* run_pool = nullptr;
+    ID3D12Resource* run_from = nullptr; // the staging ring, or a chunk's buffer
     u64 run_dst = 0, run_src = 0, run_bytes = 0;
     auto flush_whole_run = [&]() {
         if (run_bytes) {
-            list->CopyBufferRegion(run_pool, run_dst, g_pt.staging.buffer, run_src, run_bytes);
+            list->CopyBufferRegion(run_pool, run_dst, run_from, run_src, run_bytes);
             run_pool = nullptr;
             run_bytes = 0;
         }
+    };
+    // One more whole page from `from` at `src`, joined to the run before it where both ends continue it.
+    auto add_whole_page = [&](const Upload& up, ID3D12Resource* pool, u64 dst, ID3D12Resource* from, u64 src) {
+        if (run_bytes && run_pool == pool && run_from == from && run_dst + run_bytes == dst &&
+            run_src + run_bytes == src) {
+            run_bytes += GPU_TILE_SIZE;
+        } else {
+            flush_whole_run();
+            run_pool = pool;
+            run_from = from;
+            run_dst = dst;
+            run_src = src;
+            run_bytes = GPU_TILE_SIZE;
+        }
+        g_pt.counters.whole_pages++;
+        u32 up_route = (up.u->flags & UNIT_ROUTE_MASK) >> UNIT_ROUTE_SHIFT;
+        if (up.key & FRAME_KEY)
+            g_pt.counters.whole_frame++;
+        if (up.u->flags & UNIT_GPU_LOCAL)
+            g_pt.counters.whole_gpu_local++;
+        g_pt.counters.whole_by_route[up_route]++;
+        hot_note(g_pt.hot_up, up.u->va, up.key, up_route, 0);
+        recorded = true;
     };
     for (u32 i = start; i < end; i++) {
         const Upload& up = s_uploads.items[i];
         u64 dst = 0;
         ID3D12Resource* pool = pool_tile(up.tile, &dst);
+        if (up.window && list) {
+            add_whole_page(up, pool, dst, up.window, up.window_offset);
+            continue;
+        }
         if (up.host && staged && (up.changed || up.upload_mask != 0xFFFFu)) {
             flush_whole_run();
             // The staged dwords are the snapshot's from now on: read once, so both hold the same values.
@@ -2757,26 +2801,8 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
         if (up.host && staged) {
             mem_copy_wc_nofence(g_pt.staging.mapped + at, up.host, GPU_TILE_SIZE);
             used_wc = true;
-            if (run_bytes && run_pool == pool && run_dst + run_bytes == dst && run_src + run_bytes == at) {
-                run_bytes += GPU_TILE_SIZE;
-            } else {
-                flush_whole_run();
-                run_pool = pool;
-                run_dst = dst;
-                run_src = at;
-                run_bytes = GPU_TILE_SIZE;
-            }
+            add_whole_page(up, pool, dst, g_pt.staging.buffer, at);
             at += GPU_TILE_SIZE;
-            g_pt.counters.whole_pages++;
-            Unit* up_u = up.u;
-            u32 up_route = (up_u->flags & UNIT_ROUTE_MASK) >> UNIT_ROUTE_SHIFT;
-            if (up.key & FRAME_KEY)
-                g_pt.counters.whole_frame++;
-            if (up_u->flags & UNIT_GPU_LOCAL)
-                g_pt.counters.whole_gpu_local++;
-            g_pt.counters.whole_by_route[up_route]++;
-            hot_note(g_pt.hot_up, up_u->va, up.key, up_route, 0);
-            recorded = true;
             continue;
         }
         flush_whole_run();
