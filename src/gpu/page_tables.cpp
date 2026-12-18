@@ -2761,6 +2761,11 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
             add_whole_page(up, pool, dst, up.window, up.window_offset);
             continue;
         }
+        // Title memory holds what the unit's snapshot does: nothing goes up, and the unit is done. Without
+        // this, a slice with nothing staged sent the unit down the "uploaded later" path below, which gave
+        // the pages just taken back to the CPU and listed the unit again at every flush.
+        if (up.changed && !up.run_count)
+            continue;
         if (up.host && staged && (up.changed || up.upload_mask != 0xFFFFu)) {
             flush_whole_run();
             // The staged dwords are the snapshot's from now on: read once, so both hold the same values.
