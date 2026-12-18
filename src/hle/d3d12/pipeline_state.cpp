@@ -1710,6 +1710,13 @@ static void compute_ahead_done(const ConsolePipelineState* pso);
 // worker when memory is tight, starving fast shader translations and cached pipeline loads in g_requested
 // (including dispatches waiting in shader_program_wait). They run on a dedicated pool instead, keeping two
 // threads reserved for urgent compiles so background builds never starve draws or dispatches either.
+//
+// Ahead builds are ranked by when the pipeline book first recorded their recipe: the graphics pipelines
+// the title drew with first are built first, in AHEAD_BANDS bands over the book's recipe order (FIFO
+// within a band), so a fixed number of queues serves the whole order without a quadratic insert. Compute
+// ahead builds stay FIFO and alternate with the ranked ones, so neither kind waits for the other to drain.
+#define AHEAD_BANDS 8
+
 struct ColdCompileJob {
     ColdCompileJob* next;
     ConsolePipelineState* pso; // referenced for the job
@@ -1728,8 +1735,11 @@ static struct {
     ColdCompileJob* held_tail;
     ColdCompileJob* urgent_head;
     ColdCompileJob* urgent_tail;
-    ColdCompileJob* ahead_head;
+    ColdCompileJob* ahead_head; // the FIFO lane
     ColdCompileJob* ahead_tail;
+    ColdCompileJob* ahead_band_head[AHEAD_BANDS]; // the ranked graphics lanes, in band order
+    ColdCompileJob* ahead_band_tail[AHEAD_BANDS];
+    bool ahead_ranked_next; // ranked turn: ranked and FIFO lanes alternate when both are pending
     u32 ahead_active;
     u32 max_ahead;
     bool started;
@@ -1771,6 +1781,44 @@ static ColdCompileJob* cold_unlink_variant(ColdCompileJob** head, ColdCompileJob
         return cur;
     }
     return nullptr;
+}
+
+// Whether an ahead build is queued (the caller holds the lock).
+static bool cold_ahead_pending() {
+    if (g_cold.ahead_head)
+        return true;
+    for (u32 i = 0; i < AHEAD_BANDS; i++)
+        if (g_cold.ahead_band_head[i])
+            return true;
+    return false;
+}
+
+// The next ahead build (the caller holds the lock): the lowest band with one queued, else the FIFO lane,
+// alternating the two kinds when both have one.
+static ColdCompileJob* cold_ahead_pop() {
+    u32 band = 0;
+    while (band < AHEAD_BANDS && !g_cold.ahead_band_head[band])
+        band++;
+    bool ranked = band < AHEAD_BANDS;
+    if (ranked && g_cold.ahead_head)
+        ranked = g_cold.ahead_ranked_next; // both lanes pending: alternate
+    if (ranked) {
+        g_cold.ahead_ranked_next = false;
+        return cold_pop(&g_cold.ahead_band_head[band], &g_cold.ahead_band_tail[band]);
+    }
+    if (g_cold.ahead_head) {
+        g_cold.ahead_ranked_next = true;
+        return cold_pop(&g_cold.ahead_head, &g_cold.ahead_tail);
+    }
+    return nullptr;
+}
+
+// Unlinks a variant's ahead build from wherever it is queued (the caller holds the lock).
+static ColdCompileJob* cold_unlink_ahead(const PipelineVariant* v) {
+    ColdCompileJob* cur = cold_unlink_variant(&g_cold.ahead_head, &g_cold.ahead_tail, v);
+    for (u32 i = 0; i < AHEAD_BANDS && !cur; i++)
+        cur = cold_unlink_variant(&g_cold.ahead_band_head[i], &g_cold.ahead_band_tail[i], v);
+    return cur;
 }
 
 static void run_cold_job_claimed(ColdCompileJob* job) {
@@ -1831,18 +1879,18 @@ static DWORD WINAPI cold_worker_main(void*) {
                 is_ahead = false;
                 break;
             }
-            if (g_cold.ahead_head && g_cold.ahead_active < g_cold.max_ahead &&
+            if (cold_ahead_pending() && g_cold.ahead_active < g_cold.max_ahead &&
                 !shader_translation_stall_active()) {
-                job = cold_pop(&g_cold.ahead_head, &g_cold.ahead_tail);
+                job = cold_ahead_pop();
                 g_cold.ahead_active++;
                 is_ahead = true;
                 break;
             }
-            DWORD wait_ms = (g_cold.ahead_head && g_cold.ahead_active < g_cold.max_ahead) ? 250 : INFINITE;
+            DWORD wait_ms = (cold_ahead_pending() && g_cold.ahead_active < g_cold.max_ahead) ? 250 : INFINITE;
             SleepConditionVariableSRW(&g_cold.ready, &g_cold.lock, wait_ms, 0);
         }
         bool more = g_cold.held_head != nullptr || g_cold.urgent_head != nullptr ||
-                    (g_cold.ahead_head != nullptr && g_cold.ahead_active < g_cold.max_ahead &&
+                    (cold_ahead_pending() && g_cold.ahead_active < g_cold.max_ahead &&
                      !shader_translation_stall_active());
         ReleaseSRWLockExclusive(&g_cold.lock);
         if (more)
@@ -1853,7 +1901,7 @@ static DWORD WINAPI cold_worker_main(void*) {
         if (is_ahead) {
             AcquireSRWLockExclusive(&g_cold.lock);
             g_cold.ahead_active--;
-            bool wake = g_cold.ahead_head != nullptr && g_cold.ahead_active < g_cold.max_ahead &&
+            bool wake = cold_ahead_pending() && g_cold.ahead_active < g_cold.max_ahead &&
                         !shader_translation_stall_active();
             ReleaseSRWLockExclusive(&g_cold.lock);
             if (wake)
@@ -1902,14 +1950,14 @@ static void cold_compile_promote(const ConsolePipelineState* pso, const Pipeline
     if (is_held) {
         ColdCompileJob* cur = cold_unlink_variant(&g_cold.urgent_head, &g_cold.urgent_tail, v);
         if (!cur)
-            cur = cold_unlink_variant(&g_cold.ahead_head, &g_cold.ahead_tail, v);
+            cur = cold_unlink_ahead(v);
         if (cur) {
             cur->urgent = true;
             cold_push(&g_cold.held_head, &g_cold.held_tail, cur);
             promoted = true;
         }
     } else {
-        ColdCompileJob* cur = cold_unlink_variant(&g_cold.ahead_head, &g_cold.ahead_tail, v);
+        ColdCompileJob* cur = cold_unlink_ahead(v);
         if (cur) {
             cur->urgent = true;
             if (!is_small_urgent_graphics(pso, true) || !gpu_job_queue(run_cold_job, cur)) {
@@ -1921,6 +1969,16 @@ static void cold_compile_promote(const ConsolePipelineState* pso, const Pipeline
     ReleaseSRWLockExclusive(&g_cold.lock);
     if (promoted)
         WakeConditionVariable(&g_cold.ready);
+}
+
+// Rank graphics only. Unknown recipes go last; the separate FIFO is for compute alone.
+// Don't nest the book and driver queue locks or keep a recipe pointer past the shared hold.
+static u32 cold_ahead_band(u64 identity, u64 key) {
+    const PipelineBook* book = pipeline_book_hold();
+    const BookRecipe* r = book_find_recipe(book, identity, key);
+    u32 band = r ? (u32)(r - book->recipes.data) * AHEAD_BANDS / book->recipes.count : AHEAD_BANDS - 1;
+    pipeline_book_release();
+    return band;
 }
 
 // Builds an added variant. Runs on worker threads; the programs are ready. `urgent`: a draw or dispatch
@@ -1991,6 +2049,9 @@ static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool ur
                     run_cold_job_claimed(cjob);
                 return;
             }
+            u32 band = !pso->compute && key && !cjob->urgent && !v->wanted
+                           ? cold_ahead_band(pso->identity, key)
+                           : AHEAD_BANDS - 1;
             AcquireSRWLockExclusive(&g_cold.lock);
             if (v->held || v->front) {
                 cjob->urgent = true;
@@ -1998,6 +2059,8 @@ static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool ur
             } else if (cjob->urgent || v->wanted) {
                 cjob->urgent = true;
                 cold_push(&g_cold.urgent_head, &g_cold.urgent_tail, cjob);
+            } else if (!pso->compute) {
+                cold_push(&g_cold.ahead_band_head[band], &g_cold.ahead_band_tail[band], cjob);
             } else {
                 cold_push(&g_cold.ahead_head, &g_cold.ahead_tail, cjob);
             }
