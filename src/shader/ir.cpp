@@ -3522,6 +3522,8 @@ static void number_values(IrModule* m) {
                 in->epoch = epoch;
                 u32 h = inst_hash(m, index);
                 IrVal found = IR_NONE;
+                // Keep probing past recyclable slots: a dominating definition may follow.
+                u32 reusable = ~0u;
                 if (m->numbered.used) {
                     u32 mask = m->numbered.slots.count - 1;
                     for (u32 s = h & mask;; s = (s + 1) & mask) {
@@ -3529,16 +3531,32 @@ static void number_values(IrModule* m) {
                         if (!other)
                             break;
                         const Inst& o2 = m->insts.data[other];
-                        if (!(o2.flags & INST_DEAD) && inst_same_content(m, o2, *in) &&
-                            dominates(d, o2.block, in->block)) {
+                        if (o2.flags & INST_DEAD) {
+                            if (reusable == ~0u)
+                                reusable = s;
+                            continue;
+                        }
+                        if (!inst_same_content(m, o2, *in))
+                            continue;
+                        if (dominates(d, o2.block, in->block)) {
                             found = o2.value;
                             break;
                         }
+                        // Equal, but its block does not dominate this one. The walk is a dominator tree
+                        // preorder, so that block's whole subtree was numbered before this block and it
+                        // cannot dominate anything numbered later: the slot is free.
+                        if (reusable == ~0u)
+                            reusable = s;
                     }
                 }
                 if (found) {
                     forward_value(m, in->value, found);
                     in->flags |= INST_DEAD;
+                    continue;
+                }
+                if (reusable != ~0u) {
+                    // Already on this probe sequence; occupancy and other probe chains don't change.
+                    m->numbered.slots.data[reusable] = index;
                     continue;
                 }
                 table_reserve(m, m->numbered, inst_hash);
