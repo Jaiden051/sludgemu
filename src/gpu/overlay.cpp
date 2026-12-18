@@ -135,6 +135,9 @@ struct OverlayState {
     int icon_x, icon_y;             // ... and the rect position they were written at
 
     UserSettings settings;    // persisted preferences (gpu/user_settings.h)
+    bool hud_dragging;
+    ImVec2 hud_grab;          // pointer offset within the card, in client pixels
+    ImVec2 hud_size;
     ImGuiStyle base_style;    // unscaled style for DPI and user scale changes
     f32 ui_scale;             // current dpi * settings.scale, set before NewFrame, used by ui()
     bool settings_dirty;      // an edit awaits its debounced save
@@ -657,32 +660,56 @@ static void frame_graph(const char* id, f32 height, bool interactive) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Performance HUD: a compact card in the top-left corner, mouse-transparent unless the panel is
+// Performance HUD: a movable card, mouse-transparent unless the panel is
 // open. Its layout follows the saved preferences; the panel edits the same record.
 
 static void build_hud() {
     OverlayState* g = &g_overlay;
-    const UserSettings& set = g->settings;
+    UserSettings& set = g->settings;
     f32 fps = overlay_frames_fps(&g->frames, g->frames.last_us, 1000000);
     f32 avg_ms = fps > 0.0f ? 1000.0f / fps : 0.0f;
 
     ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                              ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize |
-                             ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing |
-                             ImGuiWindowFlags_NoNav;
+                             ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
+    if (!g->panel)
+        flags |= ImGuiWindowFlags_NoInputs;
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, set.opacity);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ui(12.0f), ui(10.0f)));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, ui(8.0f));
-    ImGui::SetNextWindowPos(ImVec2(ui(12.0f), ui(12.0f)), ImGuiCond_Always);
     // Fixed width (scaled with the font, so FPS digits cannot make the HUD breathe); height is
     // free but capped so a small window or large scale still keeps the HUD on screen.
-    ImVec2 limit = ImGui::GetIO().DisplaySize;
+    const ImGuiIO& io = ImGui::GetIO();
+    ImVec2 limit = io.DisplaySize;
+    const f32 inset = ui(12.0f);
+    if (g->hud_dragging) {
+        if (io.MouseDelta.x || io.MouseDelta.y) {
+            auto fraction = [inset](f32 pos, f32 travel) {
+                return travel > 0 ? fminf(1.0f, fmaxf(0.0f, (pos - inset) / travel)) : 0.0f;
+            };
+            set.hud_x = fraction(io.MousePos.x - g->hud_grab.x, limit.x - 2 * inset - g->hud_size.x);
+            set.hud_y = fraction(io.MousePos.y - g->hud_grab.y, limit.y - 2 * inset - g->hud_size.y);
+            g->settings_dirty = true;
+        }
+        g->hud_dragging = io.MouseDown[0];
+    }
+    // Matching the pivot to the anchor keeps the entire auto-sized card inside the margins.
+    ImGui::SetNextWindowPos({inset + set.hud_x * (limit.x - 2 * inset),
+                             inset + set.hud_y * (limit.y - 2 * inset)},
+                            ImGuiCond_Always, {set.hud_x, set.hud_y});
     f32 w = ui(288);
     if (w > limit.x - ui(24.0f) && limit.x > ui(24.0f))
         w = limit.x - ui(24.0f);
     f32 max_h = limit.y > ui(24.0f) ? limit.y - ui(24.0f) : limit.y;
     ImGui::SetNextWindowSizeConstraints(ImVec2(w, 0.0f), ImVec2(w, max_h));
     if (ImGui::Begin("##hud", nullptr, flags)) {
+        if (g->panel && ImGui::IsWindowHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            ImVec2 pos = ImGui::GetWindowPos();
+            g->hud_grab = {io.MousePos.x - pos.x, io.MousePos.y - pos.y};
+            g->hud_size = ImGui::GetWindowSize();
+            g->hud_dragging = true;
+            ImGui::SetWindowFocus();
+        }
         ImFontAtlasRect icon_r;
         bool have_icon = g->icon_rect_id != ImFontAtlasRectId_Invalid &&
                          ImGui::GetIO().Fonts->GetCustomRect(g->icon_rect_id, &icon_r);
@@ -758,6 +785,7 @@ static void hud_show() {
     flag_set(&g->active, 1);
 }
 static void hud_hide() {
+    g_overlay.hud_dragging = false;
     flag_set(&g_overlay.active, 0);
 }
 static void save_edits() {
@@ -774,6 +802,7 @@ static void save_edits() {
 
 static void panel_close() {
     OverlayState* g = &g_overlay;
+    g->hud_dragging = false;
     save_edits();
     flag_set(&g->panel, 0);
     g->release_buttons = true;
@@ -935,6 +964,12 @@ static void build_page(int category) {
         g.settings_dirty |= row_check("Memory usage", "Show private bytes and video memory usage and budget.",
                                       &set.memory);
         g.settings_dirty |= row_check("Streaming", "Show DirectStorage requests and throughput.", &set.streaming);
+        if (set.hud_x || set.hud_y) {
+            if (ImGui::Button("Reset HUD position")) {
+                set.hud_x = set.hud_y = 0.0f;
+                g.settings_dirty = true;
+            }
+        }
         if (g.active) {
             section("Frame time");
             frame_graph("##timings", ui(100), true);
@@ -1095,8 +1130,8 @@ static void build_panel(OverlayBackdrop& backdrop) {
     ImGui::End();
     ImGui::PopStyleVar(2);
 
-    // Commit slider edits on release, not every frame of the drag.
-    if (!ImGui::IsAnyItemActive())
+    // Commit slider and HUD edits on release, not every frame of the drag.
+    if (!g->hud_dragging && !ImGui::IsAnyItemActive())
         save_edits();
 }
 

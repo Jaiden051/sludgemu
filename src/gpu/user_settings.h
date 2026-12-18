@@ -12,6 +12,8 @@ struct UserSettings {
     bool vsync = true;
     UpscaleMode dlss_mode = UpscaleMode::Quality, fsr_mode = UpscaleMode::Automatic;
     bool gpu_debug = false, gpu_dred = false, gpu_serialize = false, frame_stats = false;
+    // Normalized [0,1] position of the HUD within its margins.
+    float hud_x = 0.0f, hud_y = 0.0f;
 };
 
 UserSettings user_settings_load();

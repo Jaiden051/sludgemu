@@ -17,8 +17,10 @@ Change the two menu and HUD shortcuts in launcher Settings. For direct launches,
 `SLUDGE_OVERLAY_KEY` and `SLUDGE_SETTINGS_KEY` to different keys from `Insert`, `Home`
 and `F2` through `F8`. Invalid or conflicting bindings restore the default pair.
 
-The HUD never takes the mouse. With settings open, mouse clicks go to the menu instead
-of the game; other keyboard input still goes to the game.
+The HUD takes the mouse only while the settings panel is open: drag anywhere on the
+visible HUD to move it. It stays where you put it after the panel closes and remembers
+the position on restart. With settings open, mouse clicks go to the menu instead of the
+game; other keyboard input still goes to the game.
 
 ## What's on it
 

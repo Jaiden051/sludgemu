@@ -52,6 +52,10 @@ void parse_line(UserSettings& settings, char* line) {
         settings.dlss_mode = (UpscaleMode)number;
     else if (!strcmp(line, "fsr_mode") && number <= (int)UpscaleMode::UltraPerformance)
         settings.fsr_mode = (UpscaleMode)number;
+    else if (!strcmp(line, "hud_x") && number <= 1000)
+        settings.hud_x = number / 1000.0f;
+    else if (!strcmp(line, "hud_y") && number <= 1000)
+        settings.hud_y = number / 1000.0f;
     else if (number <= 1) {
         for (const Toggle& toggle : toggles)
             if (!strcmp(line, toggle.name))
@@ -92,6 +96,7 @@ bool user_settings_save(const UserSettings& settings) {
     fprintf(file, "opacity=%.0f\nscale=%.0f\n", settings.opacity * 100.0, settings.scale * 100.0);
     fprintf(file, "output_height=%u\n", settings.output_height);
     fprintf(file, "dlss_mode=%d\nfsr_mode=%d\n", (int)settings.dlss_mode, (int)settings.fsr_mode);
+    fprintf(file, "hud_x=%.0f\nhud_y=%.0f\n", settings.hud_x * 1000.0, settings.hud_y * 1000.0);
     for (const Toggle& toggle : toggles)
         fprintf(file, "%s=%d\n", toggle.name, settings.*toggle.field);
     bool ok = !ferror(file);
