@@ -11,6 +11,7 @@ struct Toggle {
 };
 constexpr Toggle toggles[] = {
     {"graph", &UserSettings::graph}, {"memory", &UserSettings::memory},
+    {"vsync", &UserSettings::vsync},
     {"streaming", &UserSettings::streaming}, {"fullscreen", &UserSettings::fullscreen},
     {"dlss", &UserSettings::dlss}, {"no_warm_pipelines", &UserSettings::no_warm_pipelines},
     {"gpu_debug", &UserSettings::gpu_debug}, {"gpu_dred", &UserSettings::gpu_dred},
@@ -35,7 +36,7 @@ void parse_line(UserSettings& settings, char* line) {
     // Integer percentages avoid dependencies on the title's numeric locale.
     int number = 0;
     size_t digits = strspn(value, "0123456789");
-    if (!digits || digits > 3 || value[digits])
+    if (!digits || digits > 4 || value[digits])
         return;
     for (size_t i = 0; i < digits; ++i)
         number = number * 10 + value[i] - '0';
@@ -43,6 +44,14 @@ void parse_line(UserSettings& settings, char* line) {
         settings.opacity = number / 100.0f;
     else if (!strcmp(line, "scale") && number >= 80 && number <= 160)
         settings.scale = number / 100.0f;
+    else if (!strcmp(line, "output_height")) {
+        for (unsigned height : output_heights)
+            if (height == (unsigned)number)
+                settings.output_height = height;
+    } else if (!strcmp(line, "dlss_mode") && number <= (int)UpscaleMode::UltraPerformance)
+        settings.dlss_mode = (UpscaleMode)number;
+    else if (!strcmp(line, "fsr_mode") && number <= (int)UpscaleMode::UltraPerformance)
+        settings.fsr_mode = (UpscaleMode)number;
     else if (number <= 1) {
         for (const Toggle& toggle : toggles)
             if (!strcmp(line, toggle.name))
@@ -81,6 +90,8 @@ bool user_settings_save(const UserSettings& settings) {
     if (!file)
         return false;
     fprintf(file, "opacity=%.0f\nscale=%.0f\n", settings.opacity * 100.0, settings.scale * 100.0);
+    fprintf(file, "output_height=%u\n", settings.output_height);
+    fprintf(file, "dlss_mode=%d\nfsr_mode=%d\n", (int)settings.dlss_mode, (int)settings.fsr_mode);
     for (const Toggle& toggle : toggles)
         fprintf(file, "%s=%d\n", toggle.name, settings.*toggle.field);
     bool ok = !ferror(file);

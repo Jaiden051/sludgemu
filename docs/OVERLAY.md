@@ -32,7 +32,11 @@ Super Resolution does not generate frames. There is no generated FPS counter.
 ## Saved preferences
 
 Settings are saved in `%LOCALAPPDATA%\sludgemu\settings.ini`, shared across titles.
-Fullscreen, HUD appearance and visibility of individual metrics change immediately.
+Window mode, output resolution, VSync and HUD appearance change immediately.
+**Match window** follows the client size. Fixed presets fit the output into the selected
+dimensions without stretching the image. **Active output** shows the actual buffer size.
+This changes the final presentation, not the game's internal rendering resolution.
+Disabling VSync allows tearing where supported; it does not remove a game's frame cap.
 With [Streamline](USAGE.md#dlss) available, you can switch between DLSS Super Resolution
 and FidelityFX without restarting. An explicit `--upscaler=fsr` launch skips Streamline,
 so switch the launcher profile back to automatic to enable DLSS.

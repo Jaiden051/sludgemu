@@ -564,6 +564,36 @@ static bool row_check(const char* label, const char* help, bool* value, bool ena
     return changed;
 }
 
+template <size_t N>
+static int row_choice(const char* label, const char* help, const char* const (&items)[N], int current,
+                      int unavailable = -1) {
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(label);
+    help_tooltip(help);
+    ImGui::SameLine();
+    float avail = ImGui::GetContentRegionAvail().x;
+    float width = fminf(ui(240), avail);
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail - width);
+    ImGui::PushID(label);
+    ImGui::SetNextItemWidth(width);
+    int choice = current;
+    if (ImGui::BeginCombo("##choice", items[current])) {
+        for (int i = 0; i < (int)N; ++i) {
+            ImGui::BeginDisabled(i == unavailable);
+            if (ImGui::Selectable(items[i], i == current))
+                choice = i;
+            if (i == current)
+                ImGui::SetItemDefaultFocus();
+            ImGui::EndDisabled();
+        }
+        ImGui::EndCombo();
+    } else {
+        help_tooltip(help);
+    }
+    ImGui::PopID();
+    return choice;
+}
+
 static void row_slider(const char* label, const char* help, float* value, float lo, float hi) {
     ImGui::TextUnformatted(label);
     help_tooltip(help);
@@ -803,17 +833,38 @@ static void build_page(int category) {
         break;
     }
     case Display: {
-        section("Window");
+        section("Presentation");
+        static const char* const windows[] = {"Windowed", "Borderless fullscreen"};
         bool fullscreen = window_is_fullscreen();
-        if (row_check("Borderless fullscreen", "Use the entire monitor. F11 toggles only this session.",
-                      &fullscreen)) {
-            window_set_fullscreen(fullscreen);
-            set.fullscreen = fullscreen;
+        if (row_choice("Window mode", "Borderless fills the current monitor.", windows, fullscreen) != fullscreen) {
+            set.fullscreen = !fullscreen;
+            window_set_fullscreen(set.fullscreen);
             g.settings_dirty = true;
         }
-        u32 width, height;
-        window_client_size(&width, &height);
-        info_row("Window size", "%u x %u", width, height);
+        static const char* const sizes[] = {"Match window", "1280 × 720", "1600 × 900", "1920 × 1080",
+                                            "2560 × 1440", "3840 × 2160"};
+        static_assert(ARRAY_COUNT(sizes) == ARRAY_COUNT(output_heights));
+        int current = 0;
+        for (int i = 1; i < (int)ARRAY_COUNT(sizes); ++i)
+            if (set.output_height == output_heights[i])
+                current = i;
+        int size = row_choice("Output resolution",
+                              "Fit the presentation buffer inside this size, preserving the window aspect ratio. "
+                              "This scales the final image, not the game's internal resolution.", sizes, current);
+        if (size != current) {
+            set.output_height = output_heights[size];
+            presenter_set_output_height(set.output_height);
+            g.settings_dirty = true;
+        }
+        if (row_check("VSync", presenter_tearing_supported()
+                                   ? "Wait for vertical refresh. Off permits tearing without changing the game's frame limit."
+                                   : "Wait for vertical refresh. This display path does not support tearing.", &set.vsync)) {
+            presenter_set_vsync(set.vsync);
+            g.settings_dirty = true;
+        }
+        ImGuiIO& io = ImGui::GetIO();
+        info_row("Active output", "%.0f × %.0f", io.DisplaySize.x * io.DisplayFramebufferScale.x,
+                 io.DisplaySize.y * io.DisplayFramebufferScale.y);
         info_row("Monitor refresh", "%u Hz", g.refresh_rate);
         section("Interface");
         row_slider("Interface scale", "Scale the menu and HUD relative to Windows display scaling.",
@@ -1165,13 +1216,20 @@ bool overlay_draw(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, DX
     }
 
     ImGuiIO& io = ImGui::GetIO();
-    io.DisplaySize = {(f32)width, (f32)height};
-    io.DisplayFramebufferScale = {1.0f, 1.0f};
+    // Keep input, font sizes and layout in client pixels even when DXGI stretches the output.
+    u32 cw, ch;
+    window_client_size(&cw, &ch);
+    if (!cw || !ch) {
+        cw = width;
+        ch = height;
+    }
+    io.DisplaySize = {(f32)cw, (f32)ch};
+    io.DisplayFramebufferScale = {(f32)width / cw, (f32)height / ch};
     io.DeltaTime = g->delta_time;
     // Scale metrics from their original values, never from a previous rounded size.
     f32 dpi_scale = g->dpi ? (f32)g->dpi / 96.0f : 1.0f;
     // Keep both columns usable even in a small window at high Windows DPI.
-    f32 scale = fminf(dpi_scale * g->settings.scale, fminf(width / 480.0f, height / 240.0f));
+    f32 scale = fminf(dpi_scale * g->settings.scale, fminf(cw / 580.0f, ch / 280.0f));
     // Moving the slider under the pointer during a scale drag changes the value again.
     if (g->ui_scale != scale && (!g->settings_dirty || !g->ui_scale)) {
         g->ui_scale = scale;

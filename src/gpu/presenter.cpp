@@ -32,6 +32,9 @@ struct Presenter {
     DXGI_FRAME_STATISTICS refresh_from; // where watch_refresh counts from
     u32 width;
     u32 height;
+    u32 output_height;
+    u32 failed_width, failed_height;
+    bool unsynced;
     ID3D12Resource* buffers[FRAME_COUNT];
 
     ID3D12DescriptorHeap* rtv_heap;
@@ -51,6 +54,32 @@ struct Presenter {
 };
 
 static Presenter g_presenter = {SRWLOCK_INIT};
+
+void presenter_set_output_height(u32 height) {
+    g_presenter.output_height = height;
+}
+
+void presenter_set_vsync(bool enabled) {
+    g_presenter.unsynced = !enabled;
+}
+
+bool presenter_tearing_supported() {
+    return g_presenter.tearing;
+}
+
+static void output_size(u32 target, u32* width, u32* height) {
+    window_client_size(width, height);
+    if (!target || !*width || !*height)
+        return;
+    const u32 limit = target * 16 / 9;
+    if ((u64)*width * target > (u64)*height * limit) {
+        *height = (u32)(((u64)*height * limit + *width / 2) / *width);
+        *width = limit;
+    } else {
+        *width = (u32)(((u64)*width * target + *height / 2) / *height);
+        *height = target;
+    }
+}
 
 static ID3D12PipelineState* create_pipeline(ID3D12Device* device, ID3D12RootSignature* root, bool blend) {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {};
@@ -111,7 +140,8 @@ static bool setup(Presenter* p, ID3D12CommandQueue* queue) {
     sd.SampleDesc.Count = 1;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     sd.BufferCount = FRAME_COUNT;
-    sd.Scaling = DXGI_SCALING_NONE;
+    // Start at the native size so an unsupported saved preset cannot prevent startup.
+    sd.Scaling = DXGI_SCALING_STRETCH;
     sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     sd.Flags = p->swap_flags;
     IDXGIFactory6* create_factory = factory;
@@ -304,8 +334,11 @@ static void wait_frame(Presenter* p, u64 value) {
 // present (see presenter_present).
 static bool fit_window(Presenter* p) {
     u32 w, h;
-    window_client_size(&w, &h);
-    if (!w || !h || (w == p->width && h == p->height))
+    output_size(p->output_height, &w, &h);
+    if (!w || !h || (w == p->failed_width && h == p->failed_height))
+        return true;
+    p->failed_width = p->failed_height = 0;
+    if (w == p->width && h == p->height)
         return true;
     if (p->fence->GetCompletedValue() < p->fence_value)
         return false;
@@ -314,8 +347,12 @@ static bool fit_window(Presenter* p) {
         p->buffers[i] = nullptr;
     }
     HRESULT hr = p->swap_chain->ResizeBuffers(FRAME_COUNT, w, h, BACK_FORMAT, p->swap_flags);
-    if (FAILED(hr))
+    if (FAILED(hr)) {
+        // Keep presenting the old buffers until the requested dimensions change.
+        p->failed_width = w;
+        p->failed_height = h;
         LOG_E("present", "cannot resize the swap chain to %ux%u (0x%08lx)", w, h, (unsigned long)hr);
+    }
     DXGI_SWAP_CHAIN_DESC1 actual;
     p->native_swap_chain->GetDesc1(&actual);
     p->width = actual.Width;
@@ -776,7 +813,8 @@ u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const Pre
     if (SUCCEEDED(hr)) {
         submit_present(queue, slot, number, p->list);
         capture_frame(); // called under the presenter lock
-        hr = p->swap_chain->Present(1, 0);
+        UINT flags = p->unsynced && p->tearing ? DXGI_PRESENT_ALLOW_TEARING : 0;
+        hr = p->swap_chain->Present(p->unsynced ? 0 : 1, flags);
         // DXGI_STATUS_OCCLUDED is not a displayed frame. Neither are failed closes or presents.
         if (drew_overlay && hr == S_OK)
             overlay_presented(present_us);
