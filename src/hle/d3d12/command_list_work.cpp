@@ -61,10 +61,17 @@ static void report_counts() {
 // at most 2^22 groups.
 #define MESH_SPLIT_ROWS 64
 
+// Work skipped: what it would have written stays as it was, so from here on indirect records are checked
+// before they are read (gpu/indirect_check.h).
+static void note_skipped(ConsoleCommandList* self) {
+    self->skipped_draws++;
+    gpu_indirect_check_arm();
+}
+
 // A draw skipped: the occlusion queries open around it would count fewer samples than on console, so
 // they resolve as visible (see console_visible_query_result).
 static void skip_draw(ConsoleCommandList* self) {
-    self->skipped_draws++;
+    note_skipped(self);
     for (u32 i = 0; i < self->open_occlusion_count; i++) {
         ConsoleCommandList::OpenOcclusion& q = self->open_occlusion[i];
         if (q.heap->tainted && !InterlockedBitTestAndSet(&q.heap->tainted[q.index / 32], q.index % 32))
@@ -81,7 +88,7 @@ static bool bind_pipeline(ConsoleCommandList* self, bool graphics, ID3D12Pipelin
         if (graphics)
             skip_draw(self);
         else
-            self->skipped_draws++;
+            note_skipped(self);
         return false;
     }
     // Pipelines with inline samplers have a signature of their own; changing signatures drops the
@@ -110,7 +117,7 @@ static bool bind_pipeline(ConsoleCommandList* self, bool graphics, ID3D12Pipelin
     if (graphics)
         skip_draw(self);
     else
-        self->skipped_draws++;
+        note_skipped(self);
     return false;
 }
 
@@ -170,7 +177,7 @@ static bool prepare(ConsoleCommandList* self, bool graphics, bool mesh = false) 
         if (graphics)
             skip_draw(self);
         else
-            self->skipped_draws++;
+            note_skipped(self);
         return false;
     }
     s.resolved_pipeline[g] = s.pipeline;
@@ -228,7 +235,7 @@ static DispatchPrepared prepare_dispatch(ConsoleCommandList* self, DeferredDispa
         if (*deferred && self->table_unplaced) {
             deferred_dispatch_release(*deferred);
             *deferred = nullptr;
-            self->skipped_draws++;
+            note_skipped(self);
             return DISPATCH_SKIPPED;
         }
         if (*deferred)
@@ -237,7 +244,7 @@ static DispatchPrepared prepare_dispatch(ConsoleCommandList* self, DeferredDispa
         return prepare(self, false) ? DISPATCH_NOW : DISPATCH_SKIPPED;
     }
     console_pipeline_report_skip(self->state.pipeline, false);
-    self->skipped_draws++;
+    note_skipped(self);
     return DISPATCH_SKIPPED;
 }
 
@@ -489,6 +496,7 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
     ConsoleCommandSignature* sig = (ConsoleCommandSignature*)signature;
     if (!sig || !sig->desktop) {
         LOG_W_ONCE("d3d12", "ExecuteIndirect with a signature desktop D3D12 has no equivalent for skipped");
+        gpu_indirect_check_arm();
         return;
     }
     if (!max_count)
@@ -502,6 +510,7 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
                      : nullptr;
     if (!args || (count_buffer && !count)) {
         LOG_W_ONCE("d3d12", "ExecuteIndirect with arguments outside GPU-visible memory skipped");
+        gpu_indirect_check_arm();
         return;
     }
     bool graphics = sig->work != INDIRECT_DISPATCH;
@@ -526,6 +535,39 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
     // Bundles can't hold the check's barrier.
     if (self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE) {
         LOG_W_ONCE("d3d12", "ExecuteIndirect in a bundle (its records can't be checked there) skipped");
+        gpu_indirect_check_arm();
+        return;
+    }
+    IndirectCheckKind kind = sig->work == INDIRECT_DRAW_INDEXED ? INDIRECT_CHECK_DRAW_INDEXED
+                             : sig->work == INDIRECT_DRAW       ? INDIRECT_CHECK_DRAW
+                             : mesh                             ? INDIRECT_CHECK_DISPATCH_MESH
+                                                                : INDIRECT_CHECK_DISPATCH;
+    // While nothing was skipped, every record is one the title's own work wrote: ExecuteIndirect reads
+    // them where they are, as long as the desktop signature reads records of the title's size.
+    if (!gpu_indirect_check_armed() && sig->byte_stride == gpu_indirect_check_record_bytes(kind)) {
+        if (graphics) {
+            if (!prepare(self, true, mesh))
+                return;
+        } else {
+            DeferredDispatch* deferred;
+            DispatchPrepared prepared = prepare_dispatch(self, &deferred);
+            if (prepared == DISPATCH_SKIPPED)
+                return;
+            if (prepared == DISPATCH_DEFERRED) {
+                deferred_dispatch_indirect(deferred, sig->desktop, max_count, args, args_off, count,
+                                           count ? count_off : 0);
+                list_split_deferred(self, deferred);
+                return;
+            }
+        }
+        emit_pipeline_marker(self, self->desktop, !graphics ? "EI CS" : mesh ? "EI MS" : "EI GFX",
+                             self->state.pipeline, max_count, 0, 0, false);
+        u64 dt0 = prof_enabled() ? prof_now_qpc() : 0;
+        self->desktop->ExecuteIndirect(sig->desktop, max_count, args, args_off, count, count ? count_off : 0);
+        if (dt0) {
+            self->prof_ticks[CL_PROF_DRAW_CALL] += prof_now_qpc() - dt0;
+            self->prof_counts[CL_PROF_DRAW_CALL]++;
+        }
         return;
     }
     if (max_count > INDIRECT_CHECK_MAX_RECORDS) {
@@ -534,10 +576,7 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
         max_count = INDIRECT_CHECK_MAX_RECORDS;
     }
     IndirectCheck c;
-    c.kind = sig->work == INDIRECT_DRAW_INDEXED ? INDIRECT_CHECK_DRAW_INDEXED
-             : sig->work == INDIRECT_DRAW       ? INDIRECT_CHECK_DRAW
-             : mesh                             ? INDIRECT_CHECK_DISPATCH_MESH
-                                                : INDIRECT_CHECK_DISPATCH;
+    c.kind = kind;
     c.records_buffer = args;
     c.records = args_va;
     c.stride = sig->byte_stride;
@@ -560,6 +599,7 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
     }
     if (recorded == CHECK_FAILED) {
         LOG_W_ONCE("d3d12", "ExecuteIndirect whose records can't be checked skipped");
+        gpu_indirect_check_arm();
         return;
     }
     // A check pass set a compute pipeline and signature of its own, which dropped the compute root

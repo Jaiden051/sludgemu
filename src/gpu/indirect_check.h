@@ -53,6 +53,15 @@ bool gpu_indirect_check_init(ID3D12Device* device);
 bool gpu_indirect_check_wide_dispatch();
 void gpu_indirect_check_shutdown();
 
+// The checks cost a pass and a barrier before every ExecuteIndirect, and only work that was skipped (a
+// pipeline that can't be made or wasn't in time, a call without a desktop equivalent) leaves records
+// unwritten. So they start disarmed: gpu_indirect_check_arm, called wherever work is skipped, arms them
+// for the rest of the run (what a skipped producer left may be read at any later time). The environment
+// variable SLUDGE_INDIRECT_CHECK=1 arms them from the start. Disarmed, records a translated producer
+// wrote wrongly reach the driver as they are.
+void gpu_indirect_check_arm();
+bool gpu_indirect_check_armed();
+
 // Bytes of one checked record (the desktop command signature's stride): 20 for indexed draws, 16 for draws,
 // 12 for dispatches.
 u32 gpu_indirect_check_record_bytes(IndirectCheckKind kind);

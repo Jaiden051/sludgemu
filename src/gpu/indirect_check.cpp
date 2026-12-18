@@ -1,5 +1,6 @@
 #include "gpu/indirect_check.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 #include <dxgi1_6.h>
@@ -117,7 +118,21 @@ static u32 adapter_vendor(ID3D12Device* device) {
 #define VENDOR_AMD    0x1002
 #define VENDOR_NVIDIA 0x10DE
 
+static volatile long g_armed;
+
+void gpu_indirect_check_arm() {
+    if (!g_armed && !InterlockedExchange(&g_armed, 1))
+        LOG_I("gpu", "work was skipped: indirect records are checked from here on");
+}
+
+bool gpu_indirect_check_armed() {
+    return g_armed != 0;
+}
+
 bool gpu_indirect_check_init(ID3D12Device* device) {
+    const char* forced = getenv("SLUDGE_INDIRECT_CHECK");
+    if (forced && forced[0] == '1')
+        InterlockedExchange(&g_armed, 1);
     // Console titles dispatch indirectly with more than D3D12's 65535 groups in X. AMD and NVIDIA hardware
     // run grids that wide (their other APIs expose it); D3D12 leaves such arguments undefined, so other
     // GPUs keep the D3D12 limit and those records run empty.
