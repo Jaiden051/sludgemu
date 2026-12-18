@@ -1022,7 +1022,7 @@ static void build_panel(OverlayBackdrop& backdrop) {
                       ImDrawFlags_RoundCornersTop);
     dl->AddLine(ImVec2(wp.x, wp.y + header_h), ImVec2(wp.x + w, wp.y + header_h), rgba32(k_col_edge));
 
-    // Header: icon, product name + "settings", close button (the same as toggling the key).
+    // Header: icon and wordmark.
     f32 tx = wp.x + pad;
     ImFontAtlasRect ir;
     if (g->icon_rect_id != ImFontAtlasRectId_Invalid && io.Fonts->GetCustomRect(g->icon_rect_id, &ir)) {
@@ -1048,22 +1048,6 @@ static void build_panel(OverlayBackdrop& backdrop) {
         ImGui::SameLine(0, ui(6));
         ImGui::SetCursorPosY((header_h - ImGui::GetFontSize()) * 0.5f);
         ImGui::TextDisabled("settings");
-    }
-    {
-        f32 btn = ui(26.0f);
-        ImVec2 bp(wp.x + w - pad - btn, wp.y + (header_h - btn) * 0.5f);
-        ImGui::SetCursorScreenPos(bp);
-        if (ImGui::InvisibleButton("##close", ImVec2(btn, btn)))
-            panel_close();
-        bool hov = ImGui::IsItemHovered();
-        if (hov)
-            dl->AddRectFilled(bp, ImVec2(bp.x + btn, bp.y + btn), rgba32(0xffffff, 0.07f), ui(6.0f));
-        // A drawn cross rather than a glyph keeps the button crisp at every scale.
-        f32 r = ui(4.0f);
-        ImVec2 c(bp.x + btn * 0.5f, bp.y + btn * 0.5f);
-        ImU32 xc = rgba32(hov ? k_col_text : k_col_dim);
-        dl->AddLine(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), xc, ui(1.5f));
-        dl->AddLine(ImVec2(c.x - r, c.y + r), ImVec2(c.x + r, c.y - r), xc, ui(1.5f));
     }
 
     // Sidebar + content region.
