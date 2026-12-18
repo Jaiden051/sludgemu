@@ -41,6 +41,15 @@ With [Streamline](USAGE.md#dlss) available, you can switch between DLSS Super Re
 and FidelityFX without restarting. An explicit `--upscaler=fsr` launch skips Streamline,
 so switch the launcher profile back to automatic to enable DLSS.
 
+**Graphics → Upscaler** selects AMD FSR or NVIDIA DLSS. Each remembers its own
+**Upscaling mode**: Automatic, Quality, Balanced, Performance or Ultra Performance.
+
+- DLSS applies the preference on the next compatible upscale. Automatic prefers Quality.
+  The last evaluation shows the mode actually used, which depends on the game's render size.
+- FSR applies at the next launch, when the game asks FidelityFX for a render size or
+  scale ratio. Automatic preserves the game's request. Games that choose their own
+  dimensions are unaffected.
+
 Pipeline warm-up, GPU diagnostics and frame logging take effect at the next launch.
 Explicit launch flags take precedence without rewriting the saved preferences.
 

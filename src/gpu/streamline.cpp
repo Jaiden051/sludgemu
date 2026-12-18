@@ -12,10 +12,11 @@
 #include "common/str.h"
 #include "gpu/dlss_params.h"
 
-// What an upscale context's evaluations were set up for: a new size picks the mode again.
+// What an upscale context's evaluations were set up for: a new size or preference picks the mode again.
 struct DlssViewport {
     u32 render_width, render_height, output_width, output_height;
     sl::DLSSMode mode;
+    UpscaleMode preference;
 };
 
 // Session state: written by streamline_start on the main thread before the title's threads exist, then
@@ -38,6 +39,8 @@ static struct {
     SRWLOCK lock; // evaluations and releases (Streamline's per-viewport state, `viewports`, `frame`)
     volatile LONG dlss_failed; // latched on evaluation failure
     volatile LONG dlss_disabled; // user choice, independent of capability
+    volatile LONG dlss_mode; // UpscaleMode preference (Automatic until set)
+    volatile LONG dlss_last_mode; // UpscaleMode the last successful evaluation applied
     u32 frame;
     DlssViewport viewports[DLSS_MAX_VIEWPORTS];
 } g_sl = {};
@@ -312,29 +315,49 @@ void streamline_set_dlss_enabled(bool enabled) {
     InterlockedExchange(&g_sl.dlss_disabled, !enabled);
 }
 
-// Prefer Quality whenever it accepts the title's actual input size. The emulator cannot
-// change that size; otherwise prefer an exact match, then any supported range.
-static sl::DLSSMode choose_mode(sl::DLSSOptions& options, u32 render_width, u32 render_height) {
-    static const sl::DLSSMode modes[] = {sl::DLSSMode::eMaxQuality, sl::DLSSMode::eBalanced,
-                                         sl::DLSSMode::eMaxPerformance, sl::DLSSMode::eUltraPerformance,
-                                         sl::DLSSMode::eUltraQuality,   sl::DLSSMode::eDLAA};
-    sl::DLSSMode in_range = sl::DLSSMode::eOff;
-    for (u32 i = 0; i < ARRAY_COUNT(modes); i++) {
-        options.mode = modes[i];
+void streamline_set_dlss_mode(UpscaleMode mode) {
+    InterlockedExchange(&g_sl.dlss_mode, (LONG)mode);
+}
+
+UpscaleMode streamline_last_dlss_mode() {
+    return (UpscaleMode)InterlockedCompareExchange(&g_sl.dlss_last_mode, 0, 0);
+}
+
+// Try the requested mode first, then Quality, an exact size match, or another
+// compatible range. Never tell the plugin a different size than the actual input.
+static constexpr sl::DLSSMode k_modes[] = {
+    sl::DLSSMode::eMaxQuality, sl::DLSSMode::eBalanced, sl::DLSSMode::eMaxPerformance,
+    sl::DLSSMode::eUltraPerformance, sl::DLSSMode::eUltraQuality, sl::DLSSMode::eDLAA,
+};
+
+static UpscaleMode from_sl_mode(sl::DLSSMode mode) {
+    for (int i = 0; i < (int)UpscaleMode::UltraPerformance; ++i)
+        if (k_modes[i] == mode)
+            return (UpscaleMode)(i + 1);
+    return UpscaleMode::Automatic;
+}
+
+static sl::DLSSMode choose_mode(sl::DLSSOptions& options, u32 width, u32 height, UpscaleMode preference) {
+    const int preferred = (int)preference - 1;
+    sl::DLSSMode fallback = sl::DLSSMode::eOff;
+    for (int i = preferred > 0 ? -1 : 0; i < (int)ARRAY_COUNT(k_modes); ++i) {
+        if (i > 0 && i == preferred)
+            continue;
+        options.mode = k_modes[i < 0 ? preferred : i];
         sl::DLSSOptimalSettings s = {};
         if (g_sl.get_optimal(options, s) != sl::Result::eOk)
             continue;
-        if (s.optimalRenderWidth == render_width && s.optimalRenderHeight == render_height)
-            return modes[i];
-        if (in_range == sl::DLSSMode::eOff &&
-            dlss_size_in_range(render_width, render_height, s.renderWidthMin, s.renderHeightMin,
+        if (s.optimalRenderWidth == width && s.optimalRenderHeight == height)
+            return options.mode;
+        if (fallback == sl::DLSSMode::eOff &&
+            dlss_size_in_range(width, height, s.renderWidthMin, s.renderHeightMin,
                                s.renderWidthMax, s.renderHeightMax)) {
-            if (modes[i] == sl::DLSSMode::eMaxQuality)
-                return modes[i];
-            in_range = modes[i];
+            if (i <= 0)
+                return options.mode;
+            fallback = options.mode;
         }
     }
-    return in_range;
+    return fallback;
 }
 
 bool streamline_dlss_upscale(const DlssUpscale& u) {
@@ -355,9 +378,12 @@ bool streamline_dlss_upscale(const DlssUpscale& u) {
     options.outputWidth = u.output_width;
     options.outputHeight = u.output_height;
     DlssViewport& vp = g_sl.viewports[u.viewport];
+    const UpscaleMode preference = (UpscaleMode)InterlockedCompareExchange(&g_sl.dlss_mode, 0, 0);
+    bool mode_changed = false;
     if (vp.render_width != u.render_width || vp.render_height != u.render_height ||
-        vp.output_width != u.output_width || vp.output_height != u.output_height) {
-        sl::DLSSMode mode = choose_mode(options, u.render_width, u.render_height);
+        vp.output_width != u.output_width || vp.output_height != u.output_height ||
+        vp.preference != preference) {
+        sl::DLSSMode mode = choose_mode(options, u.render_width, u.render_height, preference);
         if (mode == sl::DLSSMode::eOff) {
             ReleaseSRWLockExclusive(&g_sl.lock);
             LOG_W_ONCE("streamline",
@@ -365,13 +391,15 @@ bool streamline_dlss_upscale(const DlssUpscale& u) {
                        u.render_width, u.render_height, u.output_width, u.output_height);
             return false;
         }
+        mode_changed = vp.mode != mode;
         vp.render_width = u.render_width;
         vp.render_height = u.render_height;
         vp.output_width = u.output_width;
         vp.output_height = u.output_height;
         vp.mode = mode;
-        LOG_I("streamline", "viewport %u: DLSS mode %u for %ux%u -> %ux%u", u.viewport, (u32)mode,
-              u.render_width, u.render_height, u.output_width, u.output_height);
+        vp.preference = preference;
+        LOG_I("streamline", "viewport %u: DLSS mode %u for %ux%u -> %ux%u (preference %d)", u.viewport,
+              (u32)mode, u.render_width, u.render_height, u.output_width, u.output_height, (int)preference);
     }
     options.mode = vp.mode;
     options.preExposure = u.pre_exposure;
@@ -396,7 +424,7 @@ bool streamline_dlss_upscale(const DlssUpscale& u) {
     c.cameraMotionIncluded = sl::Boolean::eTrue;
     c.motionVectors3D = sl::Boolean::eFalse;
     c.motionVectorsJittered = u.mvec_jittered ? sl::Boolean::eTrue : sl::Boolean::eFalse;
-    c.reset = u.reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    c.reset = (u.reset || mode_changed) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
 
     const u32 state = D3D12_RESOURCE_STATE_COMMON; // how the caller handed the textures over
     sl::Resource color(sl::ResourceType::eTex2d, u.color, state);
@@ -433,6 +461,8 @@ bool streamline_dlss_upscale(const DlssUpscale& u) {
     }
     if (r != sl::Result::eOk)
         InterlockedExchange(&g_sl.dlss_failed, 1);
+    else
+        InterlockedExchange(&g_sl.dlss_last_mode, (LONG)from_sl_mode(vp.mode));
     ReleaseSRWLockExclusive(&g_sl.lock);
     if (r != sl::Result::eOk) {
         // What the plugin recorded before failing stays in the list; it restores the states it changed.

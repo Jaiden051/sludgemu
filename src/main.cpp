@@ -41,9 +41,11 @@
 #include "gpu/frame_dump.h"
 #include "gpu/gpu.h"
 #include "gpu/pipeline_warmup.h"
+#include "gpu/presenter.h"
 #include "gpu/streamline.h"
 #include "gpu/user_settings.h"
 #include "gpu/warm_pool.h"
+#include "hle/fidelityfx/fidelityfx.h"
 #include "hle/hle.h"
 #include "hle/xmem/xmem.h"
 #include "loader/crash.h"
@@ -60,6 +62,9 @@ struct Options {
     bool gpu_warp;
     bool dlss;
     bool force_fsr;
+    UpscaleMode dlss_mode, fsr_mode;
+    u32 output_height;
+    bool vsync;
     bool fullscreen;
     bool frame_stats;
     bool profile;
@@ -121,6 +126,10 @@ static bool parse_options(int argc, wchar_t** argv, Options* opt) {
     opt->log_level = LOG_LEVEL_INFO;
     const UserSettings defaults = user_settings_load();
     opt->dlss = defaults.dlss;
+    opt->dlss_mode = defaults.dlss_mode;
+    opt->fsr_mode = defaults.fsr_mode;
+    opt->output_height = defaults.output_height;
+    opt->vsync = defaults.vsync;
     opt->fullscreen = defaults.fullscreen;
     opt->gpu_debug = defaults.gpu_debug;
     opt->gpu_dred = defaults.gpu_dred;
@@ -354,6 +363,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
             frame_dump_schedule(opt.frame_dump_at);
     }
     window_init(title.display_name);
+    presenter_set_output_height(opt.output_height);
+    presenter_set_vsync(opt.vsync);
+    ffx_set_quality_mode(opt.fsr_mode);
     if (opt.fullscreen)
         window_set_fullscreen(true);
 
@@ -384,9 +396,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     // A saved FSR preference can be changed in-game. An explicit FSR launch skips
     // the interposer entirely, including the proxy device and swap chain.
     if (!opt.force_fsr && !opt.gpu_warp) {
-        if (streamline_start(gpu_device()))
+        if (streamline_start(gpu_device())) {
+            streamline_set_dlss_mode(opt.dlss_mode);
             streamline_set_dlss_enabled(opt.dlss);
-        else if (opt.dlss)
+        } else if (opt.dlss)
             LOG_W("main", "DLSS is unavailable; FidelityFX upscales");
     }
 

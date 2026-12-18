@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/types.h"
+#include "gpu/user_settings.h"
 
 // NVIDIA Streamline (optional, disabled with --upscaler=fsr): DLSS Super Resolution for title upscales.
 // The runtime (sl.interposer.dll and its plugins) is not part of the build: it is loaded from next to
@@ -51,6 +52,14 @@ bool streamline_dlss_ready();
 // Selection for subsequent dispatches. Switching leaves both providers' GPU resources alive.
 bool streamline_dlss_enabled();
 void streamline_set_dlss_enabled(bool enabled);
+// The mode to ask DLSS for. An explicit mode is used whenever DLSS takes the title's render size; when
+// it doesn't (the title fixes that size), the automatic Quality-first choice applies. Automatic asks
+// for that choice directly. Live: the next evaluation re-picks, and a different applied mode resets
+// the plugin's temporal history.
+void streamline_set_dlss_mode(UpscaleMode mode);
+// The mode the most recent successful evaluation applied, for honest UI feedback: Automatic when there
+// was none, or when DLSS applied a mode no preference names (Ultra Quality, DLAA).
+UpscaleMode streamline_last_dlss_mode();
 // Records a DLSS evaluation into `u.list`, whose textures the caller handed over in COMMON. False: nothing
 // was recorded (the caller upscales another way); a failed evaluation turns DLSS off for the session.
 bool streamline_dlss_upscale(const DlssUpscale& u);

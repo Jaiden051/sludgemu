@@ -30,6 +30,7 @@
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/texture_sync.h"
 #include "hle/hle.h"
+#include "hle/fidelityfx/fidelityfx.h"
 #include "hle/fidelityfx/texture_handoff.h"
 
 // Legacy Xbox console backend descriptor ID seen in title chains.
@@ -67,6 +68,35 @@ static INIT_ONCE g_init_once = INIT_ONCE_STATIC_INIT;
 static FfxHost g_host = {};
 static SRWLOCK g_ctx_lock = SRWLOCK_INIT;
 static FfxContextEntry* g_contexts = nullptr;
+
+// Startup-only preference (written before the title's threads exist, then read).
+static UpscaleMode g_quality_mode = UpscaleMode::Automatic;
+static volatile LONG g_quality_queried = 0;
+
+void ffx_set_quality_mode(UpscaleMode mode) {
+    g_quality_mode = mode;
+}
+
+bool ffx_quality_queried() {
+    return InterlockedCompareExchange(&g_quality_queried, 0, 0) != 0;
+}
+
+// The provider writes results through pointers. Override only a local copy, never the
+// title's descriptor or its dispatch dimensions.
+template <typename Query>
+static ffxReturnCode_t query_quality(const FfxHost* host, ffxContext* context, const ffxQueryDescHeader* desc) {
+    Query q = *(const Query*)desc;
+    bool valid = q.qualityMode <= FFX_UPSCALE_QUALITY_MODE_ULTRA_PERFORMANCE;
+    if (valid && g_quality_mode != UpscaleMode::Automatic && !streamline_dlss_enabled()) {
+        static constexpr u32 modes[] = {FFX_UPSCALE_QUALITY_MODE_QUALITY, FFX_UPSCALE_QUALITY_MODE_BALANCED,
+                                        FFX_UPSCALE_QUALITY_MODE_PERFORMANCE, FFX_UPSCALE_QUALITY_MODE_ULTRA_PERFORMANCE};
+        q.qualityMode = modes[(int)g_quality_mode - 1];
+    }
+    ffxReturnCode_t code = host->fn.Query(context, &q.header);
+    if (code == FFX_API_RETURN_OK && valid)
+        InterlockedExchange(&g_quality_queried, 1);
+    return code;
+}
 
 static bool parse_fsr31_patch(const char* name, u32* patch) {
     if (!name || strncmp(name, "3.1.", 4) != 0)
@@ -338,6 +368,10 @@ static ffxReturnCode_t ffx_query(ffxContext* context, ffxQueryDescHeader* desc) 
         q.device = host->device;
         return host->fn.Query(context, &q.header);
     }
+    if (desc->type == FFX_API_QUERY_DESC_TYPE_UPSCALE_GETUPSCALERATIOFROMQUALITYMODE)
+        return query_quality<ffxQueryDescUpscaleGetUpscaleRatioFromQualityMode>(host, context, desc);
+    if (desc->type == FFX_API_QUERY_DESC_TYPE_UPSCALE_GETRENDERRESOLUTIONFROMQUALITYMODE)
+        return query_quality<ffxQueryDescUpscaleGetRenderResolutionFromQualityMode>(host, context, desc);
     return host->fn.Query(context, desc);
 }
 

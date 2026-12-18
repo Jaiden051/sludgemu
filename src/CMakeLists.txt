@@ -176,6 +176,7 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/d3d12/frame_pacing.h
     hle/d3d12/frame_pacing.cpp
     hle/d3d12/bvh_builder.cpp
+    hle/fidelityfx/fidelityfx.h
     hle/fidelityfx/fidelityfx.cpp
     hle/dstorage/bcpack.cpp
     hle/dstorage/dstorage.cpp

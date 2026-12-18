@@ -17,6 +17,7 @@
 #include "gpu/presenter.h"
 #include "gpu/streamline.h"
 #include "gpu/user_settings.h"
+#include "hle/fidelityfx/fidelityfx.h"
 #include "implot.h"
 #include "imgui.h"
 #include "platform/window.h"
@@ -804,23 +805,40 @@ static void build_page(int category) {
     case Graphics: {
         const bool ready = streamline_dlss_ready();
         bool dlss = ready && streamline_dlss_enabled();
-        section("Upscaling");
-        status_line(ready ? "NVIDIA DLSS available" : "FidelityFX only", ready ? k_col_mint : k_col_dim);
-        if (row_check("NVIDIA DLSS Super Resolution",
-                      "Reconstruct higher resolution images from fewer pixels. Turn off to use FidelityFX.",
-                      &dlss, ready)) {
+        static const char* const providers[] = {"AMD FSR", "NVIDIA DLSS"};
+        static const char* const modes[] = {"Automatic", "Quality", "Balanced", "Performance", "Ultra Performance"};
+        section("Super resolution");
+        static_assert(ARRAY_COUNT(modes) == (int)UpscaleMode::UltraPerformance + 1);
+        int provider = row_choice("Upscaler", "Select the reconstruction method for compatible game frames.",
+                                  providers, dlss, ready ? -1 : 1);
+        if (provider != dlss) {
+            set.dlss = dlss = provider != 0;
             streamline_set_dlss_enabled(dlss);
-            set.dlss = dlss;
             g.settings_dirty = true;
         }
-        if (!ready) {
-            ImGui::TextWrapped("Requires a supported GeForce RTX GPU and signed Streamline runtime. "
-                               "An explicit FSR launch also disables Streamline.");
+        UpscaleMode& mode = dlss ? set.dlss_mode : set.fsr_mode;
+        int choice = row_choice("Upscaling mode",
+                                dlss ? "Prefer this DLSS mode when it accepts the game's render size. Automatic prefers Quality."
+                                     : "Request this render ratio when the game asks FSR for its render size. Automatic uses the game's choice.",
+                                modes, (int)mode);
+        if (choice != (int)mode) {
+            mode = (UpscaleMode)choice;
+            if (dlss)
+                streamline_set_dlss_mode(mode);
+            g.settings_dirty = true;
+        }
+        if (dlss) {
+            UpscaleMode last = streamline_last_dlss_mode();
+            if (last != UpscaleMode::Automatic)
+                info_row("Last DLSS evaluation", "%s", modes[(int)last]);
+            ImGui::TextWrapped("DLSS uses a compatible mode if the game fixes its render size. "
+                               "Unsupported frames use FSR.");
         } else {
-            ImGui::TextWrapped("Quality is preferred when the game's render size allows it. "
-                               "Incompatible upscales fall back to FidelityFX.");
-            if (dlss != set.dlss)
-                ImGui::TextWrapped("This launch overrides the saved upscaler.");
+            status_line(ffx_quality_queried() ? "Game requested an FSR render ratio" : "No FSR size request yet",
+                        k_col_dim);
+            ImGui::TextWrapped("FSR mode applies next launch. Games that set their own render size ignore it.");
+            if (!ready)
+                ImGui::TextWrapped("DLSS requires an RTX GPU, the signed runtime and an Automatic or DLSS launch profile.");
         }
         section("Pipeline preparation");
         bool warm = !set.no_warm_pipelines;
@@ -829,7 +847,7 @@ static void build_page(int category) {
             set.no_warm_pipelines = !warm;
             g.settings_dirty = true;
         }
-        ImGui::TextWrapped("Applies at next launch. Startup flags take precedence.");
+        ImGui::TextWrapped("Applies next launch. Preparing cached pipelines can reduce stutter but takes longer at startup.");
         break;
     }
     case Display: {
