@@ -41,17 +41,21 @@ u32 gpu_eager_stop(u64* pages, u32 max);
 // with its tile at byte `tile_offset` of `tile` and title memory at byte `window_offset` of `window` (both
 // buffers allow unordered access; `hold`, if not null, a reference on the window, released once the slot
 // is retired). `contents`: what
-// title memory holds now (64 KiB, the tile as copied back). Work already handed to the queues may still
-// write the tile without noting it: once it is done, the page is synced. Returns the slot + 1, or 0 when
-// there is none free (the reference is released then).
+// title memory holds now (64 KiB, the tile as copied back). `reach`: the 4 KiB parts of the page (a bit
+// each) its tile is kept current for; the rest of the tile is stale and never goes to title memory. Work
+// already handed to the queues may still write the tile without noting it: once it is done, the page's
+// reach is synced. Returns the slot + 1, or 0 when there is none free (the reference is released then).
 u32 gpu_eager_add(u64 page, ID3D12Resource* tile, u64 tile_offset, ID3D12Resource* window, u64 window_offset,
-                  ID3D12Resource* hold, const void* contents);
+                  ID3D12Resource* hold, const void* contents, u16 reach);
+// The unit in `slot` is kept current for `reach` from now on (it only grows): syncs the slot asks for on
+// its own cover that.
+void gpu_eager_reach(u32 slot, u16 reach);
 // The unit is lazy again: its entry goes at the next gpu_eager_record, and its slot keeps carrying what work
 // submitted until then writes, until that work is done.
 void gpu_eager_remove(u32 slot);
-// The CPU wrote the unit in `slot` since the last flush of the page tables: it is synced with the next
-// gpu_eager_record (instead of an upload).
-void gpu_eager_merge(u32 slot);
+// The CPU wrote the 4 KiB parts `parts` of the unit in `slot` since the last flush of the page tables (or
+// they joined its reach): they are synced with the next gpu_eager_record (instead of an upload).
+void gpu_eager_merge(u32 slot, u16 parts = 0xFFFFu);
 // Where every slot is taken: the page of the slot whose last merge (or its taking) is the longest ago, at
 // least `idle_ms`, for the caller to make lazy again. 0 where a slot is free or none is idle that long.
 u64 gpu_eager_idle_page(u32 idle_ms);

@@ -214,20 +214,14 @@ ID3D12Resource* list_buffer_range(ConsoleCommandList* self, void* console_resour
             *out_gpu_va = d->GetGPUVirtualAddress() + *out_offset;
         return d;
     }
-    if (at >= r->desc.Width) {
-        u64 base = 0;
-        ID3D12Resource* d = console_resource_desktop(r, &base, access);
-        if (d) {
-            *out_offset = base + at;
-            if (out_gpu_va)
-                *out_gpu_va = d->GetGPUVirtualAddress() + *out_offset;
-        }
-        return d;
-    }
+    // Past the end of the buffer the work reaches title memory the buffer doesn't hold: translated as it is,
+    // with no cached translation of the buffer (that one is bounded to the buffer, see
+    // console_resource_desktop).
+    bool past_end = at >= r->desc.Width;
     u64 va = r->gpu_address + at;
-    u64 rem = r->desc.Width - at;
-    u64 bytes = (!size || size > rem) ? rem : size;
-    if (access == GPU_READ && self && self->allocator) {
+    u64 rem = past_end ? 0 : r->desc.Width - at;
+    u64 bytes = past_end ? (size ? size : 1) : (!size || size > rem) ? rem : size;
+    if (access == GPU_READ && self && self->allocator && !past_end) {
         ID3D12Resource* cached_res = nullptr;
         u64 cached_off = 0, cached_va = 0;
         bool cached_pt = false;
@@ -248,9 +242,13 @@ ID3D12Resource* list_buffer_range(ConsoleCommandList* self, void* console_resour
     bool reads_window = (r->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
     // Writes here are copies and resolves, whose callers note what they wrote (list_note_written).
     PtTrackedWrites tracked_writes;
-    // Baked into the recording: allocator owns any page-table pin for the lifetime of the recording.
-    if (!list_translate_gpu(self, va, bytes, access, &a, false, reads_window))
+    // Baked into the recording: allocator owns any page-table pin for the lifetime of the recording. The work
+    // recorded with it (copies, indirect arguments and counts, predication, query resolves) reaches the
+    // range and nothing more of its pages: a bounded translation (see Reach in gpu/page_tables.cpp).
+    if (!list_translate_gpu(self, va, bytes, access, &a, false, reads_window, true))
         return nullptr;
+    if (past_end && access == GPU_WRITE)
+        gpu_page_tables_note_untracked(va, bytes); // list_note_written notes nothing past the buffer
     *out_offset = a.offset;
     if (out_gpu_va)
         *out_gpu_va = a.desktop_address;
@@ -361,19 +359,19 @@ static void list_bundle_note_pt_pin(ConsoleCommandList* self, u64 page_base, u64
 }
 
 bool list_translate_gpu(ConsoleCommandList* self, u64 address, u64 size, GpuAccess access, GpuAddress* out,
-                        bool escape_window, bool reads_window) {
+                        bool escape_window, bool reads_window, bool bounded) {
     u64 need = size ? size : 1;
     ConsoleCommandAllocator* alloc = self ? self->allocator : nullptr;
     if (!alloc) {
         // Defensive fallback without an allocator: keep sticky route pin.
         return gpu_translate(address, need, access, out, nullptr, escape_window, reads_window, false, nullptr,
-                             true);
+                             true, bounded);
     }
     bool already = console_allocator_has_pt_pin(alloc, address, need);
     bool was_pt = false;
     bool pt_pinned = false;
     if (!gpu_translate(address, need, access, out, &was_pt, escape_window, reads_window, !already, &pt_pinned,
-                       false))
+                       false, bounded))
         return false;
     if (pt_pinned) {
         u64 page_base = ALIGN_DOWN(address, MEM_PAGE_SIZE);
@@ -389,9 +387,9 @@ bool list_translate_gpu(ConsoleCommandList* self, u64 address, u64 size, GpuAcce
 }
 
 bool list_translate_gpu_address(ConsoleCommandList* self, u64 address, u64 size, GpuAccess access,
-                                u64* desktop_address) {
+                                u64* desktop_address, bool bounded) {
     GpuAddress a;
-    if (!list_translate_gpu(self, address, size, access, &a, true, false))
+    if (!list_translate_gpu(self, address, size, access, &a, true, false, bounded))
         return false;
     *desktop_address = a.desktop_address;
     if (!a.permanent && a.buffer)
@@ -406,10 +404,14 @@ static inline u32 root_page_slot(u64 page_idx) {
                  (ARRAY_COUNT(((ConsoleCommandList*)nullptr)->root_page_cache) - 1));
 }
 
+// Entries hand out addresses in their pages without translating again (list_translate_address, root_address),
+// so they hold only pages kept current whole: a page a bounded translation left partial must go through
+// gpu_translate, which widens it for an unbounded access (gpu_page_tables_kept_whole).
 static void store_root_page_cache(ConsoleCommandList* self, u64 page_va, u64 desktop_page_va, u32 epoch,
                                   u32 pin_pages, u8 flags) {
     if (!self || !pin_pages || pin_pages > 0xFFFFu ||
-        root_view_epoch_read(&g_root_view_epochs, page_va) != epoch)
+        root_view_epoch_read(&g_root_view_epochs, page_va) != epoch ||
+        !gpu_page_tables_kept_whole(page_va, (u64)pin_pages << MEM_PAGE_SHIFT))
         return;
     if (!self->root_page_gen)
         self->root_page_gen = 1;
@@ -419,7 +421,10 @@ static void store_root_page_cache(ConsoleCommandList* self, u64 page_va, u64 des
     e = {page_va, desktop_page_va, epoch, self->root_page_gen, (u16)pin_pages, flags, 0};
 }
 
-// Root descriptors and buffer views: title GPU addresses become desktop ones. Address 0 stays 0.
+// Index and vertex buffer views: title GPU addresses become desktop ones. Address 0 stays 0. The desktop
+// bounds the view to `size` bytes, so the translation is bounded: partial pages go to the page tables'
+// bounded path, while the root page cache only ever holds pages kept current whole (root_address stores
+// unbounded translations, see store_root_page_cache).
 u64 list_translate_address(ConsoleCommandList* self, u64 address, u64 size, GpuAccess access) {
     if (!address)
         return 0;
@@ -439,7 +444,7 @@ u64 list_translate_address(ConsoleCommandList* self, u64 address, u64 size, GpuA
     u64 out = 0;
     if (list_window_address(self, address, size, &out))
         return out;
-    if (!list_translate_gpu_address(self, address, need, access, &out))
+    if (!list_translate_gpu_address(self, address, need, access, &out, true))
         LOG_W_ONCE("d3d12", "GPU address 0x%llx is outside GPU-visible memory", address);
     return out;
 }
@@ -578,7 +583,8 @@ static u64 root_address(ConsoleCommandList* self, u64 address, u64 reach, GpuAcc
         u64 pin_pages = pin_bytes >> MEM_PAGE_SHIFT;
         store_root_page_cache(self, page_va, a.desktop_address - (address - page_va), cur_epoch,
                               (u32)pin_pages, rp_flags);
-        if (cached && pin_pages < (1ull << ROOT_VIEW_PAGES_BITS)) {
+        if (cached && pin_pages < (1ull << ROOT_VIEW_PAGES_BITS) &&
+            gpu_page_tables_kept_whole(page_va, pin_bytes)) {
             u64 updated = 0;
             if (root_view_entry_merge(seen, base_key, pin_pages, need_flags, &updated))
                 *cached = updated;

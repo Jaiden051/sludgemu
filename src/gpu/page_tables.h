@@ -62,9 +62,13 @@ struct PtTrackedWrites {
 // allocator-less fallbacks), sets the sticky PT_ENTRY_ROUTE_PIN on every page served so such pages keep
 // the armed (EMPTY/STALE) behaviour across unmap/remap cycles. Command-list recordings and buffer resources
 // use lifetime-scoped `pin_view` pins instead.
+// `bounded`: the GPU reaches [address, address + size) through this translation and nothing more of its
+// pages (a descriptor buffer view whose desktop view is bounded to exactly that range, a copy, an index
+// buffer...). The page tables then keep only the 4 KiB sub-pages it covers current, and watch only those
+// for CPU writes. Any other translation (false) reaches the pages whole.
 bool gpu_translate(u64 address, u64 size, GpuAccess access, GpuAddress* out, bool* out_page_table = nullptr,
                    bool escape_window = false, bool reads_window = false, bool pin_view = false,
-                   bool* out_pt_pinned = nullptr, bool route_pin = false);
+                   bool* out_pt_pinned = nullptr, bool route_pin = false, bool bounded = false);
 
 // Acquires an additional per-page view pin over an already-pinned single-segment range [address, address +
 // size). Returns false if the range is invalid or its segment does not exist.
@@ -205,6 +209,11 @@ bool gpu_page_tables_any_gpu_newer_tile(u64 address, u64 size);
 // Lock-free check whether every page of [address, address + size) is already routed to PT_ENTRY_WINDOW.
 bool gpu_page_tables_is_window(u64 address, u64 size);
 
+// Lock-free check that no page of [address, address + size) names a tile kept current for part of it only
+// (a bounded translation's, see gpu_translate). Caches that hand out addresses of whole pages without
+// translating again store only such pages: a partial page has to go through gpu_translate each time.
+bool gpu_page_tables_kept_whole(u64 address, u64 size);
+
 // Lock-free check whether any page of [address, address + size) is mapped to a page-table tile in
 // either segment covering it. Such a page's tile may hold GPU-written data newer than title memory
 // (see gpu_page_tables_any_gpu_newer_tile, which takes the page-tables lock and must not be called
@@ -235,6 +244,8 @@ struct PageTableUsage {
     u64 stale_generations;
     u64 owner_mismatches;
     u64 mask_mismatches;
+    u64 watch_faults;      // CPU writes that ended a unit's watch so far
+    u64 unreported_writes; // units taken whose watch a write had ended before its report arrived
     // Snapshots (see page_tables.cpp): units holding one (logical, bounded by SNAPSHOT_MAX), those of
     // them sharing the zero page, the buffers the rest hold, and spare buffers cached for reuse.
     u64 snapshots;
@@ -252,6 +263,11 @@ void gpu_page_tables_usage(PageTableUsage* out);
 // --fail-snapshot: drives the real materialization of a shared zero snapshot with its buffer allocation
 // made to fail, so the process must stop at that gate. Returns only if it did not.
 void gpu_page_tables_test_snapshot_oom();
+// The entry (gpu/page_entries.h) of title page `address` in the segment starting in its granule, 0 if none.
+u32 gpu_page_tables_test_entry(u64 address);
+// Ends the page tables' write watch over exactly [address, address + size) without a report, as a CPU
+// write does in the moment before its report arrives.
+void gpu_page_tables_test_end_watch(u64 address, u64 size);
 #endif
 
 // Non-blocking diagnostic dump of GPU page-table submission and fence state (for fatal crash logs).

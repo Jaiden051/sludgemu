@@ -17,7 +17,9 @@
 // work (one that noted nothing, or whose flush hasn't run yet): it goes to title memory. Either way the
 // snapshot takes the new value. GPU work running meanwhile on other queues (the page tables' queue doesn't
 // wait for it) loses nothing: a dword it writes later than the pass reads it still differs from the
-// snapshot. A dword both wrote is the CPU's (the title raced its own GPU work there).
+// snapshot. A dword both wrote is the CPU's (the title raced its own GPU work there). The 4 KiB in the
+// entry's high half just joined the unit's reach: no GPU work wrote them, and the tile and the snapshot
+// hold nothing of them, so title memory goes to both as it is.
 
 // cs_mark (written by copies and other non-shader writes): notes the dwords of [a + b << 32, + c bytes)
 // that are in eager units, as translated stores do.
@@ -104,14 +106,21 @@ void cs_flush(uint t : SV_GroupIndex, uint3 group : SV_GroupID) {
 void cs_sync(uint t : SV_GroupIndex, uint3 group : SV_GroupID) {
     uint2 entry = list.Load2(group.x * 8);
     uint slot = entry.x;
+    uint fills = entry.y >> 16;
     RWByteAddressBuffer tile = ResourceDescriptorHeap[slot * 2];
     RWByteAddressBuffer mem = ResourceDescriptorHeap[slot * 2 + 1];
-    for (uint parts = entry.y; parts != 0; parts &= parts - 1) {
-        uint at = firstbitlow(parts) * 4096 + t * 16;
+    for (uint parts = (entry.y | fills) & 0xFFFF; parts != 0; parts &= parts - 1) {
+        uint part = firstbitlow(parts);
+        uint at = part * 4096 + t * 16;
         uint snap = slot * SNAPSHOT_BYTES + at;
+        uint4 mv = mem.Load4(at);
+        if ((fills >> part) & 1) {
+            tile.Store4(at, mv);
+            snapshots.Store4(snap, mv);
+            continue;
+        }
         uint4 s = snapshots.Load4(snap);
         uint4 tv = tile.Load4(at);
-        uint4 mv = mem.Load4(at);
         [unroll] for (uint k = 0; k < 4; k++) {
             if (mv[k] != s[k]) {
                 tile.Store(at + k * 4, mv[k]);

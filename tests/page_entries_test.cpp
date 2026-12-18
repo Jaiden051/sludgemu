@@ -52,6 +52,68 @@ static void test_entry_encoding() {
     CHECK(pt_entry_tile(tile_entry(41, true) | PT_ENTRY_PARTIAL_WRITE) == 41);
     CHECK(pt_entry_tile(PT_ENTRY_STALE) == PT_NO_TILE &&
           pt_entry_tile(PT_ENTRY_PREFER_WINDOW) == PT_NO_TILE && pt_entry_tile(0) == PT_NO_TILE);
+    // The flag bits and the value don't overlap, and the specials stay the top values of the field.
+    const u32 flags[] = {PT_ENTRY_PARTIAL_READ, PT_ENTRY_ROUTE_PIN, PT_ENTRY_PARTIAL_WRITE,
+                         PT_ENTRY_WRITABLE};
+    u32 all = PT_ENTRY_VALUE;
+    for (u32 i = 0; i < ARRAY_COUNT(flags); i++) {
+        CHECK((all & flags[i]) == 0);
+        all |= flags[i];
+    }
+    CHECK(all == 0xFFFFFFFFu);
+    CHECK(PT_ENTRY_STALE == PT_ENTRY_VALUE && PT_ENTRY_EMPTY == PT_ENTRY_VALUE - 1 &&
+          PT_ENTRY_WINDOW == PT_ENTRY_VALUE - 2 && PT_ENTRY_PREFER_WINDOW == PT_ENTRY_VALUE - 3);
+    CHECK((PT_ENTRY_LOGICAL_ZERO & PT_ENTRY_VALUE) == PT_ENTRY_EMPTY &&
+          !pt_entry_mapped(PT_ENTRY_LOGICAL_ZERO));
+    // A partial tile is still mapped, to the same tile; the specials never are.
+    CHECK(pt_entry_mapped(tile_entry(41, false) | PT_ENTRY_PARTIAL_READ));
+    CHECK(pt_entry_tile(tile_entry(41, true) | PT_ENTRY_PARTIAL_READ | PT_ENTRY_PARTIAL_WRITE) == 41);
+    CHECK(pt_entry_tile(tile_entry(PT_ENTRY_PREFER_WINDOW - 2, false) | PT_ENTRY_PARTIAL_READ) ==
+          PT_ENTRY_PREFER_WINDOW - 2); // the highest tile an entry names
+    CHECK(!pt_entry_mapped(PT_ENTRY_EMPTY | PT_ENTRY_PARTIAL_READ) &&
+          !pt_entry_mapped(PT_ENTRY_STALE | PT_ENTRY_PARTIAL_READ));
+    CHECK(!pt_entry_route_satisfied(tile_entry(41, false) | PT_ENTRY_PARTIAL_READ));
+    CHECK(pt_entry_route_satisfied(PT_ENTRY_WINDOW | PT_ENTRY_PARTIAL_READ));
+    // The address directory publishes whole tiles only.
+    CHECK(pt_entry_publishable(tile_entry(41, true) | PT_ENTRY_PARTIAL_WRITE | PT_ENTRY_ROUTE_PIN));
+    CHECK(!pt_entry_publishable(tile_entry(41, false) | PT_ENTRY_PARTIAL_READ));
+    CHECK(!pt_entry_publishable(PT_ENTRY_LOGICAL_ZERO) && !pt_entry_publishable(PT_ENTRY_WINDOW));
+}
+
+// Runs of a 4 KiB sub-page mask, in order, as watches over a unit's reach are laid out.
+static void test_mask_runs() {
+    struct Case {
+        u16 mask;
+        u32 runs;
+        u32 start[8];
+        u32 count[8];
+    };
+    const Case cases[] = {
+        {0x0000u, 0, {}, {}},
+        {0xFFFFu, 1, {0}, {16}},
+        {0x0001u, 1, {0}, {1}},
+        {0x8000u, 1, {15}, {1}},
+        {0x0F0Fu, 2, {0, 8}, {4, 4}},
+        {0x8001u, 2, {0, 15}, {1, 1}},
+        {0x5555u, 8, {0, 2, 4, 6, 8, 10, 12, 14}, {1, 1, 1, 1, 1, 1, 1, 1}},
+        {0x7FFEu, 1, {1}, {14}},
+    };
+    for (u32 c = 0; c < ARRAY_COUNT(cases); c++) {
+        const Case& k = cases[c];
+        u32 n = 0;
+        u16 rebuilt = 0;
+        for (u32 at = 0, start, count; pt_mask_next_run(k.mask, &at, &start, &count); n++) {
+            CHECK(n < k.runs && start == k.start[n] && count == k.count[n]);
+            CHECK(at == start + count);
+            rebuilt |= pt_mask_run_bits(start, count);
+        }
+        CHECK(n == k.runs && rebuilt == k.mask);
+    }
+    // Starting past a run skips it.
+    u32 at = 5, start = 0, count = 0;
+    CHECK(pt_mask_next_run(0x0F0Fu, &at, &start, &count) && start == 8 && count == 4 && at == 12);
+    CHECK(!pt_mask_next_run(0x0F0Fu, &at, &start, &count) && at == 16);
+    CHECK(pt_mask_run_bits(0, 16) == 0xFFFFu && pt_mask_run_bits(3, 2) == 0x0018u);
 }
 
 // A page in granule 1 lies in segment 1 and in segment 0 (which reaches 4 GiB): both entries count. An
@@ -409,6 +471,21 @@ static void test_page_diff() {
         CHECK((memcmp(before + hp * 1024, now + hp * 1024, 4096) == 0) == expect_eq);
     }
     CHECK(page_diff_masked(now, before, 0, runs) == 0);
+
+    // Sub-pages that just joined a unit's reach go up whole, even where `before` matches title memory:
+    // of sub-pages 0, 1, 3 and 4 only dword 5 of sub-page 1 differs, 3 and 4 are whole, and sub-page 6
+    // (which differs too) is outside the mask.
+    memcpy(before, now, PT_PAGE_SIZE);
+    now[1024 + 5] ^= 1u;
+    now[6 * 1024] ^= 1u;
+    n = page_diff_masked(now, before, 0x001Bu, runs, 0x0018u);
+    CHECK(n == 2);
+    CHECK(runs[0].first == 1024 + 5 && runs[0].count == 1);
+    CHECK(runs[1].first == 3 * 1024 && runs[1].count == 2 * 1024);
+    // Whole sub-pages outside the mask aren't runs; a whole mask with whole sub-pages isn't page_diff.
+    CHECK(page_diff_masked(now, before, 0x0002u, runs, 0x0018u) == 1 && runs[0].first == 1024 + 5);
+    n = page_diff_masked(now, before, 0xFFFFu, runs, 0x8000u);
+    CHECK(n == 3 && runs[1].first == 6 * 1024 && runs[2].first == 15 * 1024 && runs[2].count == 1024);
 
     free(before);
     free(now);
@@ -954,6 +1031,7 @@ void test_page_entries() {
     test_pt_pin_cache_and_segment_bounds();
     test_pt_pin_batch();
     test_pt_subpage_mask_4k();
+    test_mask_runs();
     test_flush_and_return_predicates();
     test_eager_gpu_va();
     test_counts_across_segments_and_aliases();

@@ -356,13 +356,14 @@ static BufferView buffer_view(u64 buffer_address, u64 first_element, u32 num_ele
     u64 bytes = (u64)num_elements * element_bytes;
     // A raw view reaches no further than the most bytes a buffer view holds (raw_view_range cuts it there):
     // the rest isn't translated, so that a longer range (an unbounded one) still gets the part it can show.
+    // The desktop view is bounded to what is translated: the page tables keep only that current.
     const u64 raw_reach = 4ull << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP;
     u64 translate_bytes = v.raw && bytes > raw_reach ? raw_reach : bytes;
     GpuAddress a;
     bool is_pt = false;
     bool pt_pinned = false;
     if (!gpu_translate(base, translate_bytes, access, &a, &is_pt, false, reads_window, pin_view,
-                       &pt_pinned)) {
+                       &pt_pinned, false, true)) {
         if (sub_t0)
             prof_add_view_sub(1, prof_now_qpc() - sub_t0);
         return v;
@@ -839,8 +840,8 @@ static bool try_write_native_buffer(const DescriptorSlot& slot, u64 address, u64
             have_translated = true;
             pre_is_pt = true;
         } else {
-            have_translated =
-                gpu_translate(base, translate_bytes, access, &translated, &pre_is_pt, false, reads_window);
+            have_translated = gpu_translate(base, translate_bytes, access, &translated, &pre_is_pt, false,
+                                            reads_window, false, nullptr, false, true); // a bounded view
         }
         if (sub_t0)
             prof_add_view_sub(1, prof_now_qpc() - sub_t0);
@@ -968,8 +969,8 @@ void write_constant_buffer_view(u64 address, u64 size, D3D12_CPU_DESCRIPTOR_HAND
         translate_bytes = rounded > raw_reach ? raw_reach : rounded;
         GpuAddress a;
         u64 sub_t0 = prof_enabled() ? prof_now_qpc() : 0;
-        bool ok =
-            gpu_translate(address, translate_bytes, GPU_READ, &a, &is_pt, false, false, pin_view, &pt_pinned);
+        bool ok = gpu_translate(address, translate_bytes, GPU_READ, &a, &is_pt, false, false, pin_view,
+                                &pt_pinned, false, true); // a bounded view
         if (sub_t0)
             prof_add_view_sub(1, prof_now_qpc() - sub_t0);
         if (ok) {
@@ -1079,8 +1080,8 @@ bool write_raw_buffer_view(u64 address, u64 bytes, GpuAccess access, bool reads_
         translate_bytes = bytes > raw_reach ? raw_reach : bytes;
         GpuAddress a;
         u64 sub_t0 = prof_enabled() ? prof_now_qpc() : 0;
-        bool ok = gpu_translate(address, translate_bytes, access, &a, &is_pt, true, reads_window,
-                                pin_view, &pt_pinned);
+        bool ok = gpu_translate(address, translate_bytes, access, &a, &is_pt, true, reads_window, pin_view,
+                                &pt_pinned, false, true); // a bounded view
         if (sub_t0)
             prof_add_view_sub(1, prof_now_qpc() - sub_t0);
         if (ok) {

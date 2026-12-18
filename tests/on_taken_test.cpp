@@ -21,6 +21,9 @@
 //   3. Zero snapshots: a page copied back as zeros takes no buffer (units share one zero page), gets a
 //      private zero-filled one only when dwords go up into it, and gives it back when the page is zeros
 //      again.
+//   4. Partial reach: a tile kept current (and watched) only for the 4 KiB parts bounded views reach, how
+//      it widens, a GPU-written part copied back alone, and the same for an eager unit (last, with the
+//      address directory and eager units made: the cases above run without them).
 //
 // --tile-reclaim measures the completed-slot reclaim path: one heap of each class (1024 tiles = 64 MiB
 // each) and a 4 KiB slot are taken, then freed while a reserved number is outstanding, held pending,
@@ -48,10 +51,13 @@
 #include "common/types.h"
 #include "core/memory.h"
 #include "addrinterface.h"
+#include "gpu/address_directory.h"
 #include "gpu/console_layout.h"
+#include "gpu/eager_units.h"
 #include "gpu/gpu.h"
 #include "gpu/gpu_ring.h"
 #include "gpu/gpu_window.h"
+#include "gpu/page_entries.h"
 #include "gpu/page_tables.h"
 #include "gpu/texture_untile.h"
 #include "gpu/tile_pool.h"
@@ -2004,6 +2010,411 @@ static void run_window_only_read_runs(ID3D12Device* device, ID3D12CommandQueue* 
     free(expected);
 }
 
+// --- partial reach (gpu/page_tables.cpp, Reach) ----------------------------------------------------------
+
+#define PART 4096u
+
+// A page of its own (one frame, mapped once), its bytes set to a pattern the CPU wrote.
+static u8* reach_page(u32 seed) {
+    MemAddressLimits limits = {};
+    mem_gpu_window(&limits.lowest, &limits.highest);
+    u8* page = (u8*)mem_reserve_placeholder(PAGE_BYTES, limits, MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS,
+                                            PAGE_READWRITE, 0);
+    CHECK(page != nullptr);
+    if (!page)
+        return nullptr;
+    u64 frame = 0;
+    CHECK(mem_physical_alloc(1, &frame));
+    CHECK(mem_map_physical(page, 1, &frame));
+    for (u32 i = 0; i < PAGE_BYTES / 4; i++)
+        ((u32*)page)[i] = i * 0x9E3779B1u + seed;
+    return page;
+}
+
+// What the tile of the page at `page` holds now, all of it (the test reads the segment past any view):
+// after the page tables' work submitted until now (the queue waits for it).
+static void read_tile(ID3D12CommandAllocator* allocator, ID3D12GraphicsCommandList* list,
+                      ID3D12CommandQueue* queue, u32 slot, ID3D12Resource* readback, const GpuAddress& a,
+                      u64 page_offset) {
+    gpu_page_tables_submit(queue);
+    CHECK(SUCCEEDED(allocator->Reset()));
+    CHECK(SUCCEEDED(list->Reset(allocator, nullptr)));
+    list->CopyBufferRegion(readback, 0, a.buffer, page_offset, PAGE_BYTES);
+    CHECK(SUCCEEDED(list->Close()));
+    ID3D12CommandList* lists[] = {list};
+    u64 number = gpu_queue_execute(queue, slot, 1, lists);
+    gpu_queue_wait(slot, number);
+}
+
+static bool tile_part_is(ID3D12Resource* readback, u32 part, const u8* want) {
+    void* mapped = nullptr;
+    if (FAILED(readback->Map(0, nullptr, &mapped)) || !mapped)
+        return false;
+    bool same = memcmp((const u8*)mapped + (u64)part * PART, want, PART) == 0;
+    readback->Unmap(0, nullptr);
+    return same;
+}
+
+static u32 tile_dword(ID3D12Resource* readback, u64 offset) {
+    void* mapped = nullptr;
+    if (FAILED(readback->Map(0, nullptr, &mapped)) || !mapped)
+        return 0;
+    u32 v = *(const u32*)((const u8*)mapped + offset);
+    readback->Unmap(0, nullptr);
+    return v;
+}
+
+static u64 watch_faults() {
+    PageTableUsage usage = {};
+    gpu_page_tables_usage(&usage);
+    return usage.watch_faults;
+}
+
+// Copies `bytes` of `value` repeated into the tile at byte `offset` of the page at `page_offset`, as GPU
+// work that may write the page (the production admission and final preparation, see gpu_write).
+static u64 gpu_fill(ID3D12Device* device, ID3D12CommandAllocator* allocator, ID3D12GraphicsCommandList* list,
+                    ID3D12CommandQueue* queue, u32 slot, const GpuAddress& a, u64 page_offset, u64 offset,
+                    u32 value, u64 bytes) {
+    static u32 words[PART / 4];
+    for (u32 i = 0; i < PART / 4; i++)
+        words[i] = value;
+    ID3D12Resource* upload = make_upload(device, bytes, words);
+    CHECK(upload != nullptr);
+    if (!upload)
+        return 0;
+    GpuAddress at = a;
+    at.offset = page_offset + offset;
+    u64 number = gpu_write(allocator, list, queue, slot, at, upload, bytes);
+    gpu_queue_wait(slot, number);
+    upload->Release();
+    return number;
+}
+
+// A tile is kept current, and watched, only for the 4 KiB parts bounded views reach: CPU writes elsewhere
+// in the page cost nothing, parts a view adds go up, an unbounded access makes the whole page current (and
+// the address directory may publish it then), and a GPU-written part copies back alone. With eager units
+// available, the same holds for an eager unit, and a part that joins its reach is filled from title memory
+// whatever its tile and snapshot held there.
+static void run_partial_reach(ID3D12Device* device, ID3D12CommandQueue* queue, u32 slot,
+                              ID3D12CommandAllocator* allocator, ID3D12GraphicsCommandList* list) {
+    ID3D12Resource* readback = make_readback(device, PAGE_BYTES, 0xCD);
+    CHECK(readback != nullptr);
+    u8* page = reach_page(0x1234567u);
+    if (!readback || !page)
+        return;
+
+    // A bounded read view over 256 bytes of part 1.
+    GpuAddress r = {};
+    bool pt = false;
+    CHECK(gpu_translate((u64)page + PART + 0x100, 256, GPU_READ, &r, &pt, false, false, false, nullptr, false,
+                        true));
+    CHECK(pt);
+    if (!pt)
+        return;
+    const u64 page_offset = r.offset - PART - 0x100;
+    CHECK(pt_entry_mapped(gpu_page_tables_test_entry((u64)page)));
+    CHECK((gpu_page_tables_test_entry((u64)page) & PT_ENTRY_PARTIAL_READ) != 0);
+    CHECK(!pt_entry_publishable(gpu_page_tables_test_entry((u64)page)));
+    read_tile(allocator, list, queue, slot, readback, r, page_offset);
+    CHECK(tile_part_is(readback, 1, page + PART));
+
+    // CPU writes outside the reach end no watch and don't go up.
+    u64 faults = watch_faults();
+    *(volatile u32*)(page + 3 * PART + 8) = 0xA1B2C3D4u;
+    *(volatile u32*)(page + 5 * PART + 8) = 0x0BADF00Du;
+    read_tile(allocator, list, queue, slot, readback, r, page_offset);
+    CHECK(watch_faults() == faults);
+    CHECK(tile_dword(readback, 3 * PART + 8) != 0xA1B2C3D4u);
+
+    // A CPU write inside it ends the watch and reaches the GPU.
+    *(volatile u32*)(page + PART + 0x104) = 0x600DCAFEu;
+    read_tile(allocator, list, queue, slot, readback, r, page_offset);
+    CHECK(watch_faults() == faults + 1);
+    CHECK(tile_part_is(readback, 1, page + PART));
+    CHECK(tile_dword(readback, PART + 0x104) == 0x600DCAFEu);
+
+    // A second bounded view over part 5 adds it: it goes up (with what the CPU wrote there unwatched),
+    // and from then on it is watched too. Part 3 stays out.
+    GpuAddress r5 = {};
+    CHECK(gpu_translate((u64)page + 5 * PART, 64, GPU_READ, &r5, &pt, false, false, false, nullptr, false,
+                        true));
+    read_tile(allocator, list, queue, slot, readback, r, page_offset);
+    CHECK(tile_part_is(readback, 5, page + 5 * PART));
+    CHECK(tile_dword(readback, 5 * PART + 8) == 0x0BADF00Du);
+    CHECK(tile_dword(readback, 3 * PART + 8) != 0xA1B2C3D4u);
+    faults = watch_faults();
+    *(volatile u32*)(page + 5 * PART + 12) = 0x5EED5EEDu;
+    read_tile(allocator, list, queue, slot, readback, r, page_offset);
+    CHECK(watch_faults() == faults + 1);
+    CHECK(tile_dword(readback, 5 * PART + 12) == 0x5EED5EEDu);
+
+    // An unbounded access reaches the whole page: all of it goes up, and the directory may publish it.
+    GpuAddress whole = {};
+    CHECK(gpu_translate((u64)page, PAGE_BYTES, GPU_READ, &whole, &pt));
+    CHECK(pt && whole.buffer == r.buffer);
+    read_tile(allocator, list, queue, slot, readback, r, page_offset);
+    CHECK(readback_equals(readback, page, PAGE_BYTES));
+    CHECK((gpu_page_tables_test_entry((u64)page) & PT_ENTRY_PARTIAL_READ) == 0);
+    CHECK(pt_entry_publishable(gpu_page_tables_test_entry((u64)page)));
+
+    // A GPU-written page with a bounded write view over part 2 only: part 2 alone is taken and copied
+    // back. The tile holds other bytes in part 6 (outside the reach): title memory there stays the CPU's.
+    u8* wpage = reach_page(0x7654321u);
+    if (!wpage)
+        return;
+    static u8 cpu_copy[PAGE_BYTES];
+    memcpy(cpu_copy, wpage, PAGE_BYTES);
+    GpuAddress w = {};
+    {
+        PtTrackedWrites tracked; // as a descriptor's write view: eager units can follow it
+        CHECK(gpu_translate((u64)wpage + 2 * PART, PART, GPU_WRITE, &w, &pt, false, false, false, nullptr,
+                            false, true));
+    }
+    CHECK(pt);
+    const u64 wpage_offset = w.offset - 2 * PART;
+    CHECK((gpu_page_tables_test_entry((u64)wpage) & (PT_ENTRY_PARTIAL_READ | PT_ENTRY_PARTIAL_WRITE)) ==
+          (PT_ENTRY_PARTIAL_READ | PT_ENTRY_PARTIAL_WRITE));
+    gpu_page_tables_submit(queue); // uploaded and taken
+    gpu_fill(device, allocator, list, queue, slot, w, wpage_offset, 2 * PART, 0xDEADBEEFu, PART);
+    gpu_fill(device, allocator, list, queue, slot, w, wpage_offset, 6 * PART, 0x55555555u, PART);
+    // Part 11's tile and title memory agree on what the copy back's snapshot will hold there.
+    memset(wpage + 11 * PART, 0x4B, PART);
+    memcpy(cpu_copy + 11 * PART, wpage + 11 * PART, PART);
+    gpu_fill(device, allocator, list, queue, slot, w, wpage_offset, 11 * PART, 0x4B4B4B4Bu, PART);
+    CHECK(*(volatile u32*)(wpage + 2 * PART) == 0xDEADBEEFu); // copied back
+    CHECK(*(volatile u32*)(wpage + 2 * PART + PART - 4) == 0xDEADBEEFu);
+    CHECK(memcmp(wpage, cpu_copy, 2 * PART) == 0);
+    CHECK(memcmp(wpage + 3 * PART, cpu_copy + 3 * PART, PAGE_BYTES - 3 * PART) == 0);
+
+    // The tile changes in part 11 (outside the reach), then a view adds part 11: it goes up whole from title
+    // memory, not as the dwords title memory changed against the snapshot (none did).
+    gpu_fill(device, allocator, list, queue, slot, w, wpage_offset, 11 * PART, 0x88888888u, PART);
+    GpuAddress r11 = {};
+    CHECK(gpu_translate((u64)wpage + 11 * PART, 64, GPU_READ, &r11, &pt, false, false, false, nullptr, false,
+                        true));
+    read_tile(allocator, list, queue, slot, readback, w, wpage_offset);
+    CHECK(tile_part_is(readback, 11, wpage + 11 * PART));
+    CHECK(*(volatile u32*)(wpage + 11 * PART) == 0x4B4B4B4Bu);
+
+    // Part 9's tile and title memory agree on bytes the page tables' snapshot of the tile will hold too
+    // (copied back below): a sync of part 9 would take the tile's side wherever the tile changes later.
+    memset(wpage + 9 * PART, 0x3C, PART);
+    memcpy(cpu_copy + 9 * PART, wpage + 9 * PART, PART);
+    gpu_fill(device, allocator, list, queue, slot, w, wpage_offset, 9 * PART, 0x3C3C3C3Cu, PART);
+
+    // Three more copy backs make it eager (with eager units available), its reach still parts 2 and 11.
+    if (!gpu_eager_available()) {
+        printf("on_taken: partial reach of eager units not covered (no eager units)\n");
+        readback->Release();
+        return;
+    }
+    EagerStats stats = {};
+    gpu_eager_stats(&stats);
+    for (u32 round = 0; round < 3; round++) {
+        gpu_page_tables_submit(queue); // taken again
+        gpu_fill(device, allocator, list, queue, slot, w, wpage_offset, 2 * PART, 0xC0DE0000u + round, 64);
+        CHECK(*(volatile u32*)(wpage + 2 * PART) == 0xC0DE0000u + round);
+    }
+    gpu_eager_stats(&stats);
+    CHECK(stats.added == 1 && stats.live == 1);
+    if (stats.live != 1) {
+        readback->Release();
+        return;
+    }
+    CHECK(memcmp(wpage + 3 * PART, cpu_copy + 3 * PART, PAGE_BYTES - 3 * PART) == 0);
+    CHECK((gpu_page_tables_test_entry((u64)wpage) & PT_ENTRY_PARTIAL_READ) != 0);
+    // Watched over its reach only: a CPU write elsewhere ends no watch; one in part 2 reaches the tile.
+    read_tile(allocator, list, queue, slot, readback, w, wpage_offset);
+    faults = watch_faults();
+    *(volatile u32*)(wpage + 9 * PART + 16) = 0x99999999u;
+    read_tile(allocator, list, queue, slot, readback, w, wpage_offset);
+    CHECK(watch_faults() == faults);
+    *(volatile u32*)(wpage + 2 * PART + 32) = 0x22222222u;
+    read_tile(allocator, list, queue, slot, readback, w, wpage_offset);
+    CHECK(watch_faults() == faults + 1);
+    CHECK(tile_dword(readback, 2 * PART + 32) == 0x22222222u);
+
+    // Part 9's tile now holds bytes title memory and the snapshot don't (as a tile may outside its reach). A
+    // view adds part 9: it is filled from title memory, which keeps what the CPU wrote there.
+    gpu_fill(device, allocator, list, queue, slot, w, wpage_offset, 9 * PART, 0x77777777u, PART);
+    GpuAddress r9 = {};
+    CHECK(gpu_translate((u64)wpage + 9 * PART, 256, GPU_READ, &r9, &pt, false, false, false, nullptr, false,
+                        true));
+    read_tile(allocator, list, queue, slot, readback, w, wpage_offset);
+    CHECK(*(volatile u32*)(wpage + 9 * PART + 16) == 0x99999999u);
+    CHECK(*(volatile u32*)(wpage + 9 * PART) == 0x3C3C3C3Cu);
+    CHECK(tile_part_is(readback, 9, wpage + 9 * PART));
+    // Title memory outside the reach never took the tile's bytes.
+    CHECK(memcmp(wpage + 10 * PART, cpu_copy + 10 * PART, PAGE_BYTES - 10 * PART) == 0);
+    CHECK(memcmp(wpage + 3 * PART, cpu_copy + 3 * PART, 6 * PART) == 0);
+    CHECK(*(volatile u32*)(wpage + 9 * PART + PART - 4) == 0x3C3C3C3Cu);
+    readback->Release();
+}
+
+// The dword reach_page(seed) put at byte `offset`.
+static u32 reach_pattern(u32 seed, u64 offset) {
+    return (u32)(offset / 4) * 0x9E3779B1u + seed;
+}
+
+static u64 unreported_writes() {
+    PageTableUsage usage = {};
+    gpu_page_tables_usage(&usage);
+    return usage.unreported_writes;
+}
+
+static u64 downloads() {
+    PageTableUsage usage = {};
+    gpu_page_tables_usage(&usage);
+    return usage.downloads;
+}
+
+// A page the page tables take from the CPU is watched over its reach too, a watch per run: CPU writes
+// outside the reach cost nothing, one to an untaken part inside it goes up, a taken part given back is
+// watched again at once, and a run whose watch a write ended before its report arrived is caught at the
+// next take.
+static void run_partial_reach_taken(ID3D12Device* device, ID3D12CommandQueue* queue, u32 slot,
+                                    ID3D12CommandAllocator* allocator, ID3D12GraphicsCommandList* list) {
+    ID3D12Resource* readback = make_readback(device, PAGE_BYTES, 0xCD);
+    CHECK(readback != nullptr);
+    u8* page = reach_page(0x2468ACEu);
+    if (!readback || !page)
+        return;
+    // A bounded write view over part 2 and a bounded read view over part 4: part 2 is taken, both watched.
+    GpuAddress w = {}, r = {};
+    bool pt = false;
+    {
+        PtTrackedWrites tracked;
+        CHECK(gpu_translate((u64)page + 2 * PART, PART, GPU_WRITE, &w, &pt, false, false, false, nullptr,
+                            false, true));
+    }
+    CHECK(pt);
+    CHECK(gpu_translate((u64)page + 4 * PART + 0x40, 64, GPU_READ, &r, &pt, false, false, false, nullptr,
+                        false, true));
+    CHECK(pt);
+    if (!pt)
+        return;
+    const u64 page_offset = w.offset - 2 * PART;
+    read_tile(allocator, list, queue, slot, readback, w, page_offset); // uploaded and taken
+    // (Taken title memory isn't read to compare: that would copy the page back.)
+    CHECK(tile_dword(readback, 2 * PART + 16) == reach_pattern(0x2468ACEu, 2 * PART + 16));
+    CHECK(tile_part_is(readback, 4, page + 4 * PART));
+
+    // Outside the reach: no watch ends, nothing is copied back.
+    u64 faults = watch_faults();
+    u64 copied = downloads();
+    *(volatile u32*)(page + 7 * PART + 4) = 0x7777AAAAu;
+    *(volatile u32*)(page + 15 * PART + 4) = 0xF0F0F0F0u;
+    read_tile(allocator, list, queue, slot, readback, w, page_offset);
+    CHECK(watch_faults() == faults);
+    CHECK(downloads() == copied);
+    CHECK(tile_dword(readback, 7 * PART + 4) != 0x7777AAAAu);
+
+    // An untaken part inside the reach: its watch ends, and the write goes up; the taken part stays taken.
+    *(volatile u32*)(page + 4 * PART + 0x44) = 0x44440001u;
+    read_tile(allocator, list, queue, slot, readback, w, page_offset);
+    CHECK(watch_faults() == faults + 1);
+    CHECK(downloads() == copied);
+    CHECK(tile_dword(readback, 4 * PART + 0x44) == 0x44440001u);
+    CHECK(tile_part_is(readback, 4, page + 4 * PART));
+
+    // GPU work writes part 2; the CPU reads it back. Given back, part 2 is watched: a CPU write there
+    // ends its watch and goes up, and the part is taken again.
+    gpu_fill(device, allocator, list, queue, slot, w, page_offset, 2 * PART, 0xB0B0B0B0u, PART);
+    CHECK(*(volatile u32*)(page + 2 * PART + 8) == 0xB0B0B0B0u);
+    CHECK(downloads() == copied + 1);
+    faults = watch_faults();
+    *(volatile u32*)(page + 2 * PART + 8) = 0x22220002u;
+    read_tile(allocator, list, queue, slot, readback, w, page_offset);
+    CHECK(watch_faults() == faults + 1);
+    CHECK(tile_dword(readback, 2 * PART + 8) == 0x22220002u);
+    CHECK(tile_dword(readback, 2 * PART + 12) == 0xB0B0B0B0u);
+
+    // Copied back again (part 2 untaken until the next submission), then a write ends part 4's watch
+    // before its report could arrive: the next take finds the watch gone and sends part 4 up all the same.
+    gpu_fill(device, allocator, list, queue, slot, w, page_offset, 2 * PART, 0xC1C1C1C1u, 64);
+    CHECK(*(volatile u32*)(page + 2 * PART) == 0xC1C1C1C1u);
+    faults = watch_faults();
+    u64 unreported = unreported_writes();
+    gpu_page_tables_test_end_watch((u64)page + 4 * PART, PART);
+    *(volatile u32*)(page + 4 * PART + 0x48) = 0x44440003u;
+    read_tile(allocator, list, queue, slot, readback, w, page_offset);
+    CHECK(unreported_writes() == unreported + 1);
+    CHECK(watch_faults() == faults);
+    CHECK(tile_dword(readback, 4 * PART + 0x48) == 0x44440003u);
+    CHECK(tile_part_is(readback, 4, page + 4 * PART));
+    CHECK(tile_dword(readback, 2 * PART) == 0xC1C1C1C1u);
+    // Armed again by that take: the next write to part 4 is reported.
+    *(volatile u32*)(page + 4 * PART + 0x4C) = 0x44440004u;
+    read_tile(allocator, list, queue, slot, readback, w, page_offset);
+    CHECK(watch_faults() == faults + 1);
+    CHECK(tile_dword(readback, 4 * PART + 0x4C) == 0x44440004u);
+    // Title memory outside the reach kept what the CPU wrote there.
+    CHECK(*(volatile u32*)(page + 7 * PART + 4) == 0x7777AAAAu);
+    CHECK(*(volatile u32*)(page + 15 * PART + 4) == 0xF0F0F0F0u);
+    readback->Release();
+}
+
+// Command-list work translates small exact ranges (immediate writes, query results, indirect counts) as
+// bounded: a page reached so at several offsets stays partial, each offset's part current when it is used,
+// and caches of whole pages refuse it until an unbounded access widens it.
+static void run_bounded_list_translations(ID3D12Device* device, ID3D12CommandQueue* queue, u32 slot,
+                                          ID3D12CommandAllocator* allocator,
+                                          ID3D12GraphicsCommandList* list) {
+    ID3D12Resource* readback = make_readback(device, PAGE_BYTES, 0xCD);
+    CHECK(readback != nullptr);
+    u8* page = reach_page(0x13579BDu);
+    if (!readback || !page)
+        return;
+    static const u32 parts[] = {0, 3, 8, 13, 3, 0};
+    static const u64 sizes[] = {8, 16, 8, 16, 8, 16};
+    GpuAddress a = {};
+    u64 page_offset = 0;
+    for (u32 i = 0; i < ARRAY_COUNT(parts); i++) {
+        u64 at = (u64)parts[i] * PART + 0x80 + i * 0x10;
+        u32 value = 0x51000000u + i;
+        *(volatile u32*)(page + at) = value; // before (or since) the part joined the reach
+        bool pt = false;
+        CHECK(gpu_translate((u64)page + at, sizes[i], GPU_READ, &a, &pt, false, false, false, nullptr, false,
+                            true));
+        CHECK(pt);
+        if (!pt)
+            break;
+        page_offset = a.offset - at;
+        CHECK((gpu_page_tables_test_entry((u64)page) & PT_ENTRY_PARTIAL_READ) != 0);
+        CHECK(!gpu_page_tables_kept_whole((u64)page, PAGE_BYTES));
+        read_tile(allocator, list, queue, slot, readback, a, page_offset);
+        CHECK(tile_dword(readback, at) == value);
+        CHECK(tile_part_is(readback, parts[i], page + (u64)parts[i] * PART));
+    }
+    // Parts no translation named stay out.
+    u64 faults = watch_faults();
+    *(volatile u32*)(page + 6 * PART) = 0x66666666u;
+    read_tile(allocator, list, queue, slot, readback, a, page_offset);
+    CHECK(watch_faults() == faults);
+    // An 8-byte write (an immediate value) to part 10 is bounded too: it joins the reach and the write mask.
+    GpuAddress wv = {};
+    bool pt = false;
+    CHECK(gpu_translate((u64)page + 10 * PART + 8, 8, GPU_WRITE, &wv, &pt, false, false, false, nullptr,
+                        false, true));
+    CHECK(pt);
+    u32 entry = gpu_page_tables_test_entry((u64)page);
+    CHECK((entry & (PT_ENTRY_PARTIAL_READ | PT_ENTRY_PARTIAL_WRITE | PT_ENTRY_WRITABLE)) ==
+          (PT_ENTRY_PARTIAL_READ | PT_ENTRY_PARTIAL_WRITE | PT_ENTRY_WRITABLE));
+    read_tile(allocator, list, queue, slot, readback, a, page_offset); // part 10 up, then taken
+    CHECK(tile_dword(readback, 10 * PART + 32) == reach_pattern(0x13579BDu, 10 * PART + 32));
+    gpu_fill(device, allocator, list, queue, slot, wv, page_offset, 10 * PART + 8, 0xABCD0010u, 8);
+    CHECK(*(volatile u32*)(page + 10 * PART + 8) == 0xABCD0010u); // copied back
+    CHECK(*(volatile u32*)(page + 6 * PART) == 0x66666666u);      // outside the reach: the CPU's
+    // Unbounded, the page is whole: everything goes up, and whole-page caches may hold it.
+    GpuAddress whole = {};
+    CHECK(gpu_translate((u64)page, PAGE_BYTES, GPU_READ, &whole, &pt));
+    read_tile(allocator, list, queue, slot, readback, a, page_offset);
+    CHECK(gpu_page_tables_kept_whole((u64)page, PAGE_BYTES));
+    CHECK(tile_dword(readback, 6 * PART) == 0x66666666u);
+    CHECK(tile_part_is(readback, 6, page + 6 * PART));
+    readback->Release();
+}
+
 int main(int argc, char** argv) {
     bool tile_reclaim = false;
     test_fail_page = argc == 2 && strcmp(argv[1], "--fail-page") == 0;
@@ -2380,6 +2791,12 @@ int main(int argc, char** argv) {
     run_mixed_read_runs(device, queue, slot, allocator, list);
     run_window_only_read_runs(device, queue, slot, allocator, list);
     run_frame_read_pack(device, queue, slot, allocator, list);
+    // Last: eager units exist from here on, which the cases above don't expect.
+    gpu_directory_init();
+    gpu_eager_init();
+    run_partial_reach(device, queue, slot, allocator, list);
+    run_partial_reach_taken(device, queue, slot, allocator, list);
+    run_bounded_list_translations(device, queue, slot, allocator, list);
 
     // The page tables' tiles are the only domain this test allocates, and the class's live/pending
     // split adds up to its used tiles.
