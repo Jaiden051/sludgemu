@@ -118,6 +118,7 @@ struct AllocatorChunk {
 struct AllocatorScratch {
     ID3D12Resource* buffer;
     u32 size;
+    u32 used;
 };
 
 // Upload memory of our own for work recordings add (tables of batched indirect record checks): written by
@@ -144,8 +145,6 @@ struct ConsoleCommandAllocator {
     u32 chunk_used;    // bytes of it handed out
     AllocatorScratch* scratch;
     u32 scratch_count;
-    u32 scratch_current; // as current_chunk / chunk_used, for `scratch`
-    u32 scratch_used;
     AllocatorUpload* upload;
     u32 upload_count;
     u32 upload_current; // as current_chunk / chunk_used, for `upload`

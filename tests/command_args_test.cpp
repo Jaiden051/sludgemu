@@ -2,6 +2,7 @@
 
 #include <string.h>
 
+#include "hle/d3d12/allocator_scratch.h"
 #include "hle/d3d12/command_args.h"
 #include "hle/d3d12/root_view_cache.h"
 #include "test.h"
@@ -326,6 +327,57 @@ static void test_root_view_cache() {
     CHECK(entry4 == (base_key | (2ull << ROOT_VIEW_FLAG_BITS) | 4ull));
 }
 
+static void test_allocator_scratch() {
+    // Sub-power-of-two bucket ladder: 64 KiB small chunk, 512K/1M/2M, then half-step powers of two to 256M.
+    CHECK(allocator_scratch_bucket_size(0) == KiB(64));
+    CHECK(allocator_scratch_bucket_size(1) == KiB(64));
+    CHECK(allocator_scratch_bucket_size(KiB(64)) == KiB(64));
+    CHECK(allocator_scratch_bucket_size(KiB(64) + 1) == KiB(512));
+    CHECK(allocator_scratch_bucket_size(KiB(512)) == KiB(512));
+    CHECK(allocator_scratch_bucket_size(KiB(512) + 1) == MiB(1));
+    CHECK(allocator_scratch_bucket_size(MiB(1)) == MiB(1));
+    CHECK(allocator_scratch_bucket_size(MiB(1) + 1) == MiB(2));
+    CHECK(allocator_scratch_bucket_size(MiB(2)) == MiB(2));
+    CHECK(allocator_scratch_bucket_size(MiB(2) + 1) == MiB(3));
+    CHECK(allocator_scratch_bucket_size(MiB(3)) == MiB(3));
+    CHECK(allocator_scratch_bucket_size(MiB(3) + 1) == MiB(4));
+    CHECK(allocator_scratch_bucket_size(MiB(4)) == MiB(4));
+    CHECK(allocator_scratch_bucket_size(MiB(5)) == MiB(6));
+    CHECK(allocator_scratch_bucket_size(MiB(7)) == MiB(8));
+    CHECK(allocator_scratch_bucket_size(MiB(10)) == MiB(12));
+    CHECK(allocator_scratch_bucket_size(MiB(17)) == MiB(24));
+    CHECK(allocator_scratch_bucket_size(MiB(33)) == MiB(48));
+    CHECK(allocator_scratch_bucket_size(MiB(193)) == MiB(256));
+    CHECK(allocator_scratch_bucket_size(MiB(256) + 1) == MiB(256) + KiB(64));
+
+    // Pool match ceilings keep 64 KiB overflow chunks from taking multi-MiB BVH buffers.
+    CHECK(allocator_scratch_pool_max_match(KiB(64)) == KiB(256));
+    CHECK(allocator_scratch_pool_max_match(KiB(512)) == MiB(1));
+    CHECK(allocator_scratch_pool_max_match(MiB(12)) == MiB(24));
+
+    // Pool admission & victim selection.
+    const u32 sizes1[3] = {MiB(48), MiB(16), MiB(16)};
+    const u64 parked1[3] = {1000, 2000, 2000};
+    // Direct fit (80 + 16 <= 96 MiB).
+    CHECK(allocator_scratch_pool_can_admit(sizes1, parked1, 3, MiB(80), MiB(16), 2000));
+    // Oversized > 96 MiB never admitted.
+    CHECK(!allocator_scratch_pool_can_admit(sizes1, parked1, 3, 0, MiB(128), 2000));
+    // Burst buffer > 32 MiB never displaces active entries when pool would exceed 96 MiB.
+    CHECK(!allocator_scratch_pool_can_admit(sizes1, parked1, 3, MiB(80), MiB(48), 3000));
+    // Steady-state buffer <= 32 MiB admits when older entries can free enough bytes.
+    CHECK(allocator_scratch_pool_can_admit(sizes1, parked1, 3, MiB(80), MiB(24), 2000));
+    // Same-tick entries cannot be evicted: refuses rather than doing pointless partial eviction.
+    const u32 sizes2[3] = {MiB(4), MiB(48), MiB(32)};
+    const u64 parked2[3] = {1000, 2000, 2000};
+    CHECK(!allocator_scratch_pool_can_admit(sizes2, parked2, 3, MiB(84), MiB(24), 2000));
+
+    // Victim picks strictly oldest first, largest on equal parked_ms, -1 if none older.
+    const u32 vsizes[3] = {MiB(8), MiB(32), MiB(16)};
+    const u64 vparked[3] = {1000, 1000, 2000};
+    CHECK(allocator_scratch_pool_pick_victim(vsizes, vparked, 3, 2000) == 1);
+    CHECK(allocator_scratch_pool_pick_victim(vsizes, vparked, 3, 1000) == -1);
+}
+
 void test_command_args() {
     test_copy_flags();
     test_quad_sample_mask();
@@ -336,4 +388,5 @@ void test_command_args() {
     test_copyable_footprints();
     test_copyable_footprints_match_desktop();
     test_root_view_cache();
+    test_allocator_scratch();
 }
