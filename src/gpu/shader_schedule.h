@@ -141,3 +141,8 @@ u64 shader_wait_budget_begin(ShaderWaitBudget* b, u64 now_us, bool dispatch);
 // A wait shader_wait_budget_begin gave a deadline ends at `now_us`, at the deadline or before (or a
 // little after: the overrun is paid back), or when the dispatch's build is done.
 void shader_wait_budget_end(ShaderWaitBudget* b, u64 now_us);
+
+// Milliseconds until the next idle DXIL shrink sweep is due (0: due now).
+// Uses signed subtraction so a stale `last_shrink_ms` read behind a concurrent claim waits a full
+// interval instead of wrapping into a huge elapsed time.
+u32 shader_dxil_shrink_wait_ms(u64 last_shrink_ms, u64 now_ms, u32 interval_ms);

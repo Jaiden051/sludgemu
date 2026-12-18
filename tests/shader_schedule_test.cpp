@@ -319,6 +319,28 @@ static void test_wait_budget_bounds() {
     CHECK(most * SIM_STEP_US <= BURST + (u64)SIM_WINDOW * SIM_STEP_US / SHARE + SIM_SLACK_US);
 }
 
+static void test_dxil_shrink_wait() {
+    // Zero interval or never shrunk yet: due immediately.
+    CHECK(shader_dxil_shrink_wait_ms(1000, 1000, 0) == 0);
+    CHECK(shader_dxil_shrink_wait_ms(0, 1, 5000) == 0);
+    CHECK(shader_dxil_shrink_wait_ms(0, 50000, 5000) == 0);
+    // Just shrunk or partial interval elapsed (trickle wakeup keeps remaining time instead of resetting).
+    CHECK(shader_dxil_shrink_wait_ms(10000, 10000, 5000) == 5000);
+    CHECK(shader_dxil_shrink_wait_ms(10000, 11234, 5000) == 3766);
+    CHECK(shader_dxil_shrink_wait_ms(10000, 14999, 5000) == 1);
+    // Exact boundary and overdue: due now.
+    CHECK(shader_dxil_shrink_wait_ms(10000, 15000, 5000) == 0);
+    CHECK(shader_dxil_shrink_wait_ms(10000, 75800, 5000) == 0);
+    // Stale clock behind a concurrent claim: signed negative elapsed waits a full interval (no wrap).
+    CHECK(shader_dxil_shrink_wait_ms(10000, 9995, 5000) == 5000);
+    CHECK(shader_dxil_shrink_wait_ms(10000, 1, 5000) == 5000);
+    // 64-bit tick wraparound: remaining time and due boundary still compute accurately.
+    const u64 near_max = ~0ull - 99;
+    CHECK(shader_dxil_shrink_wait_ms(near_max, 50, 5000) == 4850);
+    CHECK(shader_dxil_shrink_wait_ms(near_max, 4900, 5000) == 0);
+    CHECK(shader_dxil_shrink_wait_ms(near_max, 5000, 5000) == 0);
+}
+
 void test_shader_schedule() {
     test_schedule_for_machine();
     test_compile_admission();
@@ -326,4 +348,5 @@ void test_shader_schedule() {
     test_pick();
     test_wait_budget();
     test_wait_budget_bounds();
+    test_dxil_shrink_wait();
 }

@@ -1231,7 +1231,7 @@ static void build_program(Worker& w, ShaderProgram* p, bool urgent) {
 
 // One heartbeat for idle DXIL release: the shrink throttle, the idle worker's wake cadence and
 // the idle age a payload must reach (twice the interval) all derive from it.
-#define DXIL_SHRINK_INTERVAL_MS 15000
+#define DXIL_SHRINK_INTERVAL_MS 5000
 #define DXIL_IDLE_MS            (2 * DXIL_SHRINK_INTERVAL_MS)
 
 static volatile LONG64 g_last_dxil_shrink_ms = 0;
@@ -1249,11 +1249,12 @@ static bool maybe_shrink_dxil() {
     // its winner (whose newer timestamp later calls measure from).
     LONG64 prev = g_last_dxil_shrink_ms;
     u64 now_ms = GetTickCount64();
-    if ((LONG64)(now_ms - (u64)prev) < DXIL_SHRINK_INTERVAL_MS)
+    if (!now_ms)
+        now_ms = 1; // keep 0 reserved for "never shrunk yet"
+    if (shader_dxil_shrink_wait_ms((u64)prev, now_ms, DXIL_SHRINK_INTERVAL_MS) != 0)
         return false;
-    return InterlockedCompareExchange64(&g_last_dxil_shrink_ms, (LONG64)now_ms, prev) == prev
-               ? shrink_dxil()
-               : false;
+    return InterlockedCompareExchange64(&g_last_dxil_shrink_ms, (LONG64)now_ms, prev) == prev ? shrink_dxil()
+                                                                                              : false;
 }
 
 // Logs what the workers did since the last report, once the queue drains after enough programs (a
@@ -1269,8 +1270,10 @@ static void report_drained(const LARGE_INTEGER& start) {
     long compile_waits = g_stats.compile_waits;
     u64 compile_peak = g_stats.compile_peak;
     ReleaseSRWLockExclusive(&g_job_lock);
-    if (!report)
+    if (!report) {
+        maybe_shrink_dxil();
         return;
+    }
     u64 ir_released = (u64)InterlockedExchange64(&g_ir_released_bytes, 0);
     LARGE_INTEGER now, frequency;
     QueryPerformanceCounter(&now);
@@ -1315,14 +1318,24 @@ static DWORD WINAPI worker_main(void* param) {
                 AcquireSRWLockExclusive(&g_job_lock);
                 continue;
             }
-            DWORD wait_ms =
-                g_compiles.count ? 500 : (w.index == 0 ? DXIL_SHRINK_INTERVAL_MS : INFINITE);
-            if (!SleepConditionVariableSRW(&g_job_ready, &g_job_lock, wait_ms, 0) &&
-                GetLastError() == ERROR_TIMEOUT && w.index == 0 && queues_empty()) {
-                ReleaseSRWLockExclusive(&g_job_lock);
-                maybe_shrink_dxil();
-                AcquireSRWLockExclusive(&g_job_lock);
+            DWORD wait_ms = INFINITE;
+            if (g_compiles.count) {
+                wait_ms = 500;
+            } else if (w.index == 0) {
+                u64 now_ms = GetTickCount64();
+                if (!now_ms)
+                    now_ms = 1;
+                u32 rem_ms =
+                    shader_dxil_shrink_wait_ms((u64)g_last_dxil_shrink_ms, now_ms, DXIL_SHRINK_INTERVAL_MS);
+                if (rem_ms == 0) {
+                    ReleaseSRWLockExclusive(&g_job_lock);
+                    maybe_shrink_dxil();
+                    AcquireSRWLockExclusive(&g_job_lock);
+                    continue;
+                }
+                wait_ms = rem_ms;
             }
+            SleepConditionVariableSRW(&g_job_ready, &g_job_lock, wait_ms, 0);
         }
         g_active++;
         // Queuing wakes one thread, and the end of a job brings back only the thread that ran it: one
@@ -1659,13 +1672,15 @@ u64 shader_program_release_dxil(ShaderProgram* p, bool* had_dxil) {
 }
 
 static bool shrink_dxil() {
+    if (!g_programs)
+        return false;
     u64 freed = 0;
     u32 shrunk = 0;
     u64 now = GetTickCount64();
     AcquireSRWLockShared(&g_program_lock);
     for (u32 i = 0; i < PROGRAM_TABLE_SIZE; i++) {
         ShaderProgram* p = g_programs[i];
-        if (!p || p->state != PROGRAM_READY || !p->stored)
+        if (!p || p->state != PROGRAM_READY || !p->stored || !*(void* const volatile*)&p->binary.dxil)
             continue;
         // Only programs idle for DXIL_IDLE_MS let go (verdict under binary_lock in release_dxil):
         // hot ones keep their DXIL resident.

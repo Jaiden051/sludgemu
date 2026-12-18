@@ -181,3 +181,14 @@ void shader_wait_budget_end(ShaderWaitBudget* b, u64 now_us) {
     if (b->waiters)
         b->waiters--;
 }
+
+u32 shader_dxil_shrink_wait_ms(u64 last_shrink_ms, u64 now_ms, u32 interval_ms) {
+    if (!interval_ms || !last_shrink_ms)
+        return 0;
+    s64 elapsed = (s64)(now_ms - last_shrink_ms);
+    if (elapsed < 0)
+        return interval_ms;
+    if ((u64)elapsed >= (u64)interval_ms)
+        return 0;
+    return (u32)((u64)interval_ms - (u64)elapsed);
+}
