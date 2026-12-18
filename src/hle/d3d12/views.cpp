@@ -997,41 +997,72 @@ void write_constant_buffer_view(u64 address, u64 size, D3D12_CPU_DESCRIPTOR_HAND
         *out_is_pt = viewed && is_pt;
 }
 
-bool write_constant_buffer_view_translated(u64 address, u64 size, const GpuAddress& translated,
-                                           D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+bool raw_buffer_view_range(u64 address, u64 bytes, const GpuAddress& translated, u64* first_element,
+                           u32* element_count, bool cbv) {
     BufferView v = {};
     v.raw = true;
     const u64 max_raw = 1ull << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP;
-    if (address && size >= 4 && size / 4 <= 0xFFFFFFFFu &&
-        fill_raw_buffer_view(address, translated.offset, (size / 4) * 4, &v)) {
-        u64 total_dwords = (translated.offset + translated.available) / 4;
-        if (v.element_count > 0 && v.element_count <= max_raw && v.first_element <= total_dwords &&
-            (u64)v.element_count <= total_dwords - v.first_element)
-            v.buffer = translated.buffer;
-        else
-            LOG_E_ONCE("d3d12",
-                       "constant buffer view of 0x%llx (%llu bytes) reaches past its memory: null view",
-                       address, size);
+    if (cbv) {
+        if (!address || bytes < 4 || bytes / 4 > 0xFFFFFFFFu)
+            return false;
+        if (!fill_raw_buffer_view(address, translated.offset, (bytes / 4) * 4, &v))
+            return false;
+    } else {
+        if (!address || !bytes)
+            return false;
+        if (!fill_raw_buffer_view(address, translated.offset, bytes, &v))
+            return false;
     }
-    bool viewed = v.buffer != nullptr;
+    u64 total_dwords = (translated.offset + translated.available) / 4;
+    if (v.element_count > 0 && v.element_count <= max_raw && v.first_element <= total_dwords &&
+        (u64)v.element_count <= total_dwords - v.first_element) {
+        *first_element = v.first_element;
+        *element_count = v.element_count;
+        return true;
+    }
+    if (cbv)
+        LOG_E_ONCE("d3d12", "constant buffer view of 0x%llx (%llu bytes) reaches past its memory: null view",
+                   address, bytes);
+    return false;
+}
+
+void write_raw_uav_descriptor(ID3D12Resource* buffer, u64 first_element, u32 element_count,
+                              D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC d = {};
+    d.Format = DXGI_FORMAT_R32_TYPELESS;
+    d.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    d.Buffer.FirstElement = first_element;
+    d.Buffer.NumElements = element_count;
+    d.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    gpu_device()->CreateUnorderedAccessView(buffer, nullptr, &d, dest);
+}
+
+bool write_constant_buffer_view_translated(u64 address, u64 size, const GpuAddress& translated,
+                                           D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    u64 first_el = 0;
+    u32 num_el = 0;
+    if (raw_buffer_view_range(address, size, translated, &first_el, &num_el, true)) {
+        write_raw_uav_descriptor(translated.buffer, first_el, num_el, dest);
+        return true;
+    }
+    BufferView v = {};
+    v.raw = true;
     write_buffer_view(v, buffer_view_plan(SHADOW_VIEW_SRV, false, false).kind, dest, true);
-    return viewed;
+    return false;
 }
 
 bool write_raw_buffer_view_translated(u64 address, u64 bytes, const GpuAddress& translated,
                                       D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    u64 first_el = 0;
+    u32 num_el = 0;
+    if (raw_buffer_view_range(address, bytes, translated, &first_el, &num_el, false)) {
+        write_raw_uav_descriptor(translated.buffer, first_el, num_el, dest);
+        return true;
+    }
     BufferView v = {};
     v.raw = true;
-    const u64 max_raw = 1ull << D3D12_REQ_BUFFER_RESOURCE_TEXEL_COUNT_2_TO_EXP;
-    if (address && bytes && fill_raw_buffer_view(address, translated.offset, bytes, &v)) {
-        u64 total_dwords = (translated.offset + translated.available) / 4;
-        if (v.element_count > 0 && v.element_count <= max_raw && v.first_element <= total_dwords &&
-            (u64)v.element_count <= total_dwords - v.first_element)
-            v.buffer = translated.buffer;
-    }
-    bool viewed = v.buffer != nullptr;
     write_buffer_view(v, SHADOW_VIEW_UAV, dest, true);
-    return viewed;
+    return false;
 }
 
 bool write_raw_buffer_view(u64 address, u64 bytes, GpuAccess access, bool reads_window,

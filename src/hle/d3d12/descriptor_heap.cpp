@@ -20,6 +20,7 @@
 #include "gpu/upload_attempt.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
+#include "hle/d3d12/descriptor_mirror_cache.h"
 #include "hle/d3d12/target_tiles.h"
 #include "hle/d3d12/texture_sync.h"
 #include "hle/d3d12/view_records.h"
@@ -269,6 +270,8 @@ static inline SRWLOCK* heap_slot_lock(ConsoleDescriptorHeap* heap, u32 desktop_i
     return &heap->slot_locks[heap_slot_lock_stripe(heap, desktop_index)].lock;
 }
 
+struct NativeUavCache;
+
 // Copies into shader-visible slots, made together under the slot's exclusive HeapSlotLock.
 #define COPY_BATCH_CAP 512u
 struct DescriptorCopyBatch {
@@ -276,6 +279,7 @@ struct DescriptorCopyBatch {
     D3D12_CPU_DESCRIPTOR_HANDLE src[COPY_BATCH_CAP];
     u64 src_base[COPY_BATCH_CAP]; // source CPU descriptor heap base
     u32 count;
+    NativeUavCache* uav_cache; // worker-private CPU-only raw UAV cache whose batch_epoch advances on flush
 };
 
 // Batches 36-byte descriptor shadow records in L1D before streaming contiguous runs into write-combined
@@ -365,22 +369,22 @@ static void desc_pt_unpin_n(u64 base, u64 bytes, u32 n) {
     gpu_page_tables_view_unpin_n(base, bytes, n);
 }
 
-static void desc_pt_pin_batch_flush(PtPinBatch* pb) {
+static void desc_pt_pin_batch_flush(DescPtPinBatch* pb) {
     if (!pb)
         return;
-    pt_pin_batch_flush(pb, desc_pt_unpin_n);
+    desc_pt_pin_flush(pb, desc_pt_unpin_n);
 }
 
-static void desc_pt_pin_batch_release(PtPinBatch* pb, u64 address, u64 bytes) {
+static void desc_pt_pin_batch_release(DescPtPinBatch* pb, u64 address, u64 bytes) {
     u64 pbase = 0, pbytes = 0;
     if (!pb || !pt_canonical_span(address, bytes, &pbase, &pbytes)) {
         gpu_page_tables_view_unpin(address, bytes);
         return;
     }
-    pt_pin_batch_release(pb, pbase, pbytes, desc_pt_unpin_n);
+    desc_pt_pin_release(pb, pbase, pbytes, desc_pt_unpin_n);
 }
 
-static GpuPtFastKind desc_pt_classify_and_pin(PtPinBatch* pb, u64 address, u64 bytes, GpuAccess access,
+static GpuPtFastKind desc_pt_classify_and_pin(DescPtPinBatch* pb, u64 address, u64 bytes, GpuAccess access,
                                               bool want_pin, GpuAddress* out, bool* out_pinned) {
     *out_pinned = false;
     if (!want_pin)
@@ -392,22 +396,22 @@ static GpuPtFastKind desc_pt_classify_and_pin(PtPinBatch* pb, u64 address, u64 b
             *out_pinned = true;
         return k;
     }
-    u32 idx = pt_pin_batch_find(pb, pbase, pbytes);
-    if (idx < PT_PIN_BATCH_SLOTS && pb->entries[idx].credits > 0) {
+    u32 idx = desc_pt_pin_find(pb, pbase, pbytes);
+    if (idx < DESC_PT_PIN_SLOTS && pb->entries[idx].credits > 0) {
         // Batch already owns live view_refs pins over [pbase, pbase + pbytes): Dekker-safe without a new
         // atomic increment before checking page_ready_fast.
         GpuPtFastKind k = gpu_page_tables_classify_fast(address, bytes, access, 0, out);
         if (k == GPU_PT_FAST_READY) {
-            pt_pin_batch_take_credit(pb, idx);
+            desc_pt_pin_take_credit(pb, idx);
             *out_pinned = true;
         }
         return k;
     }
-    if (idx < PT_PIN_BATCH_SLOTS && pbytes == PT_PAGE_SIZE) {
-        GpuPtFastKind k =
-            gpu_page_tables_classify_fast(address, bytes, access, (LONG)PT_PIN_BULK_ACQUIRE, out);
+    u32 bulk = idx < DESC_PT_PIN_SLOTS ? desc_pt_pin_bulk_count(pbytes) : 0u;
+    if (bulk) {
+        GpuPtFastKind k = gpu_page_tables_classify_fast(address, bytes, access, (LONG)bulk, out);
         if (k == GPU_PT_FAST_READY) {
-            pt_pin_batch_note_acquired(pb, pbase, pbytes, PT_PIN_BULK_ACQUIRE - 1u, desc_pt_unpin_n);
+            desc_pt_pin_note_acquired(pb, pbase, pbytes, bulk - 1u, desc_pt_unpin_n);
             *out_pinned = true;
         }
         return k;
@@ -415,7 +419,7 @@ static GpuPtFastKind desc_pt_classify_and_pin(PtPinBatch* pb, u64 address, u64 b
     GpuPtFastKind k = gpu_page_tables_classify_fast(address, bytes, access, 1, out);
     if (k == GPU_PT_FAST_READY) {
         *out_pinned = true;
-        pt_pin_batch_note_acquired(pb, pbase, pbytes, 0, desc_pt_unpin_n);
+        desc_pt_pin_note_acquired(pb, pbase, pbytes, 0, desc_pt_unpin_n);
     }
     return k;
 }
@@ -430,11 +434,12 @@ static void flush_show_batch(ShowRecordBatch* sb, D3D12_DESCRIPTOR_HEAP_TYPE typ
 static void write_shadow(ConsoleDescriptorHeap* heap, u32 desktop_index, const u8* console, const u32* view);
 static void mirror_range(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 desktop_first,
                          DescriptorCopyBatch* copy_batch = nullptr, PendingShowBatch* psb = nullptr,
-                         ShowRecordBatch* sb = nullptr, WindowCache* wc = nullptr, PtPinBatch* pb = nullptr,
-                         ShadowWriteBatch* swb = nullptr);
+                         ShowRecordBatch* sb = nullptr, WindowCache* wc = nullptr,
+                         DescPtPinBatch* pb = nullptr, ShadowWriteBatch* swb = nullptr);
 static void mirror_range_locked(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 desktop_first,
                                 DescriptorCopyBatch* copy_batch, PendingShowBatch* psb, ShowRecordBatch* sb,
-                                WindowCache* wc, PtPinBatch* pb = nullptr, ShadowWriteBatch* swb = nullptr);
+                                WindowCache* wc, DescPtPinBatch* pb = nullptr,
+                                ShadowWriteBatch* swb = nullptr);
 
 static struct {
     volatile long chunks;          // chunks mirrored again so far
@@ -699,17 +704,28 @@ static volatile long g_sync_written_in_flight = 0;
 #define DESC_SYNC_WORKERS 4u
 #define DESC_SYNC_PAR_MIN 8u // minimum 512-slot stripes (= 2 dirty 64 KiB watch chunks)
 
+struct NativeUavCache {
+    NativeUavTagCache tags;
+    ID3D12DescriptorHeap* heap;
+    u64 cpu_start;
+    u32 stride;
+    bool failed;
+};
+
 struct DescSyncScratch {
     DescriptorCopyBatch copy_batch;
     ShadowWriteBatch swb;
     PendingShowBatch psb;
     ShowRecordBatch sb;
     WindowCache wc;
-    PtPinBatch pb;
+    DescPtPinBatch pb;
+    NativeUavCache uav_cache;
+    bool in_use;
 };
 
 static inline void desc_sync_scratch_init(DescSyncScratch* s) {
     s->copy_batch.count = 0;
+    s->copy_batch.uav_cache = &s->uav_cache;
     s->swb.count = 0;
     s->psb.count = 0;
     s->psb.agg_zeroed = false;
@@ -718,7 +734,65 @@ static inline void desc_sync_scratch_init(DescSyncScratch* s) {
     s->sb.id_zeroed = false;
     s->wc.count = 0;
     s->wc.evict = 0;
-    pt_pin_batch_init(&s->pb);
+    desc_pt_pin_init(&s->pb);
+}
+
+// Lock-free thread-affine scratch table for mirror_heap_tables(): each command-recording thread claims its
+// own slot once, eliminating global pool lock contention and cross-core L2 cache migration of the 256 KiB
+// NativeUavCache while avoiding per-call ~56 KiB stack probing.
+#define MIRROR_THREAD_SLOTS 32u
+struct alignas(64) MirrorThreadSlot {
+    volatile long tid;
+    DescSyncScratch* scratch;
+};
+static MirrorThreadSlot g_mirror_thread_scratch[MIRROR_THREAD_SLOTS];
+
+static DescSyncScratch* mirror_scratch_acquire() {
+    long tid = (long)GetCurrentThreadId();
+    u32 start = ((u32)tid * 0x9E3779B1u) & (MIRROR_THREAD_SLOTS - 1);
+    for (u32 n = 0; n < MIRROR_THREAD_SLOTS; n++) {
+        u32 idx = (start + n) & (MIRROR_THREAD_SLOTS - 1);
+        MirrorThreadSlot& slot = g_mirror_thread_scratch[idx];
+        long cur = slot.tid;
+        if (cur == tid) {
+            DescSyncScratch* s = slot.scratch;
+            if (!s) {
+                s = (DescSyncScratch*)calloc(1, sizeof(DescSyncScratch));
+                slot.scratch = s;
+            }
+            if (s && !s->in_use) {
+                s->in_use = true;
+                desc_sync_scratch_init(s);
+                return s;
+            }
+            return nullptr;
+        }
+        if (cur == 0) {
+            long prev = InterlockedCompareExchange(&slot.tid, tid, 0);
+            if (prev == 0 || prev == tid) {
+                DescSyncScratch* s = slot.scratch;
+                if (!s) {
+                    s = (DescSyncScratch*)calloc(1, sizeof(DescSyncScratch));
+                    slot.scratch = s;
+                }
+                if (s && !s->in_use) {
+                    s->in_use = true;
+                    desc_sync_scratch_init(s);
+                    return s;
+                }
+                return nullptr;
+            }
+        }
+    }
+    return nullptr;
+}
+
+static void mirror_scratch_release(DescSyncScratch* s) {
+    if (!s)
+        return;
+    if (s->uav_cache.tags.entries)
+        s->uav_cache.tags.batch_epoch++;
+    s->in_use = false;
 }
 
 struct DescSyncPool {
@@ -733,6 +807,7 @@ struct DescSyncPool {
     u32 pending_wake;
     u32 active_workers;
     u32 worker_count;
+    DescSyncScratch* caller_scratch; // persistent caller scratch serialized under g_sync_written_lock
 };
 static DescSyncPool g_desc_sync_pool = {SRWLOCK_INIT, CONDITION_VARIABLE_INIT, CONDITION_VARIABLE_INIT};
 
@@ -808,6 +883,7 @@ static void start_desc_sync_workers() {
         DescSyncScratch* scratch = (DescSyncScratch*)calloc(1, sizeof(DescSyncScratch));
         if (!scratch)
             break;
+        desc_sync_scratch_init(scratch);
         HANDLE th = CreateThread(nullptr, 0, desc_sync_worker_proc, scratch, 0, nullptr);
         if (!th) {
             free(scratch);
@@ -849,6 +925,12 @@ void console_descriptor_sync_written() {
             pending[count++] = heap;
     }
     ReleaseSRWLockShared(&g_heaps.lock);
+    if (count && !g_desc_sync_pool.caller_scratch) {
+        g_desc_sync_pool.caller_scratch = (DescSyncScratch*)calloc(1, sizeof(DescSyncScratch));
+        if (!g_desc_sync_pool.caller_scratch)
+            FATAL("out of memory tracking descriptor sync scratch");
+    }
+    DescSyncScratch* cs = g_desc_sync_pool.caller_scratch;
     for (u32 h = 0; h < count; h++) {
         ConsoleDescriptorHeap* heap = pending[h];
         InterlockedExchange(&heap->written_pending, 0);
@@ -858,12 +940,12 @@ void console_descriptor_sync_written() {
         u32 dirty_chunks[128];
         u32 dirty_stripes[512];
         u32 dirty_n = 0;
-        DescSyncScratch caller_scratch;
-        desc_sync_scratch_init(&caller_scratch);
+        desc_sync_scratch_init(cs);
         auto flush_dirty = [&]() {
             if (!dirty_n)
                 return;
-            watch_chunk_batch(heap, dirty_chunks, dirty_n); // armed before reading: writes from now on show next time
+            watch_chunk_batch(heap, dirty_chunks,
+                              dirty_n); // armed before reading: writes from now on show next time
             u32 stripe_n = 0;
             for (u32 idx = 0; idx < dirty_n; idx++) {
                 u32 chunk = dirty_chunks[idx];
@@ -897,7 +979,7 @@ void console_descriptor_sync_written() {
                 }
                 ReleaseSRWLockExclusive(&g_desc_sync_pool.lock);
 
-                desc_sync_run_stripes(heap, dirty_stripes, stripe_n, &caller_scratch);
+                desc_sync_run_stripes(heap, dirty_stripes, stripe_n, cs);
 
                 AcquireSRWLockExclusive(&g_desc_sync_pool.lock);
                 while (g_desc_sync_pool.active_workers > 0)
@@ -915,9 +997,8 @@ void console_descriptor_sync_written() {
                     if (n > heap->identity_count - first)
                         n = heap->identity_count - first;
                     u32 wg = gpu_window_generation();
-                    mirror_range_locked(heap, first, n, first, &caller_scratch.copy_batch,
-                                        &caller_scratch.psb, &caller_scratch.sb, &caller_scratch.wc,
-                                        &caller_scratch.pb, &caller_scratch.swb);
+                    mirror_range_locked(heap, first, n, first, &cs->copy_batch, &cs->psb, &cs->sb, &cs->wc,
+                                        &cs->pb, &cs->swb);
                     mark_stripe_synced(heap, stripe, wg);
                 }
             }
@@ -935,9 +1016,9 @@ void console_descriptor_sync_written() {
             }
         }
         flush_dirty();
-        flush_show_batch(&caller_scratch.sb, heap->desktop_type);
-        window_cache_reset(&caller_scratch.wc);
-        desc_pt_pin_batch_flush(&caller_scratch.pb);
+        flush_show_batch(&cs->sb, heap->desktop_type);
+        window_cache_reset(&cs->wc);
+        desc_pt_pin_batch_flush(&cs->pb);
         console_release(heap);
         if (faulted_n) {
             long total = InterlockedAdd(&g_written.chunks, faulted_n);
@@ -2309,7 +2390,7 @@ static bool native_view_same_pt_span(const ConsoleDescriptorHeap::NativeView* se
 }
 
 static inline void native_view_release_pt_pin(ConsoleDescriptorHeap::NativeView* seen,
-                                              PtPinBatch* pb = nullptr) {
+                                              DescPtPinBatch* pb = nullptr) {
     if (!seen || seen->epoch != SEEN_EPOCH_PT_PINNED)
         return;
     u64 base = 0, bytes = 0;
@@ -2319,11 +2400,81 @@ static inline void native_view_release_pt_pin(ConsoleDescriptorHeap::NativeView*
     }
 }
 
+// Lazily initializes a worker-private CPU-only raw UAV descriptor heap and pre-nulls all slots once so
+// every subsequent CopyDescriptors into shader-visible heaps overwrites all 8 dwords (RDNA 4 dwords 4-7
+// are guaranteed zero without a separate CopyDescriptorsSimple pre-null).
+static bool ensure_native_uav_cache(NativeUavCache* c) {
+    if (!c || c->failed)
+        return false;
+    if (c->heap)
+        return true;
+    NativeUavTagEntry* entries =
+        (NativeUavTagEntry*)calloc(NATIVE_UAV_CACHE_SLOTS, sizeof(NativeUavTagEntry));
+    if (!entries) {
+        c->failed = true;
+        return false;
+    }
+    ID3D12DescriptorHeap* heap =
+        create_cpu_heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NATIVE_UAV_CACHE_SLOTS);
+    if (!heap) {
+        free(entries);
+        c->failed = true;
+        return false;
+    }
+    u64 cpu_start = heap->GetCPUDescriptorHandleForHeapStart().ptr;
+    u32 stride = g_desktop_stride[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV];
+    D3D12_CPU_DESCRIPTOR_HANDLE null_src = null_data_descriptor(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_CPU_DESCRIPTOR_HANDLE srcs[512];
+    for (u32 i = 0; i < ARRAY_COUNT(srcs); i++)
+        srcs[i] = null_src;
+    for (u32 pos = 0; pos < NATIVE_UAV_CACHE_SLOTS; pos += ARRAY_COUNT(srcs)) {
+        UINT chunk = NATIVE_UAV_CACHE_SLOTS - pos;
+        if (chunk > ARRAY_COUNT(srcs))
+            chunk = ARRAY_COUNT(srcs);
+        D3D12_CPU_DESCRIPTOR_HANDLE dst_start = {cpu_start + (u64)pos * stride};
+        gpu_device()->CopyDescriptors(1, &dst_start, &chunk, chunk, srcs, nullptr,
+                                      D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+    c->tags.entries = entries;
+    c->tags.batch_epoch = 1;
+    c->tags.lru_clock = 0;
+    c->heap = heap;
+    c->cpu_start = cpu_start;
+    c->stride = stride;
+    return true;
+}
+
+// Mirrors a GPU_PT_FAST_READY raw CBV/buffer descriptor through the worker-private pre-nulled CPU-only
+// NativeUavCache and DescriptorCopyBatch. Only called for permanent page-table segment buffers.
+static bool mirror_pt_raw_uav_cached(ConsoleDescriptorHeap* heap, D3D12_CPU_DESCRIPTOR_HANDLE dst,
+                                     u64 address, u64 bytes, const GpuAddress& w, bool cbv,
+                                     DescriptorCopyBatch* batch) {
+    u64 first_el = 0;
+    u32 num_el = 0;
+    if (!raw_buffer_view_range(address, bytes, w, &first_el, &num_el, cbv)) {
+        push_copy_batch(batch, heap->desktop_type, dst, null_data_descriptor(heap->desktop_type),
+                        g_null_cpu[0]);
+        return false;
+    }
+    NativeUavCache* c = batch->uav_cache;
+    u32 slot = 0;
+    NativeUavLookupKind res = native_uav_tag_lookup(&c->tags, (u64)w.buffer, first_el, num_el, &slot);
+    if (res == NATIVE_UAV_NEED_FLUSH) {
+        flush_copy_batch(batch, heap->desktop_type);
+        res = native_uav_tag_lookup(&c->tags, (u64)w.buffer, first_el, num_el, &slot);
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE cached = {c->cpu_start + (u64)slot * c->stride};
+    if (res == NATIVE_UAV_MISS)
+        write_raw_uav_descriptor(w.buffer, first_el, num_el, cached);
+    push_copy_batch(batch, heap->desktop_type, dst, cached, c->cpu_start);
+    return true;
+}
+
 static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 desktop_index, const u8* console,
                                           u64 address, u64 records, u32 generation,
                                           DescriptorCopyBatch* batch = nullptr,
                                           PendingShowBatch* psb = nullptr, ShowRecordBatch* sb = nullptr,
-                                          WindowCache* wc = nullptr, PtPinBatch* pb = nullptr,
+                                          WindowCache* wc = nullptr, DescPtPinBatch* pb = nullptr,
                                           ShadowWriteBatch* swb = nullptr) {
     ConsoleDescriptorHeap::NativeView* seen = heap->native ? &heap->native[desktop_index] : nullptr;
     u64 t0, t1;
@@ -2469,40 +2620,52 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
             }
         }
     }
-    // Buffer UAV writes on AMD RDNA 4 only overwrite dwords 0-3 of a 32-byte descriptor slot, leaving
-    // prior texture descriptor dwords 4-7 intact unless cleared first via a full-slot copy. Buffer
-    // ViewRecords already had their CPU record slots pre-nulled, so only prior 8-dword image views (or
-    // uninitialized/invalidated slots) need the CopyDescriptorsSimple clear.
-    if ((!seen || !seen->generation || seen->records == SEEN_RECORD_IMAGE) && heap->shown &&
-        desktop_index < heap->visible_count && *(const volatile u64*)&heap->shown[desktop_index] != 0)
-        gpu_device()->CopyDescriptorsSimple(1, dst, null_data_descriptor(heap->desktop_type),
-                                            heap->desktop_type);
     bool new_is_pt = false;
-    if (fast == GPU_PT_FAST_READY) {
-        bool viewed = write_constant_buffer_view_translated(address, bytes, w, dst);
+    bool use_uav_cache = fast == GPU_PT_FAST_READY && batch && batch->uav_cache &&
+                         heap->desktop_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+                         ensure_native_uav_cache(batch->uav_cache);
+    if (use_uav_cache) {
+        // Pre-nulled CPU-only cache copies all 8 dwords via CopyDescriptors, overwriting prior image
+        // dwords 4-7 on AMD RDNA 4 without a separate CopyDescriptorsSimple pre-null.
+        bool viewed = mirror_pt_raw_uav_cached(heap, dst, address, bytes, w, true, batch);
         if (!viewed && acquired_fast_pin)
             desc_pt_pin_batch_release(pb, address, clamped_bytes);
         new_is_pt = viewed;
-    } else if (have_window) {
-        write_constant_buffer_view_translated(address, bytes, w, dst);
-        if (escape_buffer) {
-            if (escape_release_only)
-                escape_buffer->Release();
-            else
-                gpu_window_escape_buffer(escape_buffer, escape_base, escape_end);
-        }
     } else {
-        u64 viewed = address;
-        if (address && records && !graphics_memory(address, bytes)) {
-            LOG_W_ONCE("d3d12",
-                       "a constant buffer descriptor the title wrote names 0x%llx+0x%llx, which isn't "
-                       "graphics memory: it reads zeros (logged once)",
-                       (unsigned long long)address, (unsigned long long)bytes);
-            viewed = 0;
+        // Buffer UAV writes on AMD RDNA 4 only overwrite dwords 0-3 of a 32-byte descriptor slot, leaving
+        // prior texture descriptor dwords 4-7 intact unless cleared first via a full-slot copy. Buffer
+        // ViewRecords already had their CPU record slots pre-nulled, so only prior 8-dword image views (or
+        // uninitialized/invalidated slots) need the CopyDescriptorsSimple clear.
+        if ((!seen || !seen->generation || seen->records == SEEN_RECORD_IMAGE) && heap->shown &&
+            desktop_index < heap->visible_count && *(const volatile u64*)&heap->shown[desktop_index] != 0)
+            gpu_device()->CopyDescriptorsSimple(1, dst, null_data_descriptor(heap->desktop_type),
+                                                heap->desktop_type);
+        if (fast == GPU_PT_FAST_READY) {
+            bool viewed = write_constant_buffer_view_translated(address, bytes, w, dst);
+            if (!viewed && acquired_fast_pin)
+                desc_pt_pin_batch_release(pb, address, clamped_bytes);
+            new_is_pt = viewed;
+        } else if (have_window) {
+            write_constant_buffer_view_translated(address, bytes, w, dst);
+            if (escape_buffer) {
+                if (escape_release_only)
+                    escape_buffer->Release();
+                else
+                    gpu_window_escape_buffer(escape_buffer, escape_base, escape_end);
+            }
+        } else {
+            u64 viewed = address;
+            if (address && records && !graphics_memory(address, bytes)) {
+                LOG_W_ONCE("d3d12",
+                           "a constant buffer descriptor the title wrote names 0x%llx+0x%llx, which isn't "
+                           "graphics memory: it reads zeros (logged once)",
+                           (unsigned long long)address, (unsigned long long)bytes);
+                viewed = 0;
+            }
+            keep_pin = had_pt_pin && viewed && bytes / 4 <= 0xFFFFFFFFu &&
+                       pt_same_page_span(old_pt_base, old_pt_bytes, viewed, clamped_bytes);
+            write_constant_buffer_view(viewed, bytes, dst, seen && !keep_pin, &new_is_pt);
         }
-        keep_pin = had_pt_pin && viewed && bytes / 4 <= 0xFFFFFFFFu &&
-                   pt_same_page_span(old_pt_base, old_pt_bytes, viewed, clamped_bytes);
-        write_constant_buffer_view(viewed, bytes, dst, seen && !keep_pin, &new_is_pt);
     }
     push_shadow_cbv(heap, swb, desktop_index, console);
     queue_show_record(heap, desktop_index, 0, 0, 0, batch, psb, sb, nullptr, 0, swb);
@@ -2522,7 +2685,7 @@ static bool mirror_native_constant_buffer(ConsoleDescriptorHeap* heap, u32 deskt
 static bool mirror_native_buffer(ConsoleDescriptorHeap* heap, u32 desktop_index, const u8* console, u64 q0,
                                  u64 q1, u32 kind, u32 generation, DescriptorCopyBatch* batch = nullptr,
                                  PendingShowBatch* psb = nullptr, ShowRecordBatch* sb = nullptr,
-                                 WindowCache* wc = nullptr, PtPinBatch* pb = nullptr,
+                                 WindowCache* wc = nullptr, DescPtPinBatch* pb = nullptr,
                                  ShadowWriteBatch* swb = nullptr, bool tracked_writes = false) {
     ConsoleDescriptorHeap::NativeView* seen = heap->native ? &heap->native[desktop_index] : nullptr;
     u64 t0, t1;
@@ -2666,27 +2829,38 @@ static bool mirror_native_buffer(ConsoleDescriptorHeap* heap, u32 desktop_index,
             }
         }
     }
-    if ((!seen || !seen->generation || seen->records == SEEN_RECORD_IMAGE) && heap->shown &&
-        desktop_index < heap->visible_count && *(const volatile u64*)&heap->shown[desktop_index] != 0)
-        gpu_device()->CopyDescriptorsSimple(1, dst, null_data_descriptor(heap->desktop_type),
-                                            heap->desktop_type);
     bool viewed = false;
     bool new_is_pt = false;
-    if (fast == GPU_PT_FAST_READY) {
-        viewed = write_raw_buffer_view_translated(base, bytes, w, dst);
+    bool use_uav_cache = fast == GPU_PT_FAST_READY && batch && batch->uav_cache &&
+                         heap->desktop_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+                         ensure_native_uav_cache(batch->uav_cache);
+    if (use_uav_cache) {
+        viewed = mirror_pt_raw_uav_cached(heap, dst, base, bytes, w, false, batch);
         if (!viewed && acquired_fast_pin)
             desc_pt_pin_batch_release(pb, base, translate_bytes);
         new_is_pt = viewed;
-    } else if (have_window) {
-        viewed = write_raw_buffer_view_translated(base, bytes, w, dst);
-        if (escape_buffer) {
-            if (escape_release_only)
-                escape_buffer->Release();
-            else
-                gpu_window_escape_buffer(escape_buffer, escape_base, escape_end);
-        }
     } else {
-        viewed = write_raw_buffer_view(base, bytes, access, reads_window, dst, seen && !keep_pin, &new_is_pt);
+        if ((!seen || !seen->generation || seen->records == SEEN_RECORD_IMAGE) && heap->shown &&
+            desktop_index < heap->visible_count && *(const volatile u64*)&heap->shown[desktop_index] != 0)
+            gpu_device()->CopyDescriptorsSimple(1, dst, null_data_descriptor(heap->desktop_type),
+                                                heap->desktop_type);
+        if (fast == GPU_PT_FAST_READY) {
+            viewed = write_raw_buffer_view_translated(base, bytes, w, dst);
+            if (!viewed && acquired_fast_pin)
+                desc_pt_pin_batch_release(pb, base, translate_bytes);
+            new_is_pt = viewed;
+        } else if (have_window) {
+            viewed = write_raw_buffer_view_translated(base, bytes, w, dst);
+            if (escape_buffer) {
+                if (escape_release_only)
+                    escape_buffer->Release();
+                else
+                    gpu_window_escape_buffer(escape_buffer, escape_base, escape_end);
+            }
+        } else {
+            viewed =
+                write_raw_buffer_view(base, bytes, access, reads_window, dst, seen && !keep_pin, &new_is_pt);
+        }
     }
     if (set_tracked)
         gpu_page_tables_tracked_writes(false);
@@ -2746,9 +2920,12 @@ static void flush_copy_batch(DescriptorCopyBatch* b, D3D12_DESCRIPTOR_HEAP_TYPE 
         if (dc == 1 && sc == 1)
             gpu_device()->CopyDescriptorsSimple(b->count, dst_s[0], src_s[0], type);
         else
-            gpu_device()->CopyDescriptors(dc, dst_s, dst_n, sc, src_s, src_n, type);
+            gpu_device()->CopyDescriptors(dc, dst_s, dst_n, sc, src_s, sc == b->count ? nullptr : src_n,
+                                          type);
     }
     b->count = 0;
+    if (b->uav_cache)
+        b->uav_cache->tags.batch_epoch++;
 }
 
 static void push_copy_batch(DescriptorCopyBatch* b, D3D12_DESCRIPTOR_HEAP_TYPE type,
@@ -2768,7 +2945,7 @@ static void push_copy_batch(DescriptorCopyBatch* b, D3D12_DESCRIPTOR_HEAP_TYPE t
 static bool mirror_record_view(ConsoleDescriptorHeap* heap, u32 slot, u32 desktop_index, const u8* console,
                                u32 type_word, u64 id, DescriptorCopyBatch* batch,
                                PendingShowBatch* psb = nullptr, ShowRecordBatch* sb = nullptr,
-                               bool filled = false, PtPinBatch* pb = nullptr,
+                               bool filled = false, DescPtPinBatch* pb = nullptr,
                                ShadowWriteBatch* swb = nullptr) {
     u64 raw_id;
     RecordTable* t = record_table_for_id(heap->desktop_type, id, &raw_id);
@@ -2954,7 +3131,7 @@ static u64 slot_fingerprint(const u8* console) {
 static bool mirror_data_slot_fp(ConsoleDescriptorHeap* heap, u32 slot, u32 desktop_index, const u8* console,
                                 u64 fingerprint, DescriptorCopyBatch* batch = nullptr,
                                 PendingShowBatch* psb = nullptr, ShowRecordBatch* sb = nullptr,
-                                PtPinBatch* pb = nullptr, ShadowWriteBatch* swb = nullptr) {
+                                DescPtPinBatch* pb = nullptr, ShadowWriteBatch* swb = nullptr) {
     ConsoleDescriptorHeap::NativeView* seen = heap->native ? &heap->native[desktop_index] : nullptr;
     bool null_view = seen && seen->generation && seen->records == SEEN_DATA;
     if (null_view && seen->address == fingerprint)
@@ -2987,7 +3164,7 @@ static bool mirror_data_slot_fp(ConsoleDescriptorHeap* heap, u32 slot, u32 deskt
 
 static bool mirror_data_slot(ConsoleDescriptorHeap* heap, u32 slot, u32 desktop_index, const u8* console,
                              DescriptorCopyBatch* batch = nullptr, PendingShowBatch* psb = nullptr,
-                             ShowRecordBatch* sb = nullptr, PtPinBatch* pb = nullptr,
+                             ShowRecordBatch* sb = nullptr, DescPtPinBatch* pb = nullptr,
                              ShadowWriteBatch* swb = nullptr) {
     u64 fingerprint = heap->shadow_cpu ? slot_fingerprint(console) : 0; // sampler heaps have no shadow
     return mirror_data_slot_fp(heap, slot, desktop_index, console, fingerprint, batch, psb, sb, pb, swb);
@@ -3325,8 +3502,9 @@ void console_descriptor_write_native_buffer(const DescriptorSlot& slot, u64 q0, 
 // Mirrors console slot `i` (its bytes copied to `console`) into shader-visible slot `d`.
 static bool mirror_slot(ConsoleDescriptorHeap* heap, u32 i, u32 d, const u8* console, u32 window_gen,
                         DescriptorCopyBatch* batch, PendingShowBatch* psb = nullptr,
-                        ShowRecordBatch* sb = nullptr, WindowCache* wc = nullptr, PtPinBatch* pb = nullptr,
-                        ShadowWriteBatch* swb = nullptr, bool tracked_writes = false) {
+                        ShowRecordBatch* sb = nullptr, WindowCache* wc = nullptr,
+                        DescPtPinBatch* pb = nullptr, ShadowWriteBatch* swb = nullptr,
+                        bool tracked_writes = false) {
     u32 type_word, buf_kind = 0;
     u64 names, address, records, q0, q1;
     if (native_constant_buffer(heap, console, &address, &records))
@@ -3360,13 +3538,14 @@ void console_descriptor_publish(const DescriptorSlot& slot, u32 count) {
     }
     DescriptorCopyBatch batch;
     batch.count = 0;
+    batch.uav_cache = nullptr;
     ShadowWriteBatch swb;
     swb.count = 0;
     WindowCache wc;
     wc.count = 0;
     wc.evict = 0;
-    PtPinBatch pb;
-    pt_pin_batch_init(&pb);
+    DescPtPinBatch pb;
+    desc_pt_pin_init(&pb);
     // Published slots keep their index in the shader-visible heap (see console_descriptor_slots).
     u32 pos = 0;
     while (pos < count) {
@@ -3519,7 +3698,7 @@ bool console_descriptor_target(const ConsoleDescriptorHeap* heap, u32 slot, u64*
 
 static void mirror_range(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 desktop_first,
                          DescriptorCopyBatch* copy_batch, PendingShowBatch* psb, ShowRecordBatch* sb,
-                         WindowCache* wc, PtPinBatch* pb, ShadowWriteBatch* swb) {
+                         WindowCache* wc, DescPtPinBatch* pb, ShadowWriteBatch* swb) {
     if (!heap->visible || first >= heap->desc.NumDescriptors || desktop_first >= heap->visible_count)
         return;
     if (count > heap->desc.NumDescriptors - first)
@@ -3543,8 +3722,10 @@ static void mirror_range(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 
     const bool fast_res = heap->stride == CONSOLE_DESCRIPTOR_SIZE_RESOURCE && heap->native != nullptr &&
                           heap->shadow_cpu != nullptr;
     DescriptorCopyBatch local_batch;
-    if (!copy_batch)
+    if (!copy_batch) {
         local_batch.count = 0;
+        local_batch.uav_cache = nullptr;
+    }
     DescriptorCopyBatch* use_batch = copy_batch ? copy_batch : &local_batch;
     ShadowWriteBatch local_swb;
     if (!swb)
@@ -3556,10 +3737,10 @@ static void mirror_range(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 
         local_wc.evict = 0;
     }
     WindowCache* use_wc = wc ? wc : &local_wc;
-    PtPinBatch local_pb;
+    DescPtPinBatch local_pb;
     if (!pb)
-        pt_pin_batch_init(&local_pb);
-    PtPinBatch* use_pb = pb ? pb : &local_pb;
+        desc_pt_pin_init(&local_pb);
+    DescPtPinBatch* use_pb = pb ? pb : &local_pb;
     bool uav_tracked = false;
     for (u32 k = 0; k < count; k++) {
         u32 i = first + k, d = desktop_first + k;
@@ -3574,6 +3755,13 @@ static void mirror_range(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 
 #endif
             u64 q[4];
             memcpy(q, live, 32);
+            // Fast unchanged-skip for validated native buffer views (the commonest unchanged slot class):
+            // only mirror_native_buffer / write_native_buffer write non-zero high32 < SEEN_RECORD_IMAGE
+            // with generation != 0, so an exact 32-byte match needs no classification or tag hashing.
+            if (seen->address == q[0] && seen->records == q[1] && seen->tail[0] == q[2] &&
+                seen->tail[1] == q[3] && seen->generation != 0 && seen->records < SEEN_RECORD_IMAGE &&
+                (seen->records >> 32) != 0 && seen_generation_matches(seen, window_gen))
+                continue;
             enum : u8 { FAST_ZERO, FAST_REC, FAST_CBV, FAST_BUF, FAST_DATA } kind;
             u32 tw = 0, buf_kind = 0;
             u64 fp = 0, cbv_addr = 0, cbv_recs = 0;
@@ -3687,7 +3875,7 @@ static void mirror_range(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 
 
 static void mirror_range_locked(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 desktop_first,
                                 DescriptorCopyBatch* copy_batch, PendingShowBatch* psb, ShowRecordBatch* sb,
-                                WindowCache* wc, PtPinBatch* pb, ShadowWriteBatch* swb) {
+                                WindowCache* wc, DescPtPinBatch* pb, ShadowWriteBatch* swb) {
     if (!heap->visible || first >= heap->desc.NumDescriptors || desktop_first >= heap->visible_count)
         return;
     if (count > heap->desc.NumDescriptors - first)
@@ -3716,13 +3904,14 @@ static void mirror_range_locked(ConsoleDescriptorHeap* heap, u32 first, u32 coun
 void console_descriptor_mirror(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 desktop_first) {
     DescriptorCopyBatch copy_batch;
     copy_batch.count = 0;
+    copy_batch.uav_cache = nullptr;
     ShadowWriteBatch swb;
     swb.count = 0;
     WindowCache wc;
     wc.count = 0;
     wc.evict = 0;
-    PtPinBatch pb;
-    pt_pin_batch_init(&pb);
+    DescPtPinBatch pb;
+    desc_pt_pin_init(&pb);
     if (count >= 16) {
         PendingShowBatch psb;
         psb.count = 0;
@@ -3750,14 +3939,122 @@ struct MirrorWork {
     u8 stripe;
 };
 
-static int compare_mirror_work(const void* a, const void* b) {
-    const MirrorWork* x = (const MirrorWork*)a;
-    const MirrorWork* y = (const MirrorWork*)b;
-    if (x->stripe != y->stripe)
-        return x->stripe < y->stripe ? -1 : 1;
-    if (x->desktop_first != y->desktop_first)
-        return x->desktop_first < y->desktop_first ? -1 : 1;
-    return x->first < y->first ? -1 : x->first > y->first ? 1 : 0;
+static inline bool mirror_work_less(const MirrorWork& x, const MirrorWork& y) {
+    if (x.stripe != y.stripe)
+        return x.stripe < y.stripe;
+    if (x.desktop_first != y.desktop_first)
+        return x.desktop_first < y.desktop_first;
+    return x.first < y.first;
+}
+
+static inline bool mirror_work_less_in_stripe(const MirrorWork& x, const MirrorWork& y) {
+    if (x.desktop_first != y.desktop_first)
+        return x.desktop_first < y.desktop_first;
+    return x.first < y.first;
+}
+
+static void sort_mirror_work_in_stripe(MirrorWork* a, u32 n) {
+    if (n <= 32) {
+        for (u32 i = 1; i < n; i++) {
+            MirrorWork key = a[i];
+            u32 j = i;
+            while (j > 0 && mirror_work_less_in_stripe(key, a[j - 1])) {
+                a[j] = a[j - 1];
+                j--;
+            }
+            a[j] = key;
+        }
+        return;
+    }
+    static const u32 k_gaps[] = {701u, 301u, 132u, 57u, 23u, 10u, 4u, 1u};
+    for (u32 gi = 0; gi < ARRAY_COUNT(k_gaps); gi++) {
+        u32 gap = k_gaps[gi];
+        if (gap >= n)
+            continue;
+        for (u32 i = gap; i < n; i++) {
+            MirrorWork key = a[i];
+            u32 j = i;
+            while (j >= gap && mirror_work_less_in_stripe(key, a[j - gap])) {
+                a[j] = a[j - gap];
+                j -= gap;
+            }
+            a[j] = key;
+        }
+    }
+}
+
+static void sort_mirror_work(MirrorWork* work, u32 n) {
+    if (n <= 32) {
+        for (u32 i = 1; i < n; i++) {
+            MirrorWork key = work[i];
+            u32 j = i;
+            while (j > 0 && mirror_work_less(key, work[j - 1])) {
+                work[j] = work[j - 1];
+                j--;
+            }
+            work[j] = key;
+        }
+        return;
+    }
+    u32 counts[HEAP_SLOT_LOCK_STRIPES] = {};
+    u32 min_s = HEAP_SLOT_LOCK_STRIPES;
+    u32 max_s = 0;
+    for (u32 i = 0; i < n; i++) {
+        u32 s = work[i].stripe;
+        counts[s]++;
+        if (s < min_s)
+            min_s = s;
+        if (s > max_s)
+            max_s = s;
+    }
+    if (min_s == max_s) {
+        sort_mirror_work_in_stripe(work, n);
+        return;
+    }
+    MirrorWork stack_tmp[1024];
+    MirrorWork* tmp =
+        n <= ARRAY_COUNT(stack_tmp) ? stack_tmp : (MirrorWork*)malloc((usize)n * sizeof(MirrorWork));
+    if (!tmp) {
+        // OOM fallback: in-place shell sort without allocating temporary storage.
+        static const u32 k_gaps[] = {701u, 301u, 132u, 57u, 23u, 10u, 4u, 1u};
+        for (u32 gi = 0; gi < ARRAY_COUNT(k_gaps); gi++) {
+            u32 gap = k_gaps[gi];
+            if (gap >= n)
+                continue;
+            for (u32 i = gap; i < n; i++) {
+                MirrorWork key = work[i];
+                u32 j = i;
+                while (j >= gap && mirror_work_less(key, work[j - gap])) {
+                    work[j] = work[j - gap];
+                    j -= gap;
+                }
+                work[j] = key;
+            }
+        }
+        return;
+    }
+    u32 offsets[HEAP_SLOT_LOCK_STRIPES];
+    u32 sum = 0;
+    for (u32 s = min_s; s <= max_s; s++) {
+        offsets[s] = sum;
+        sum += counts[s];
+    }
+    for (u32 i = 0; i < n; i++) {
+        u32 s = work[i].stripe;
+        tmp[offsets[s]++] = work[i];
+    }
+    u32 pos = 0;
+    for (u32 s = min_s; s <= max_s; s++) {
+        u32 c = counts[s];
+        if (!c)
+            continue;
+        if (c > 1)
+            sort_mirror_work_in_stripe(tmp + pos, c);
+        pos += c;
+    }
+    memcpy(work, tmp, (usize)n * sizeof(MirrorWork));
+    if (tmp != stack_tmp)
+        free(tmp);
 }
 
 static void mirror_heap_tables(ConsoleDescriptorHeap* heap, const ConsoleCommandList::TableUse* tables,
@@ -3773,6 +4070,7 @@ static void mirror_heap_tables(ConsoleDescriptorHeap* heap, const ConsoleCommand
     u32 work_cap = ARRAY_COUNT(stack_work);
     u32 work_count = 0;
     u64 total_slots = 0;
+    bool sorted = true;
 
     auto push_work = [&](u32 first, u32 cnt, u32 desktop_first, u32 mark_stripe) {
         if (!cnt)
@@ -3793,7 +4091,10 @@ static void mirror_heap_tables(ConsoleDescriptorHeap* heap, const ConsoleCommand
             work_cap = new_cap;
         }
         u8 stripe = (u8)heap_slot_lock_stripe(heap, desktop_first);
-        work[work_count++] = {first, cnt, desktop_first, mark_stripe, stripe};
+        MirrorWork nw = {first, cnt, desktop_first, mark_stripe, stripe};
+        if (sorted && work_count > 0 && mirror_work_less(nw, work[work_count - 1]))
+            sorted = false;
+        work[work_count++] = nw;
         total_slots += cnt;
     };
 
@@ -3856,39 +4157,29 @@ static void mirror_heap_tables(ConsoleDescriptorHeap* heap, const ConsoleCommand
         return;
     }
 
-    if (work_count > 1) {
-        if (work_count <= 32) {
-            for (u32 i = 1; i < work_count; i++) {
-                MirrorWork key = work[i];
-                u32 j = i;
-                while (j > 0 && compare_mirror_work(&work[j - 1], &key) > 0) {
-                    work[j] = work[j - 1];
-                    j--;
-                }
-                work[j] = key;
-            }
-        } else {
-            qsort(work, work_count, sizeof(MirrorWork), compare_mirror_work);
-        }
-    }
+    if (!sorted && work_count > 1)
+        sort_mirror_work(work, work_count);
 
     bool use_psb = work_count > 1 || total_slots >= 16;
-    DescriptorCopyBatch copy_batch;
-    copy_batch.count = 0;
-    ShadowWriteBatch swb;
-    swb.count = 0;
-    PendingShowBatch psb;
-    psb.count = 0;
-    psb.agg_zeroed = false;
-    ShowRecordBatch sb;
-    sb.active = 0;
-    sb.used_count = 0;
-    sb.id_zeroed = false;
-    WindowCache wc;
-    wc.count = 0;
-    wc.evict = 0;
-    PtPinBatch pb;
-    pt_pin_batch_init(&pb);
+    DescSyncScratch* pooled = mirror_scratch_acquire();
+    DescSyncScratch* temp_fallback = nullptr;
+    DescSyncScratch* sc = pooled;
+    if (!sc) {
+        temp_fallback = (DescSyncScratch*)calloc(1, sizeof(DescSyncScratch));
+        if (!temp_fallback)
+            FATAL("out of memory tracking descriptor mirror scratch");
+        desc_sync_scratch_init(temp_fallback);
+        temp_fallback->copy_batch.uav_cache = nullptr;
+        sc = temp_fallback;
+    }
+    DescriptorCopyBatch& copy_batch = sc->copy_batch;
+    if (!relocated_only)
+        copy_batch.uav_cache = nullptr; // ExecuteCommandLists re-check skips ~99.97% of slots
+    ShadowWriteBatch& swb = sc->swb;
+    PendingShowBatch& psb = sc->psb;
+    ShowRecordBatch& sb = sc->sb;
+    WindowCache& wc = sc->wc;
+    DescPtPinBatch& pb = sc->pb;
     SRWLOCK* held_lock = nullptr;
     u32 stripe_end = 0;
 
@@ -3953,6 +4244,10 @@ static void mirror_heap_tables(ConsoleDescriptorHeap* heap, const ConsoleCommand
         flush_show_batch(&sb, heap->desktop_type);
     window_cache_reset(&wc);
     desc_pt_pin_batch_flush(&pb);
+    if (pooled)
+        mirror_scratch_release(pooled);
+    else if (temp_fallback)
+        free(temp_fallback);
     if (work != stack_work)
         free(work);
 }

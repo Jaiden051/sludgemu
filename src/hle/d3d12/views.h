@@ -25,6 +25,14 @@ struct GpuAddress;
 // `out_is_pt` is non-null, reports whether a live page-table view was written.
 void write_constant_buffer_view(u64 address, u64 size, D3D12_CPU_DESCRIPTOR_HANDLE dest,
                                 bool pin_view = false, bool* out_is_pt = nullptr);
+// Computes the desktop raw-UAV (FirstElement, NumElements) for [address, address + bytes) inside a live
+// translated GpuAddress; returns false if unaligned or out of bounds. When `cbv` is true, enforces the
+// 32-bit dword count limit and logs out-of-range CBVs once.
+bool raw_buffer_view_range(u64 address, u64 bytes, const GpuAddress& translated, u64* first_element,
+                           u32* element_count, bool cbv = false);
+// Writes a raw R32_TYPELESS buffer UAV descriptor for `(buffer, first_element, element_count)` at `dest`.
+void write_raw_uav_descriptor(ID3D12Resource* buffer, u64 first_element, u32 element_count,
+                              D3D12_CPU_DESCRIPTOR_HANDLE dest);
 // Same as write_constant_buffer_view, using a live translated GpuAddress covering [address, address + size);
 // returns true if a live (non-null) view was written.
 bool write_constant_buffer_view_translated(u64 address, u64 size, const GpuAddress& translated,

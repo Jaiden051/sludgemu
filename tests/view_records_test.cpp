@@ -1,7 +1,9 @@
 // Tests for view records (hle/d3d12/view_records).
 
+#include <stdlib.h>
 #include <string.h>
 
+#include "hle/d3d12/descriptor_mirror_cache.h"
 #include "hle/d3d12/descriptor_shadow.h"
 #include "hle/d3d12/texture_sync.h"
 #include "hle/d3d12/view_records.h"
@@ -804,9 +806,98 @@ static void test_shadow_record_fast_builders() {
     }
 }
 
+static void test_native_uav_tag_cache() {
+    NativeUavTagCache c = {};
+    c.entries = (NativeUavTagEntry*)calloc(NATIVE_UAV_CACHE_SLOTS, sizeof(NativeUavTagEntry));
+    CHECK(c.entries != nullptr);
+    c.batch_epoch = 1;
+
+    // Find 5 distinct keys that map to the exact same 4-way set.
+    const u64 seg = 0x100000000ull;
+    u32 target_set = native_uav_cache_set(seg, 0, 64);
+    u64 keys[5] = {0};
+    u32 found = 1;
+    for (u64 fe = 1; found < 5; fe++) {
+        if (native_uav_cache_set(seg, fe, 64) == target_set)
+            keys[found++] = fe;
+    }
+
+    // First 4 distinct keys in the same set fill all 4 ways and become pinned at batch_epoch=1.
+    u32 slots[4];
+    for (u32 i = 0; i < 4; i++) {
+        u32 s = ~0u;
+        CHECK(native_uav_tag_lookup(&c, seg, keys[i], 64, &s) == NATIVE_UAV_MISS);
+        CHECK(s / NATIVE_UAV_CACHE_WAYS == target_set);
+        slots[i] = s;
+    }
+    // Repeat lookup hits the exact same slot.
+    u32 hit_slot = ~0u;
+    CHECK(native_uav_tag_lookup(&c, seg, keys[1], 64, &hit_slot) == NATIVE_UAV_HIT);
+    CHECK(hit_slot == slots[1]);
+
+    // 5th distinct key in the same set while all 4 ways are pinned at batch_epoch=1 requires flush.
+    u32 s5 = ~0u;
+    CHECK(native_uav_tag_lookup(&c, seg, keys[4], 64, &s5) == NATIVE_UAV_NEED_FLUSH);
+
+    // Advancing batch_epoch (simulating flush_copy_batch) unpins all 4 ways; LRU way (keys[0], since
+    // keys[1] was refreshed after keys[0..3]) must be evicted.
+    c.batch_epoch++;
+    // Touch keys[2] and keys[3] at epoch 2 so keys[0] is definitely oldest LRU among unpinned ways.
+    u32 dummy = 0;
+    CHECK(native_uav_tag_lookup(&c, seg, keys[2], 64, &dummy) == NATIVE_UAV_HIT);
+    CHECK(native_uav_tag_lookup(&c, seg, keys[3], 64, &dummy) == NATIVE_UAV_HIT);
+    CHECK(native_uav_tag_lookup(&c, seg, keys[4], 64, &s5) == NATIVE_UAV_MISS);
+    CHECK(s5 == slots[0]);
+    CHECK(native_uav_tag_lookup(&c, seg, keys[4], 64, &dummy) == NATIVE_UAV_HIT && dummy == slots[0]);
+
+    free(c.entries);
+}
+
+static void test_desc_pt_pin_batch() {
+    DescPtPinBatch* b = (DescPtPinBatch*)calloc(1, sizeof(DescPtPinBatch));
+    CHECK(b != nullptr);
+    desc_pt_pin_init(b);
+
+    u64 unpinned_total = 0;
+    auto unpin = [&](u64, u64, u32 n) { unpinned_total += n; };
+
+    // Bulk count rules: 1 page -> 16, 2..16 pages -> 8, >16 pages -> 0.
+    CHECK(desc_pt_pin_bulk_count(PT_PAGE_SIZE) == DESC_PT_PIN_BULK_1P);
+    CHECK(desc_pt_pin_bulk_count(4 * PT_PAGE_SIZE) == DESC_PT_PIN_BULK_MP);
+    CHECK(desc_pt_pin_bulk_count(DESC_PT_PIN_BULK_MAX_PAGES * PT_PAGE_SIZE) == DESC_PT_PIN_BULK_MP);
+    CHECK(desc_pt_pin_bulk_count((DESC_PT_PIN_BULK_MAX_PAGES + 1) * PT_PAGE_SIZE) == 0);
+
+    // Multi-page span (4 pages) tracked on 1st hit, bulk-credited on 2nd hit, consumed via take_credit.
+    u64 mp_base = 0x10000000ull;
+    u64 mp_bytes = 4 * PT_PAGE_SIZE;
+    desc_pt_pin_note_acquired(b, mp_base, mp_bytes, 0, unpin);
+    u32 idx = desc_pt_pin_find(b, mp_base, mp_bytes);
+    CHECK(idx < DESC_PT_PIN_SLOTS && b->entries[idx].credits == 0);
+    desc_pt_pin_note_acquired(b, mp_base, mp_bytes, DESC_PT_PIN_BULK_MP - 1u, unpin);
+    CHECK(b->entries[idx].credits == DESC_PT_PIN_BULK_MP - 1u);
+    CHECK(desc_pt_pin_take_credit(b, idx));
+    CHECK(b->entries[idx].credits == DESC_PT_PIN_BULK_MP - 2u);
+
+    // Release transfers credit and exercises > 512 distinct spans (eviction + flush accounting).
+    u64 expected_unpins = DESC_PT_PIN_BULK_MP - 2u;
+    for (u32 i = 0; i < DESC_PT_PIN_SLOTS + 64u; i++) {
+        u64 pbase = 0x20000000ull + (u64)i * PT_PAGE_SIZE;
+        desc_pt_pin_release(b, pbase, PT_PAGE_SIZE, unpin);
+        expected_unpins += 1;
+    }
+    CHECK(unpinned_total > 0);
+    desc_pt_pin_flush(b, unpin);
+    CHECK(unpinned_total == expected_unpins);
+    CHECK(b->count == 0 && !b->hash_ready);
+
+    free(b);
+}
+
 void test_view_records() {
     test_key_descriptions();
     test_shadow_record_fast_builders();
+    test_native_uav_tag_cache();
+    test_desc_pt_pin_batch();
     test_dedup_and_references();
     test_add_ref_n();
     test_generation_aba_and_release_guard();
