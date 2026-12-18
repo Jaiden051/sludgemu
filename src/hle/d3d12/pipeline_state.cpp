@@ -2890,8 +2890,9 @@ static void pipeline_created(ConsolePipelineState* pso) {
     // compile. A dispatch asking for one requests it (request_variant), and one a queue holds back for
     // gets a compile of its own (console_pipeline_front). Not those the book knows no dispatch of: titles
     // create far more compute pipelines than they use (well over half never run), and each desktop
-    // pipeline holds the driver's compiled code in memory (most of a MiB). The warm-up puts such a pipeline
-    // in the pipeline store, so making it at its first dispatch is a quick load, not a compile.
+    // pipeline holds the driver's compiled code in memory (most of a MiB). The warm-up makes only the
+    // compute pipelines a dispatch used (gpu/pipeline_warmup.cpp), so one no run dispatched is made at its
+    // first dispatch, from the pipeline store when an earlier run kept it there.
     if (!found.count && pso->compute && !pipeline_book_never_dispatched(pso->identity)) {
         found.outputs[0] = variant_key(pso, nullptr);
         found.count = 1;

@@ -159,10 +159,12 @@ struct WarmSet {
 void warm_set_sort(WarmSet* set);
 bool warm_set_has(const WarmSet* set, u64 id);
 
-// The entries of `book` to make, as indices in the order to make them: entries with a program and a
-// stored root signature that aren't in `done`. Those a dispatch used come first (a load waits for them),
-// then the longest to create first (the long poles start early, the short ones fill in behind them).
-// `out` holds as many as the book has entries. Returns the count.
+// The entries of `book` to make, as indices in the order to make them: entries a dispatch used, with a
+// program and a stored root signature, that aren't in `done` (a load waits for them), the longest to
+// create first (the long poles start early, the short ones fill in behind them). Entries no dispatch has
+// used are left out: titles create far more compute pipelines than they run, and the warm-up doesn't hold
+// the title's start for compiles it may never need (the title makes one at its first dispatch).
+// `out` holds as many as the book has dispatched entries. Returns the count.
 u32 book_warm_order(const PipelineBook* book, const WarmSet* done, u32* out);
 // The recipes of `book` to make, as indices in the order to make them: those with a vertex or mesh
 // program and a stored root signature that aren't in `done`, in recording order (the first drawn first:

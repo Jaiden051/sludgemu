@@ -1,28 +1,18 @@
-// The pipeline warm-up: before the title starts, the desktop pipelines of the pipeline book
-// (gpu/pipeline_book.h) that the driver doesn't have cached yet are made in helper processes
-// (gpu/warm_pool.h), so that the title's dispatches don't wait minutes for the driver on a cold cache,
-// and its draws aren't skipped while their pipelines compile. Compute pipelines first, then graphics
-// pipelines (the book's recipes, in the order first drawn), described as the title's process describes
-// them (gpu/graphics_pipeline.h).
+// Before the title starts, warm dispatched compute pipelines and drawn graphics recipes from the
+// pipeline book. Helpers (gpu/warm_pool.h) populate the driver-specific pipeline store. A kept blob
+// with matching shader and signature digests can be reused across translator generations. The warm
+// log records failures separately for each shader generation and driver.
 //
-// What counts as cached is what the helpers made for the current driver: the warm log records them per
-// driver fingerprint (the shader cache generation, the adapter's model, the driver version, this
-// executable's path, the static sampler list of gpu/static_samplers.h), so a driver update makes them all
-// again, while a run on the same driver makes only what the book gained since (pipelines the title's
-// process makes count as made too: the warm log stays open for the run).
 // A pipeline is made from its program's DXIL in the current shader cache generation. A new translator
 // build starts a generation with an empty cache (and a book carried over from the last one): programs
 // the cache lacks are first translated in this process from the code store (gpu/code_store.h), on every
 // shader worker, as the title's process would translate them later, and those built stay built for the
-// title (their DXIL stays in memory for the run, as the title's own programs' does). Entries whose
-// program is in neither are skipped (the title translates it when it creates it), as are those whose
-// program isn't built after three minutes without any finishing (it goes on building for the title).
+// title (DXIL can be reloaded after a shrink). Missing inputs are left to the title, as are programs
+// still building when the warm-up stops seeing progress.
 // Compute pipelines dispatched before come first and are never cut short, nor is translating their programs.
-// Graphics pipelines, then the compute pipelines no run has dispatched, get three minutes from there on
-// (their programs too), the rest waiting for the next run. A helper that crashes, hangs (silent for three
-// minutes) or exceeds its commit limit on a pipeline puts it on the bad list: never tried again for this
-// driver. One the driver refuses with an error is left to the title's process, which makes it when it is
-// used. Nothing here stops the title from starting: failures are logged and the title starts.
+// Graphics pipelines get three minutes from there on (their programs too), the rest waiting for the next
+// run. Compute pipelines that were only created wait for their first dispatch. Helper crashes, hangs
+// and runaway compiles are isolated; a normal driver refusal leaves the title free to try on demand.
 //
 // Progress shows in a small window of ours ("<title> - translating shaders 12/80", then "<title> -
 // preparing shaders 123/890"), from a second into the warm-up on (quick ones show nothing); closing it

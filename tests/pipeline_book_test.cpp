@@ -105,21 +105,23 @@ static void test_warm_order() {
     book_init(&b);
     u8 blob[8] = {1, 2, 3, 4, 5, 6, 7, 8};
     book_add_signature(&b, 10, blob, sizeof(blob));
-    book_merge(&b, entry(1, 10, 101, 0, 50));                 // 0
-    book_merge(&b, entry(2, 10, 102, 0, 9000));               // 1: the longest
+    book_merge(&b, entry(1, 10, 101, 0, 50));                 // 0: no dispatch used it: never warmed
+    book_merge(&b, entry(2, 10, 102, 0, 9000));               // 1: the longest, but not dispatched either
     book_merge(&b, entry(3, 10, 103, BOOK_DISPATCHED, 20));   // 2: dispatched, short
     book_merge(&b, entry(4, 10, 0, BOOK_DISPATCHED, 0));      // 3: no program yet: skipped
-    book_merge(&b, entry(5, 99, 105, 0, 99999));              // 4: its signature isn't stored: skipped
-    book_merge(&b, entry(6, 10, 106, BOOK_DISPATCHED, 4000)); // 5: dispatched, long
-    book_merge(&b, entry(7, 10, 107, 0, 50));                 // 6: ties with 0: recorded later, after it
-    book_merge(&b, entry(8, 10, 108, 0, 700));                // 7: made already for this driver
+    book_merge(&b, entry(5, 99, 105, BOOK_DISPATCHED, 99999)); // 4: its signature isn't stored: skipped
+    book_merge(&b, entry(6, 10, 106, BOOK_DISPATCHED, 4000)); // 5: dispatched, long: first
+    book_merge(&b, entry(7, 10, 107, BOOK_DISPATCHED, 20));   // 6: tied with 2, recorded later
+    book_merge(&b, entry(8, 10, 108, BOOK_DISPATCHED, 700));  // 7: dispatched, made already for this driver
 
     WarmSet done = {};
     done.ids.push(book_entry_id(*book_find(&b, 8, 10)));
     warm_set_sort(&done);
     u32 order[16];
     u32 n = book_warm_order(&b, &done, order);
-    u32 expected[] = {5, 2, 1, 0, 6};
+    // Only dispatched entries, longest first: the undispatched ones would hold the title's start for
+    // compiles it may never need.
+    u32 expected[] = {5, 2, 6};
     CHECK(n == ARRAY_COUNT(expected));
     CHECK(n == ARRAY_COUNT(expected) && memcmp(order, expected, sizeof(expected)) == 0);
     done.ids.release();
