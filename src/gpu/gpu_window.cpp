@@ -564,6 +564,10 @@ static ID3D12Resource* place_window(ID3D12Heap* heap, u64 offset, u64 size) {
 struct ChunkWindow {
     ID3D12Resource* buffer;
     u64 desktop_address;
+    // Opened for page uploads to copy from (gpu_window_upload_frame) and nothing else: translations
+    // don't see it, so no memory comes to be read through it that wasn't before, until one opens the
+    // chunk's window itself.
+    bool uploads_only;
 };
 
 static ChunkWindow* volatile g_chunk_windows = nullptr;
@@ -572,8 +576,27 @@ static volatile long g_chunk_window_count = 0;
 static SRWLOCK g_chunk_lock = SRWLOCK_INIT;
 
 // Opens the chunk's window if it isn't open yet and `open` is set.
-static const ChunkWindow* chunk_window(u32 chunk, void* chunk_view, bool open) {
-    AcquireSRWLockExclusive(&g_chunk_lock);
+// Opens the window over `chunk`. Chunk lock held exclusively.
+static void open_chunk_locked(ChunkWindow* w, u32 chunk, void* chunk_view) {
+    ID3D12Heap* heap = nullptr;
+    HRESULT hr = gpu_device()->OpenExistingHeapFromAddress1(chunk_view, MEM_CHUNK_SIZE, IID_PPV_ARGS(&heap));
+    if (SUCCEEDED(hr)) {
+        // Named as well as the buffer: debug layer messages may name the heap.
+        gpu_set_name(heap, "window heap over physical memory chunk %u", chunk);
+        ID3D12Resource* buf = place_window(heap, 0, MEM_CHUNK_SIZE);
+        if (buf) {
+            w->desktop_address = buf->GetGPUVirtualAddress();
+            gpu_set_name(buf, "window over physical memory chunk %u", chunk);
+            InterlockedExchangePointer((void* volatile*)&w->buffer, buf);
+        }
+    } else if (!heap_open_failed(hr)) {
+        gpu_device_lost(hr);
+        LOG_E("gpu", "cannot open a GPU heap over physical memory chunk %u (0x%08lx)", chunk, (unsigned long)hr);
+    }
+}
+
+// The chunk's entry, with the table made. Chunk lock held exclusively.
+static ChunkWindow* chunk_entry_locked(u32 chunk) {
     ChunkWindow* arr = g_chunk_windows;
     if (!arr) {
         u32 cap = mem_physical_chunk_count();
@@ -581,29 +604,23 @@ static const ChunkWindow* chunk_window(u32 chunk, void* chunk_view, bool open) {
         g_chunk_window_cap = cap;
         InterlockedExchangePointer((void* volatile*)&g_chunk_windows, arr);
     }
-    ChunkWindow* w = arr ? &arr[chunk] : nullptr;
-    if (w && !w->buffer && open) {
-        ID3D12Heap* heap = nullptr;
-        HRESULT hr =
-            gpu_device()->OpenExistingHeapFromAddress1(chunk_view, MEM_CHUNK_SIZE, IID_PPV_ARGS(&heap));
-        if (SUCCEEDED(hr)) {
-            // Named as well as the buffer: debug layer messages may name the heap.
-            gpu_set_name(heap, "window heap over physical memory chunk %u", chunk);
-            ID3D12Resource* buf = place_window(heap, 0, MEM_CHUNK_SIZE);
-            if (buf) {
-                w->desktop_address = buf->GetGPUVirtualAddress();
-                gpu_set_name(buf, "window over physical memory chunk %u", chunk);
-                InterlockedExchangePointer((void* volatile*)&w->buffer, buf);
-                InterlockedIncrement(&g_chunk_window_count);
-            }
-        } else if (!heap_open_failed(hr)) {
-            gpu_device_lost(hr);
-            LOG_E("gpu", "cannot open a GPU heap over physical memory chunk %u (0x%08lx)", chunk,
-                  (unsigned long)hr);
+    return arr && chunk < g_chunk_window_cap ? &arr[chunk] : nullptr;
+}
+
+static const ChunkWindow* chunk_window(u32 chunk, void* chunk_view, bool open) {
+    AcquireSRWLockExclusive(&g_chunk_lock);
+    ChunkWindow* w = chunk_entry_locked(chunk);
+    if (w && open && (!w->buffer || w->uploads_only)) {
+        if (!w->buffer)
+            open_chunk_locked(w, chunk, chunk_view);
+        if (w->buffer) {
+            w->uploads_only = false;
+            InterlockedIncrement(&g_chunk_window_count);
         }
     }
+    bool usable = w && w->buffer && !w->uploads_only;
     ReleaseSRWLockExclusive(&g_chunk_lock);
-    return w && w->buffer ? w : nullptr;
+    return usable ? w : nullptr;
 }
 
 // A window of its own over a block outside physical memory.
@@ -1261,7 +1278,37 @@ bool gpu_window_chunk_open(u32 chunk) {
     ChunkWindow* arr = *(ChunkWindow* const volatile*)&g_chunk_windows;
     if (!arr || chunk >= g_chunk_window_cap)
         return false;
-    return *(ID3D12Resource* const volatile*)&arr[chunk].buffer != nullptr;
+    return *(ID3D12Resource* const volatile*)&arr[chunk].buffer != nullptr && !arr[chunk].uploads_only;
+}
+
+// Pages staged from a chunk without a window before its window is asked for, and the shared memory that
+// has to stay free under the budget once it is open (an opened heap counts as shared video memory).
+#define UPLOAD_WINDOW_PAGES  1024u
+#define UPLOAD_WINDOW_MARGIN GiB(1)
+
+bool gpu_window_upload_frame(void* host, GpuAddress* out) {
+    if (gpu_window_open_frame(host, out))
+        return true;
+    u32 chunk = 0;
+    u64 chunk_offset = 0;
+    if (!host || InterlockedCompareExchange(&g_open_heap_unsupported, 0, 0) ||
+        !mem_linear_location(host, &chunk, &chunk_offset))
+        return false;
+    static u32 s_staged[256]; // pages asked for by chunk, since the chunk's window was last considered
+    if (chunk >= ARRAY_COUNT(s_staged) || ++s_staged[chunk] < UPLOAD_WINDOW_PAGES)
+        return false;
+    s_staged[chunk] = 0;
+    GpuVideoMemory video;
+    if (!gpu_video_memory(&video) || video.shared_usage + MEM_CHUNK_SIZE + UPLOAD_WINDOW_MARGIN > video.shared_budget)
+        return false;
+    AcquireSRWLockExclusive(&g_chunk_lock);
+    ChunkWindow* w = chunk_entry_locked(chunk);
+    if (w && !w->buffer) {
+        open_chunk_locked(w, chunk, (u8*)host - chunk_offset);
+        w->uploads_only = w->buffer != nullptr;
+    }
+    ReleaseSRWLockExclusive(&g_chunk_lock);
+    return gpu_window_open_frame(host, out);
 }
 
 u32 gpu_window_chunk_count() {

@@ -2625,7 +2625,7 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
             // so the page goes up again before any work submitted after them, and work submitted before
             // them reads memory the title was still writing on console too.
             GpuAddress w;
-            if ((up.key & FRAME_KEY) && gpu_window_open_frame((void*)up.host, &w) && w.available >= GPU_TILE_SIZE) {
+            if ((up.key & FRAME_KEY) && gpu_window_upload_frame((void*)up.host, &w) && w.available >= GPU_TILE_SIZE) {
                 up.window = w.buffer;
                 up.window_offset = w.offset;
                 up.staged_bytes = 0;
