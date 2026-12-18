@@ -458,7 +458,8 @@ static DXGI_FORMAT plane_view_format(DXGI_FORMAT f) {
     }
 }
 
-static void draw_plane(Presenter* p, u32 frame, u32 index, const PresentPlane& plane, const f32 display[4]) {
+static void draw_plane(Presenter* p, u32 frame, u32 index, const PresentPlane& plane, const f32 display[4],
+                       const OverlayBackdrop& panel) {
     ID3D12Device* device = gpu_device();
     D3D12_RESOURCE_DESC desc = plane.texture->GetDesc();
     D3D12_SHADER_RESOURCE_VIEW_DESC v = {};
@@ -480,7 +481,7 @@ static void draw_plane(Presenter* p, u32 frame, u32 index, const PresentPlane& p
     f32 tw = (f32)desc.Width, th = (f32)desc.Height;
     const D3D12_RECT& s = plane.source;
     bool whole = s.right <= s.left || s.bottom <= s.top;
-    f32 constants[9] = {
+    f32 constants[] = {
         x0 / p->width * 2.0f - 1.0f,
         1.0f - y0 / p->height * 2.0f,
         x1 / p->width * 2.0f - 1.0f,
@@ -490,6 +491,7 @@ static void draw_plane(Presenter* p, u32 frame, u32 index, const PresentPlane& p
         whole ? 1.0f : s.right / tw,
         whole ? 1.0f : s.bottom / th,
         p->hdr && !plane.hdr ? PRESENT_SDR_WHITE_NITS : 0.0f,
+        panel.radius, panel.left, panel.top, panel.right, panel.bottom,
     };
     p->list->SetPipelineState(index == 0 ? p->opaque : p->blend);
     p->list->SetGraphicsRoot32BitConstants(0, ARRAY_COUNT(constants), constants, 0);
@@ -795,13 +797,16 @@ u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const Pre
         dw = h * DISPLAY_ASPECT;
     }
     f32 display[4] = {(w - dw) * 0.5f, (h - dh) * 0.5f, (w + dw) * 0.5f, (h + dh) * 0.5f};
+    OverlayBackdrop panel = {};
+    bool drew_overlay = overlay_active() &&
+                        overlay_prepare(queue, BACK_FORMAT, p->hdr, p->width, p->height, present_us, panel);
     for (u32 i = 0; i < count && i < PRESENT_MAX_PLANES; i++)
         if (planes[i].texture)
-            draw_plane(p, frame, i, planes[i], display);
+            draw_plane(p, frame, i, planes[i], display, panel);
     // On top of the planes, before the optional capture copy below (so captures show the HUD).
     // Same list and queue slot: the presenter's fence signal after Close covers the overlay too.
-    bool drew_overlay = overlay_active() &&
-                        overlay_draw(p->list, queue, BACK_FORMAT, p->hdr, p->width, p->height, present_us);
+    if (drew_overlay)
+        overlay_draw(p->list);
     u64 capture_index = g_capture.presented;
     bool capture = capture_this_frame(buffer);
     if (capture)

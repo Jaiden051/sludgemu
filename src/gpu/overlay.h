@@ -59,12 +59,12 @@ bool overlay_panel_open();
 // when the message was an input message the panel consumed.
 bool overlay_window_message(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
 
-// Draws the overlay into `list` for this present (the presenter has already bound the frame's
-// render target, viewport and scissor, and calls this after the title's planes, only for
-// presents it will actually submit). `now_us` is the presenter's entry timestamp for this
-// present; the frametime ring records successful draws only, never dropped presents. `queue`
-// must be the queue the list executes on: draws arriving on any other queue are skipped (the
-// backend's frame ring is single-queue by construction, see overlay.cpp). `hdr`: the target holds
-// HDR10. Returns false (recording nothing) when skipped or unavailable.
-bool overlay_draw(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, DXGI_FORMAT rtv_format,
-                  bool hdr, u32 width, u32 height, u64 now_us);
+// Build once before drawing title planes so the presenter can soften just the pixels behind
+// the panel. Bounds are in output pixels; radius zero leaves the image untouched.
+struct OverlayBackdrop {
+    f32 radius, left, top, right, bottom;
+};
+bool overlay_prepare(ID3D12CommandQueue* queue, DXGI_FORMAT rtv_format, bool hdr, u32 width, u32 height,
+                     u64 now_us, OverlayBackdrop& backdrop);
+// Record the prepared draw data after the title planes, on the same list and queue.
+void overlay_draw(ID3D12GraphicsCommandList* list);

@@ -78,7 +78,7 @@
 // are not stamped.
 // The font glyph set is fixed: fonts carry ImFontFlags_LockBakedSizes (one baked size for
 // life - FontScaleMain/DPI/user-scale changes reuse it scaled, never rebake), and the first
-// frame pre-touches every glyph the overlay can emit (see overlay_draw). The atlas texture is
+// frame pre-touches every glyph the overlay can emit (see overlay_prepare). The atlas texture is
 // therefore created once by that upload and never updated or destroyed while the process
 // lives: no cross-queue lifetime question arises for it. Overlay resources are process-lifetime on
 // purpose: there is no shutdown free racing the GPU (the destroy path simply exits).
@@ -97,7 +97,7 @@
 #define OVERLAY_SRV_SLOTS 16
 #define OVERLAY_EVENT_RING 256
 #define OVERLAY_FONT_PIXELS 32.0f
-#define OVERLAY_FONT_BASE_PX 13.0f
+#define OVERLAY_FONT_BASE_PX 15.0f
 
 enum OverlayEventKind : u32 { OV_EV_POS, OV_EV_BUTTON, OV_EV_WHEEL };
 struct OverlayEvent {
@@ -164,21 +164,20 @@ static void flag_set(volatile long* flag, long value) {
     InterlockedExchange(flag, value);
 }
 
-// Palette, RGB without alpha (see rgba()): graphite surfaces, a mint accent matching the icon,
-// amber for warnings. Kept as ImU32 constants so both ImGui style colors and draw-list calls
-// can share them.
+// RGB without alpha; shared by the style and the custom controls.
 enum : u32 {
-    k_col_bg = 0x171b20,
-    k_col_header = 0x1e242b,
-    k_col_sidebar = 0x14181d,
-    k_col_card = 0x212730,
-    k_col_card_hover = 0x2a323c,
-    k_col_edge = 0x2e3640,
-    k_col_text = 0xe6ebf0,
-    k_col_dim = 0x8d98a5,
-    k_col_mint = 0x62e5bc,
-    k_col_mint_dim = 0x3f8f78,
-    k_col_amber = 0xe6b567,
+    k_col_bg = 0x152528,
+    k_col_header = 0x0f1c1e,
+    k_col_sidebar = 0x0f1c1e,
+    k_col_card = 0x233638,
+    k_col_card_hover = 0x425e5e,
+    k_col_edge = 0x2d4f56,
+    k_col_text = 0xeaeeee,
+    k_col_dim = 0x9ebdbb,
+    k_col_accent = 0xff8349,
+    k_col_selected = 0x503b2f,
+    k_col_amber = 0xfdb292,
+    k_col_graph = 0xa1cdd8,
 };
 static ImVec4 rgba(u32 rgb, f32 a = 1.0f) {
     return ImVec4((f32)((rgb >> 16) & 0xff) / 255.0f, (f32)((rgb >> 8) & 0xff) / 255.0f,
@@ -255,23 +254,23 @@ static void apply_style(ImGuiStyle& s) {
     s.Colors[ImGuiCol_FrameBgActive] = rgba(k_col_card_hover);
     s.Colors[ImGuiCol_Text] = rgba(k_col_text);
     s.Colors[ImGuiCol_TextDisabled] = rgba(k_col_dim);
-    s.Colors[ImGuiCol_TextLink] = rgba(k_col_mint);
-    s.Colors[ImGuiCol_CheckMark] = rgba(k_col_mint);
-    s.Colors[ImGuiCol_SliderGrab] = rgba(k_col_mint);
-    s.Colors[ImGuiCol_SliderGrabActive] = rgba(k_col_mint);
+    s.Colors[ImGuiCol_TextLink] = rgba(k_col_accent);
+    s.Colors[ImGuiCol_CheckMark] = rgba(k_col_accent);
+    s.Colors[ImGuiCol_SliderGrab] = rgba(k_col_accent);
+    s.Colors[ImGuiCol_SliderGrabActive] = rgba(k_col_accent);
     s.Colors[ImGuiCol_Button] = rgba(k_col_card);
     s.Colors[ImGuiCol_ButtonHovered] = rgba(k_col_card_hover);
-    s.Colors[ImGuiCol_ButtonActive] = rgba(k_col_mint_dim);
-    s.Colors[ImGuiCol_Header] = rgba(k_col_mint, 0.14f);
-    s.Colors[ImGuiCol_HeaderHovered] = rgba(k_col_mint, 0.20f);
-    s.Colors[ImGuiCol_HeaderActive] = rgba(k_col_mint, 0.28f);
+    s.Colors[ImGuiCol_ButtonActive] = rgba(k_col_selected);
+    s.Colors[ImGuiCol_Header] = rgba(k_col_accent, 0.14f);
+    s.Colors[ImGuiCol_HeaderHovered] = rgba(k_col_accent, 0.20f);
+    s.Colors[ImGuiCol_HeaderActive] = rgba(k_col_accent, 0.28f);
     s.Colors[ImGuiCol_Separator] = rgba(k_col_edge);
     s.Colors[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
     s.Colors[ImGuiCol_ScrollbarGrab] = rgba(k_col_card_hover);
     s.Colors[ImGuiCol_ScrollbarGrabHovered] = rgba(k_col_dim, 0.55f);
     s.Colors[ImGuiCol_ScrollbarGrabActive] = rgba(k_col_dim, 0.75f);
-    s.Colors[ImGuiCol_PlotLines] = rgba(k_col_mint);
-    s.Colors[ImGuiCol_PlotHistogram] = rgba(k_col_mint);
+    s.Colors[ImGuiCol_PlotLines] = rgba(k_col_accent);
+    s.Colors[ImGuiCol_PlotHistogram] = rgba(k_col_accent);
     s.WindowRounding = 8.0f;
     s.ChildRounding = 6.0f;
     s.FrameRounding = 5.0f;
@@ -349,7 +348,7 @@ static bool overlay_init(ID3D12CommandQueue* queue, DXGI_FORMAT rtv_format) {
         g->font_semibold = load_font(dir, L"Inter-SemiBold.ttf", OVERLAY_FONT_PIXELS);
     }
     // Reserve the icon's rectangle in the atlas now (packing is immediate in 1.92); its pixels
-    // are written in overlay_draw after the first frame's glyph bake, when positions are final.
+    // are written in overlay_prepare after the first frame's glyph bake, when positions are final.
     g->icon_rect_id = io.Fonts->AddCustomRect(OVERLAY_ICON_WIDTH, OVERLAY_ICON_HEIGHT);
     if (g->icon_rect_id == ImFontAtlasRectId_Invalid)
         LOG_W("overlay", "icon rect unavailable; no icon is drawn");
@@ -358,8 +357,8 @@ static bool overlay_init(ID3D12CommandQueue* queue, DXGI_FORMAT rtv_format) {
     {
         ImPlotStyle& ps = ImPlot::GetStyle();
         // AddColormap requires at least two colors (upstream assert); the line samples index 0.
-        const ImVec4 mint_line[2] = {{0.384f, 0.898f, 0.737f, 1.0f}, {0.247f, 0.576f, 0.475f, 1.0f}};
-        ps.Colormap = ImPlot::AddColormap("overlay", mint_line, 2);
+        const ImVec4 line[] = {rgba(k_col_graph), rgba(k_col_accent)};
+        ps.Colormap = ImPlot::AddColormap("overlay", line, ARRAY_COUNT(line));
         ps.Colors[ImPlotCol_FrameBg] = rgba(k_col_bg);
         ps.Colors[ImPlotCol_PlotBg] = rgba(k_col_sidebar);
         ps.Colors[ImPlotCol_AxisBg] = rgba(k_col_sidebar);
@@ -516,7 +515,7 @@ static void help_tooltip(const char* text) {
 
 static void section(const char* title) {
     ImGui::Spacing();
-    ImGui::PushStyleColor(ImGuiCol_Text, rgba(k_col_mint));
+    ImGui::PushStyleColor(ImGuiCol_Text, rgba(k_col_accent));
     ImGui::SeparatorText(title);
     ImGui::PopStyleColor();
 }
@@ -554,13 +553,21 @@ static void status_line(const char* text, u32 color) {
     ImGui::TextColored(rgba(color), "%s", text);
 }
 
-static bool row_check(const char* label, const char* help, bool* value, bool enabled = true) {
-    ImGui::BeginDisabled(!enabled);
-    bool changed = ImGui::Checkbox(label, value);
-    ImGui::EndDisabled();
-    help_tooltip(help);
-    ImGui::SameLine();
-    ImGui::TextDisabled("(?)");
+static bool row_check(const char* label, const char* help, bool* value) {
+    const f32 width = ImGui::GetContentRegionAvail().x;
+    const f32 height = ImGui::GetFrameHeight();
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    bool changed = ImGui::InvisibleButton(label, ImVec2(width, height));
+    if (changed)
+        *value = !*value;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float x = p.x + width, y = p.y + height * 0.5f;
+    dl->AddText(ImVec2(p.x, y - ImGui::GetTextLineHeight() * 0.5f),
+                rgba32(ImGui::IsItemHovered() ? k_col_accent : k_col_text), label);
+    dl->AddRectFilled(ImVec2(x - ui(36), y - ui(10)), ImVec2(x, y + ui(10)),
+                      rgba32(*value ? k_col_accent : k_col_card_hover), ui(10));
+    dl->AddCircleFilled(ImVec2(x - ui(*value ? 10 : 26), y), ui(7),
+                        rgba32(*value ? k_col_bg : k_col_text));
     help_tooltip(help);
     return changed;
 }
@@ -600,7 +607,7 @@ static void row_slider(const char* label, const char* help, float* value, float 
     help_tooltip(help);
     char percent[16];
     snprintf(percent, sizeof(percent), "%.0f%%", *value * 100.0);
-    same_line_right(percent, k_col_mint);
+    same_line_right(percent, k_col_accent);
     ImGui::PushID(label);
     ImGui::SetNextItemWidth(-FLT_MIN);
     if (ImGui::SliderFloat("##value", value, lo, hi, "", ImGuiSliderFlags_NoInput))
@@ -670,7 +677,7 @@ static void build_hud() {
     // Fixed width (scaled with the font, so FPS digits cannot make the HUD breathe); height is
     // free but capped so a small window or large scale still keeps the HUD on screen.
     ImVec2 limit = ImGui::GetIO().DisplaySize;
-    f32 w = ui(264.0f);
+    f32 w = ui(288);
     if (w > limit.x - ui(24.0f) && limit.x > ui(24.0f))
         w = limit.x - ui(24.0f);
     f32 max_h = limit.y > ui(24.0f) ? limit.y - ui(24.0f) : limit.y;
@@ -687,7 +694,7 @@ static void build_hud() {
             ImGui::Image(ImGui::GetIO().Fonts->TexRef, ImVec2(icon_px, icon_h), icon_r.uv0, icon_r.uv1);
             ImGui::SameLine(0.0f, ui(8.0f));
         }
-        // FPS on the card: the value large and mint, its unit small and dim on the same baseline.
+        // Align the FPS value and its smaller unit on the same baseline.
         ImFont* big_font = g->font_semibold ? g->font_semibold : g->font_regular;
         f32 big_base = ImGui::GetStyle().FontSizeBase * 1.55f;
         if (big_font)
@@ -696,7 +703,7 @@ static void build_hud() {
         f32 row_h = icon_h > big_h ? icon_h : big_h;
         f32 big_y = line_y + (row_h - big_h) * 0.5f;
         ImGui::SetCursorPosY(big_y);
-        ImGui::TextColored(rgba(k_col_mint), "%.1f", (double)fps);
+        ImGui::TextColored(rgba(k_col_accent), "%.1f", (double)fps);
         if (big_font)
             ImGui::PopFont();
         f32 small_y = big_y + big_h - ImGui::GetFontSize();
@@ -726,8 +733,6 @@ static void build_hud() {
             ImGui::SameLine(0.0f, ui(4.0f));
             ImGui::Text("%.1f MiB/s", (double)g->stream_mib_rate);
         }
-        // Signpost the panel's key while the HUD is up; the HUD holds no mouse interaction.
-        ImGui::TextDisabled("%s settings", window_settings_key_name());
     }
     ImGui::End();
     ImGui::PopStyleVar(3);
@@ -735,11 +740,11 @@ static void build_hud() {
 
 // ---------------------------------------------------------------------------------------------
 // Settings panel: sidebar of categories, a scrollable page per category and a footer that
-// reports the save state and the active hotkeys.
+// reports the save state.
 
-enum PanelCategory { Graphics, Display, Performance, Compatibility, Diagnostics, Shortcuts, CategoryCount };
+enum PanelCategory { Graphics, Display, Performance, Compatibility, Diagnostics, CategoryCount };
 static const char* const k_categories[CategoryCount] = {
-    "Graphics", "Display", "Performance", "Compatibility", "Diagnostics", "Shortcuts",
+    "Graphics", "Display", "Performance", "Compatibility", "Diagnostics",
 };
 
 // Showing the performance HUD starts telemetry from empty: no interval may span the hidden
@@ -783,15 +788,40 @@ static void nav_item(const char* label, int index, f32 width, f32 height) {
     bool selected = g->category == index;
     ImDrawList* dl = ImGui::GetWindowDrawList();
     if (selected)
-        dl->AddRectFilled(p, ImVec2(p.x + width, p.y + height), rgba32(k_col_mint, 0.13f), ui(6.0f));
+        dl->AddRectFilled(p, ImVec2(p.x + width, p.y + height), rgba32(k_col_selected), ui(6));
     else if (hovered)
         dl->AddRectFilled(p, ImVec2(p.x + width, p.y + height), rgba32(0xffffff, 0.05f), ui(6.0f));
     if (selected)
         dl->AddRectFilled(ImVec2(p.x, p.y + ui(7.0f)), ImVec2(p.x + ui(2.0f), p.y + height - ui(7.0f)),
-                          rgba32(k_col_mint), ui(1.0f));
+                          rgba32(k_col_accent), ui(1.0f));
     f32 ty = p.y + (height - ImGui::GetTextLineHeight()) * 0.5f;
-    dl->AddText(ImVec2(p.x + ui(12.0f), ty),
-                selected ? rgba32(k_col_mint) : rgba32(hovered ? k_col_text : k_col_dim), label);
+    ImU32 ink = rgba32(selected ? k_col_accent : hovered ? k_col_text : k_col_dim);
+    auto point = [&](float x, float y) {
+        return ImVec2(p.x + ui(22 + x), p.y + height * 0.5f + ui(y));
+    };
+    float stroke = ui(1.5f);
+    if (index == Graphics) {
+        dl->AddRect(point(-8, -7), point(8, 7), ink, ui(2), stroke);
+        dl->AddCircleFilled(point(3, -3), ui(1.5f), ink);
+        const ImVec2 ridge[] = {point(-8, 4), point(-3, -1), point(1, 3), point(4, 0), point(8, 4)};
+        dl->AddPolyline(ridge, ARRAY_COUNT(ridge), ink, stroke);
+    } else if (index == Display) {
+        dl->AddRect(point(-8, -7), point(8, 4), ink, ui(2), stroke);
+        dl->AddLine(point(0, 4), point(0, 7), ink, stroke);
+        dl->AddLine(point(-5, 7), point(5, 7), ink, stroke);
+    } else if (index == Performance) {
+        const ImVec2 pulse[] = {point(-9, 0), point(-5, 0), point(-2, -7), point(2, 7), point(5, 0), point(9, 0)};
+        dl->AddPolyline(pulse, ARRAY_COUNT(pulse), ink, stroke);
+    } else if (index == Compatibility) {
+        for (int i = -1; i <= 1; ++i) {
+            dl->AddLine(point(-8, i * 6), point(8, i * 6), ink, stroke);
+            dl->AddCircleFilled(point(i ? -3 : 3, i * 6), ui(2.5f), ink);
+        }
+    } else {
+        dl->AddCircle(point(-2, -2), ui(6), ink, 0, stroke);
+        dl->AddLine(point(2, 2), point(8, 8), ink, stroke);
+    }
+    dl->AddText(ImVec2(p.x + ui(42), ty), ink, label);
     if (ImGui::IsItemClicked())
         g->category = index;
     ImGui::PopID();
@@ -948,47 +978,42 @@ static void build_page(int category) {
         info_row("DRED requested", "%s", options.dred || options.debug_layer ? "On" : "Off");
         info_row("Frame logging", "%s", options.frame_stats ? "On" : "Off");
         break;
-    case Shortcuts:
-        section("In-game shortcuts");
-        info_row("Performance HUD", "%s", window_overlay_key_name());
-        info_row("Settings", "%s", window_settings_key_name());
-        info_row("Fullscreen", "F11 / Alt+Enter");
-        info_row("Debugger capture", "F12");
-        info_row("Frame dump (when enabled)", "F9");
-        ImGui::Spacing();
-        ImGui::TextWrapped("Change the HUD and settings keys in launcher Settings. New bindings apply "
-                           "the next time you launch a game.");
-        break;
     }
 }
 
-static void build_panel() {
+static void build_panel(OverlayBackdrop& backdrop) {
     OverlayState* g = &g_overlay;
     ImGuiIO& io = ImGui::GetIO();
     f32 pad = ui(14.0f);
-    f32 header_h = ui(48.0f);
-    f32 footer_h = ui(28.0f);
-    f32 margin = ui(12.0f);
-    f32 w = ui(600.0f);
-    f32 h = ui(460.0f);
+    f32 header_h = ui(60);
+    f32 footer_h = ui(34);
+    f32 margin = ui(24);
+    f32 w = ui(742);
+    f32 h = ui(526);
     // Fit small windows and large scales: never larger than the back buffer less a margin.
     if (w > io.DisplaySize.x - margin * 2.0f)
         w = io.DisplaySize.x - margin * 2.0f;
     if (h > io.DisplaySize.y - margin * 2.0f)
         h = io.DisplaySize.y - margin * 2.0f;
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - w - margin, margin), ImGuiCond_Always);
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - w - margin, (io.DisplaySize.y - h) * 0.5f), ImGuiCond_Always);
+    ImGui::SetNextWindowBgAlpha(0.89f);
     ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, ui(10.0f));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     ImGui::Begin("##settings", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
                      ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar |
                      ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoCollapse |
                      ImGuiWindowFlags_NoNav);
+    ImGui::PopStyleVar(); // Keep normal padding in dropdowns and tooltips.
     ImVec2 wp = ImGui::GetWindowPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(wp, ImVec2(wp.x + w, wp.y + header_h), rgba32(k_col_header), ui(10.0f),
+    ImVec2 scale = io.DisplayFramebufferScale;
+    ImVec2 size = ImGui::GetWindowSize();
+    backdrop = {ui(10) * scale.x, wp.x * scale.x, wp.y * scale.y,
+                (wp.x + size.x) * scale.x, (wp.y + size.y) * scale.y};
+    dl->AddRectFilled(wp, ImVec2(wp.x + w, wp.y + header_h), rgba32(k_col_header, 0.78f), ui(10.0f),
                       ImDrawFlags_RoundCornersTop);
     dl->AddLine(ImVec2(wp.x, wp.y + header_h), ImVec2(wp.x + w, wp.y + header_h), rgba32(k_col_edge));
 
@@ -996,7 +1021,7 @@ static void build_panel() {
     f32 tx = wp.x + pad;
     ImFontAtlasRect ir;
     if (g->icon_rect_id != ImFontAtlasRectId_Invalid && io.Fonts->GetCustomRect(g->icon_rect_id, &ir)) {
-        f32 ip = ui(20.0f);
+        f32 ip = ui(30);
         f32 ih = ip * (f32)OVERLAY_ICON_HEIGHT / (f32)OVERLAY_ICON_WIDTH;
         ImGui::SetCursorScreenPos(ImVec2(tx, wp.y + (header_h - ih) * 0.5f));
         ImGui::Image(io.Fonts->TexRef, ImVec2(ip, ih), ir.uv0, ir.uv1);
@@ -1004,15 +1029,18 @@ static void build_panel() {
     }
     {
         ImFont* semibold = g->font_semibold ? g->font_semibold : g->font_regular;
-        f32 base = ImGui::GetStyle().FontSizeBase * (14.0f / OVERLAY_FONT_BASE_PX);
+        f32 base = ImGui::GetStyle().FontSizeBase * (20.0f / OVERLAY_FONT_BASE_PX);
         if (semibold)
             ImGui::PushFont(semibold, base);
         f32 th = ImGui::GetFontSize();
         ImGui::SetCursorScreenPos(ImVec2(tx, wp.y + (header_h - th) * 0.5f));
-        ImGui::TextUnformatted("SludgeMu");
+        ImGui::TextUnformatted("sludgemu");
         if (semibold)
             ImGui::PopFont();
         ImGui::SameLine(0.0f, ui(7.0f));
+        ImGui::SetCursorPosY((header_h - ImGui::GetFontSize()) * 0.5f);
+        ImGui::TextColored(rgba(k_col_accent), " / ");
+        ImGui::SameLine(0, ui(6));
         ImGui::SetCursorPosY((header_h - ImGui::GetFontSize()) * 0.5f);
         ImGui::TextDisabled("settings");
     }
@@ -1034,28 +1062,27 @@ static void build_panel() {
     }
 
     // Sidebar + content region.
-    f32 sw = ui(152.0f);
+    f32 sw = ui(182);
     f32 body_y = wp.y + header_h;
     f32 body_h = h - header_h - footer_h;
     if (body_h < ui(40.0f))
         body_h = ui(40.0f);
-    dl->AddRectFilled(ImVec2(wp.x, body_y), ImVec2(wp.x + sw, body_y + body_h), rgba32(k_col_sidebar));
+    dl->AddRectFilled(ImVec2(wp.x, body_y), ImVec2(wp.x + sw, body_y + body_h), rgba32(k_col_sidebar, 0.68f));
     dl->AddLine(ImVec2(wp.x + sw, body_y), ImVec2(wp.x + sw, body_y + body_h), rgba32(k_col_edge));
     {
         ImGui::SetCursorScreenPos(ImVec2(wp.x + ui(8), body_y + ui(10)));
         ImGui::BeginChild("##categories", ImVec2(sw - ui(16), body_h - ui(16)));
         for (int i = 0; i < CategoryCount; ++i)
-            nav_item(k_categories[i], i, ImGui::GetContentRegionAvail().x, ui(32));
+            nav_item(k_categories[i], i, ImGui::GetContentRegionAvail().x, ui(42));
         ImGui::EndChild();
     }
-    f32 pad_x = ui(16.0f);
+    f32 pad_x = ui(22);
     f32 cx = wp.x + sw + pad_x;
     f32 cy = body_y + ui(12.0f);
     f32 cw = w - sw - pad_x * 2.0f;
     f32 ch = body_h - ui(16.0f);
     ImGui::SetCursorScreenPos(ImVec2(cx, cy));
-    ImGui::BeginChild("##page", ImVec2(cw, ch), ImGuiChildFlags_AlwaysUseWindowPadding,
-                      ImGuiWindowFlags_None);
+    ImGui::BeginChild("##page", ImVec2(cw, ch));
     if (g->category != g->last_category) {
         ImGui::SetScrollY(0.0f);
         g->last_category = g->category;
@@ -1063,42 +1090,33 @@ static void build_panel() {
     build_page(g->category);
     ImGui::EndChild();
 
-    // Footer: save state on the left, active hotkeys on the right.
+    // Save feedback stays visible even when the page scrolls.
     f32 fy = wp.y + h - footer_h;
+    dl->AddRectFilled(ImVec2(wp.x, fy), ImVec2(wp.x + w, fy + footer_h), rgba32(k_col_header, 0.78f),
+                      ui(10), ImDrawFlags_RoundCornersBottom);
     dl->AddLine(ImVec2(wp.x, fy), ImVec2(wp.x + w, fy), rgba32(k_col_edge));
     f32 ty = fy + (footer_h - ImGui::GetTextLineHeight()) * 0.5f;
     ImGui::SetCursorScreenPos(ImVec2(wp.x + pad, ty));
     if (g->save_failed)
         ImGui::TextColored(rgba(k_col_amber), "Could not save settings");
     else if (io.DisplaySize.x > 0.0f && ImGui::GetTime() - g->saved_at < 2.0)
-        ImGui::TextColored(rgba(k_col_mint), "Saved");
+        ImGui::TextColored(rgba(k_col_accent), "Saved");
     else
         ImGui::TextDisabled("Settings save automatically");
-    {
-        char hint[128];
-        snprintf(hint, sizeof(hint), "%s HUD  ·  %s settings", window_overlay_key_name(),
-                 window_settings_key_name());
-        f32 tw = ImGui::CalcTextSize(hint).x;
-        f32 hx = wp.x + w - pad - tw;
-        if (hx > wp.x + pad + ui(180.0f)) {
-            ImGui::SetCursorScreenPos(ImVec2(hx, ty));
-            ImGui::TextDisabled("%s", hint);
-        }
-    }
     ImGui::End();
-    ImGui::PopStyleVar(3);
+    ImGui::PopStyleVar(2);
 
     // Commit slider edits on release, not every frame of the drag.
     if (!ImGui::IsAnyItemActive())
         save_edits();
 }
 
-static void build_ui() {
+static void build_ui(OverlayBackdrop& backdrop) {
     OverlayState* g = &g_overlay;
     if (g->active)
         build_hud();
     if (g->panel)
-        build_panel();
+        build_panel(backdrop);
 }
 
 bool overlay_active() {
@@ -1195,8 +1213,8 @@ static void draw_data_to_hdr10(ImDrawData* data) {
         }
 }
 
-bool overlay_draw(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, DXGI_FORMAT rtv_format,
-                  bool hdr, u32 width, u32 height, u64 now_us) {
+bool overlay_prepare(ID3D12CommandQueue* queue, DXGI_FORMAT rtv_format, bool hdr, u32 width, u32 height,
+                     u64 now_us, OverlayBackdrop& backdrop) {
     OverlayState* g = &g_overlay;
     if (g->failed)
         return false;
@@ -1296,16 +1314,20 @@ bool overlay_draw(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, DX
         ImGui::PopStyleColor();
     }
     overlay_icon_write_pixels();
-    build_ui();
+    build_ui(backdrop);
     ImGui::Render();
     if (hdr)
         draw_data_to_hdr10(ImGui::GetDrawData());
+    return true;
+}
+
+void overlay_draw(ID3D12GraphicsCommandList* list) {
+    OverlayState* g = &g_overlay;
     // The presenter bound its own SRV heap for the title planes; the backend draws text from ours.
     // Nothing draws after this on the list except barriers (and an optional capture copy, which
     // needs no heap), so no state restore is owed.
     list->SetDescriptorHeaps(1, &g->srv_heap);
     ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), list);
-    return true;
 }
 
 static bool push_event(const OverlayEvent& e) {
