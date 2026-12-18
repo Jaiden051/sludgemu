@@ -380,6 +380,149 @@ void test_xdsp() {
         free(m_prev);
     }
 
+    // Small block size (4 frames, window = 8): exercises the non-SoAoS-8 scalar MAC fallback.
+    {
+        const u32 s_block = 4, s_win = 8, s_parts = 2;
+        f32 s_resp[s_parts * s_win] = {};
+        for (u32 k = 0; k < s_win; k += 2) {
+            s_resp[k] = 1.0f;
+            s_resp[s_win + k] = 0.5f;
+        }
+        s_resp[1] = 1.0f;
+        s_resp[s_win + 1] = 0.5f;
+        DspActivation sconv = {1, 0, s_block, 1, s_parts * s_win, s_resp};
+        DspStatus* scs = nullptr;
+        void* scstream = nullptr;
+        CHECK(SUCCEEDED(dsp_activate(client, &sconv, &scs, &scstream)));
+        f32 sin_b[3][s_block] = {
+            {0.25f, -0.5f, 0.75f, -0.125f},
+            {0.5f, 0.25f, -0.25f, 0.875f},
+            {0.0f, 0.0f, 0.0f, 0.0f},
+        };
+        f32 sout[s_block] = {};
+        for (u32 b = 0; b < 3; b++) {
+            bool ran = run_block(scstream, scs, sin_b[b], sout);
+            CHECK(ran);
+            if (!ran)
+                return;
+            f32 sw = 0.0f;
+            for (u32 i = 0; i < s_block; i++) {
+                f32 expect = sin_b[b][i] + (b >= 1 ? 0.5f * sin_b[b - 1][i] : 0.0f);
+                upd_worst(sw, fabsf(sout[i] - expect));
+            }
+            CHECK(sw < 1e-4f);
+        }
+        CHECK(SUCCEEDED(dsp_deactivate(scstream)));
+    }
+
+    // Sparse zero partitions + active -> silent -> full tail decay -> active resume:
+    // Partitions 1, 2, 4, 5 are all zeros; partitions 0 (d=5, g=1.0), 3 (d=19, g=-0.5), and
+    // 6 (d=11, g=0.25) are active. Verifies silence skipping does not truncate reverb tails
+    // while non-zero delay slots remain, and produces exact zeros once drained.
+    {
+        const u32 z_block = 128, z_win = 2 * z_block, z_parts = 7, z_blocks = 12;
+        f32* z_resp = (f32*)calloc((usize)z_parts * z_win, sizeof(f32));
+        f32* z_in = (f32*)calloc(z_block, sizeof(f32));
+        f32* z_out = (f32*)calloc(z_block, sizeof(f32));
+        f32* z_hist = (f32*)calloc((usize)z_blocks * z_block, sizeof(f32));
+        CHECK(z_resp && z_in && z_out && z_hist);
+        if (z_resp && z_in && z_out && z_hist) {
+            auto fill_imp = [&](f32* dst, u32 delay, f32 gain) {
+                dst[0] = gain;
+                dst[1] = (delay & 1) ? -gain : gain;
+                for (u32 k = 1; k < z_win / 2; k++) {
+                    f64 ang = -2.0 * 3.14159265358979323846 * (f64)k * (f64)delay / (f64)z_win;
+                    dst[2 * k] = gain * (f32)cos(ang);
+                    dst[2 * k + 1] = gain * (f32)sin(ang);
+                }
+            };
+            fill_imp(z_resp + 0 * z_win, 5, 1.0f);
+            fill_imp(z_resp + 3 * z_win, 19, -0.5f);
+            fill_imp(z_resp + 6 * z_win, 11, 0.25f);
+            DspActivation zconv = {1, 0, z_block, 1, z_parts * z_win, z_resp};
+            DspStatus* zcs = nullptr;
+            void* zcstream = nullptr;
+            CHECK(SUCCEEDED(dsp_activate(client, &zconv, &zcs, &zcstream)));
+            for (u32 b = 0; b < z_blocks; b++) {
+                // Active on block 0 and block 10; exact silence on blocks 1..9 and 11.
+                bool active = (b == 0 || b == 10);
+                for (u32 i = 0; i < z_block; i++) {
+                    f32 v =
+                        active ? (sinf((f32)(b * z_block + i) * 0.21f) + 0.4f * cosf((f32)i * 0.63f)) : 0.0f;
+                    z_in[i] = v;
+                    z_hist[b * z_block + i] = v;
+                }
+                bool ran = run_block(zcstream, zcs, z_in, z_out);
+                CHECK(ran);
+                if (!ran)
+                    return;
+                f32 zw = 0.0f;
+                for (u32 i = 0; i < z_block; i++) {
+                    u32 t = b * z_block + i;
+                    f32 expect = 0.0f;
+                    if (t >= 5)
+                        expect += z_hist[t - 5];
+                    if (t >= 3 * z_block + 19)
+                        expect += -0.5f * z_hist[t - (3 * z_block + 19)];
+                    if (t >= 6 * z_block + 11)
+                        expect += 0.25f * z_hist[t - (6 * z_block + 11)];
+                    upd_worst(zw, fabsf(z_out[i] - expect));
+                }
+                CHECK(zw < 1e-3f);
+                if (b == 8 || b == 9) {
+                    // Delay line has fully drained: must be exact zeros.
+                    for (u32 i = 0; i < z_block; i++)
+                        CHECK(z_out[i] == 0.0f);
+                }
+            }
+            CHECK(SUCCEEDED(dsp_deactivate(zcstream)));
+        }
+        free(z_resp);
+        free(z_in);
+        free(z_out);
+        free(z_hist);
+    }
+
+    // Non-unit linear gain ramp on both mono (planar AVX2) and stereo interleaved outputs.
+    {
+        const u32 r_block = 128, r_win = 2 * r_block;
+        f32* r_resp = (f32*)calloc(r_win, sizeof(f32));
+        f32* r_in = (f32*)calloc(2 * r_block, sizeof(f32));
+        f32* r_out = (f32*)calloc(2 * r_block, sizeof(f32));
+        CHECK(r_resp && r_in && r_out);
+        if (r_resp && r_in && r_out) {
+            for (u32 k = 0; k < r_win; k += 2)
+                r_resp[k] = 1.0f;
+            r_resp[1] = 1.0f;
+            for (u32 ch_count = 1; ch_count <= 2; ch_count++) {
+                DspActivation rconv = {1, 0, r_block, ch_count, r_win, r_resp};
+                DspStatus* rcs = nullptr;
+                void* rcstream = nullptr;
+                CHECK(SUCCEEDED(dsp_activate(client, &rconv, &rcs, &rcstream)));
+                for (u32 i = 0; i < r_block * ch_count; i++)
+                    r_in[i] = sinf((f32)i * 0.19f + 0.2f);
+                bool ran = run_block(rcstream, rcs, r_in, r_out, 0.25f, 0.75f);
+                CHECK(ran);
+                if (!ran)
+                    return;
+                f32 rw = 0.0f;
+                f32 step = (0.75f - 0.25f) / (f32)r_block;
+                for (u32 i = 0; i < r_block; i++) {
+                    f32 g = 0.25f + (f32)i * step;
+                    for (u32 ch = 0; ch < ch_count; ch++) {
+                        u32 idx = (ch_count == 1) ? i : (i * 2 + ch);
+                        upd_worst(rw, fabsf(r_out[idx] - r_in[idx] * g));
+                    }
+                }
+                CHECK(rw < 1e-3f);
+                CHECK(SUCCEEDED(dsp_deactivate(rcstream)));
+            }
+        }
+        free(r_resp);
+        free(r_in);
+        free(r_out);
+    }
+
     // Offline benchmark: 1024-frame, 80-partition mono convolution (500 blocks, matching title IRs).
     const u32 bench_block = 1024, bench_win = 2 * bench_block, bench_parts = 80, bench_blocks = 500;
     f32* b_resp = (f32*)calloc((usize)bench_parts * bench_win, sizeof(f32));
@@ -415,15 +558,20 @@ void test_xdsp() {
         QueryPerformanceFrequency(&freq);
         QueryPerformanceCounter(&t0);
         u32 last_seq = *(volatile u32*)&bcs->last_processed;
-        // Bounded completion, as in run_block: at most ~2 s of Sleep(1) polls per wait, so a
-        // stuck worker fails below instead of hanging the suite.
+        // Bounded completion, as in run_block: fail fast after 2 s elapsed QPC while yielding via
+        // SwitchToThread() so default 15.6 ms Sleep(1) granularity does not distort worker throughput.
+        const LONGLONG max_wait_ticks = freq.QuadPart * 2;
         auto wait_outstanding = [&](u32 bound) {
-            for (u32 spin = 0; spin != 2000u; spin++) {
+            LARGE_INTEGER w0 = {}, wnow = {};
+            QueryPerformanceCounter(&w0);
+            for (;;) {
                 if ((s32)bound - (s32)(last_seq - *(volatile u32*)&bcs->last_processed) > 0)
                     return true;
-                Sleep(1);
+                QueryPerformanceCounter(&wnow);
+                if (wnow.QuadPart - w0.QuadPart >= max_wait_ticks)
+                    return false;
+                SwitchToThread();
             }
-            return false;
         };
         bool submitted_all = true;
         for (u32 b = 0; b < bench_blocks; b++) {
