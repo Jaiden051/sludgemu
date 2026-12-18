@@ -39,10 +39,14 @@ struct WindowList {
 
 struct WindowSnapshot {
     u32 count;
+    u32 pad;
     u64 seq;
     WindowSnapshot* retired_next;
+    u64* bases;        // compact u64[count] mirror of entries[i].base for L1-dense binary search
     Window entries[1]; // sorted by base, non-overlapping
 };
+static_assert(sizeof(Window) % alignof(u64) == 0 && offsetof(WindowSnapshot, entries) % alignof(u64) == 0,
+              "WindowSnapshot bases alignment");
 
 static struct {
     WindowList list;
@@ -69,11 +73,22 @@ static struct {
 struct alignas(64) WindowSnapReaderSlot {
     volatile long tid;   // 0: unclaimed, else GetCurrentThreadId()
     volatile long depth; // > 0 while owning thread reads g_windows_snap
-    u64 last_seq;        // ABA-safe WindowSnapshot::seq for 1-entry MRU window cache
-    u64 last_base;
-    u64 last_end;
-    u32 last_index;
+    u64 last_seq;        // ABA-safe WindowSnapshot::seq for 4-entry MRU + negative-gap cache
+    u64 mru0_base;
+    u64 mru0_end;
+    u64 neg_lo; // [neg_lo, neg_hi) known free of any window in `last_seq`
+    u64 neg_hi;
+    u32 mru0_index;
+    u32 mru_len; // valid secondary entries in mru_base[0..mru_len-1] (0..3)
+    u64 pad0;
+    // Cache Line 1 (offset 64): secondary 3-way MRU entries, touched only on Line 0 miss.
+    u64 mru_base[3];
+    u64 mru_end[3];
+    u32 mru_index[3];
+    u32 pad1;
 };
+static_assert(offsetof(WindowSnapReaderSlot, mru_base) == 64, "WindowSnapReaderSlot line 0 layout");
+static_assert(sizeof(WindowSnapReaderSlot) == 128, "WindowSnapReaderSlot spans 2 cache lines");
 alignas(64) static const WindowSnapshot* volatile g_windows_snap = nullptr;
 static WindowSnapReaderSlot g_snap_readers[WINDOW_SNAP_READER_SLOTS];
 alignas(64) static volatile long g_snap_overflow = 0;
@@ -120,15 +135,21 @@ static inline void snap_leave(u32 slot) {
 
 static void publish_window_snapshot_locked() {
     u32 count = g_windows.list.count;
-    usize bytes = offsetof(WindowSnapshot, entries) + (usize)(count ? count : 1) * sizeof(Window);
+    u32 n = count ? count : 1;
+    usize bytes = offsetof(WindowSnapshot, entries) + (usize)n * sizeof(Window) + (usize)n * sizeof(u64);
     WindowSnapshot* snap = (WindowSnapshot*)malloc(bytes);
     if (!snap)
         FATAL("out of memory tracking GPU windows");
     snap->count = count;
+    snap->pad = 0;
     snap->seq = ++g_windows.snap_seq;
     snap->retired_next = nullptr;
-    if (count)
+    snap->bases = (u64*)(snap->entries + n);
+    if (count) {
         memcpy(snap->entries, g_windows.list.entries, (usize)count * sizeof(Window));
+        for (u32 i = 0; i < count; i++)
+            snap->bases[i] = g_windows.list.entries[i].base;
+    }
     WindowSnapshot* prev =
         (WindowSnapshot*)InterlockedExchangePointer((void* volatile*)&g_windows_snap, snap);
     if (prev) {
@@ -151,11 +172,12 @@ static void publish_window_snapshot_locked() {
     }
 }
 
-static u32 snapshot_at_or_below(const WindowSnapshot* snap, u64 address) {
+static inline u32 snapshot_at_or_below(const WindowSnapshot* snap, u64 address) {
+    const u64* bases = snap->bases;
     u32 lo = 0, hi = snap->count;
     while (lo < hi) {
         u32 mid = lo + (hi - lo) / 2;
-        if (snap->entries[mid].base <= address)
+        if (bases[mid] <= address)
             lo = mid + 1;
         else
             hi = mid;
@@ -163,28 +185,97 @@ static u32 snapshot_at_or_below(const WindowSnapshot* snap, u64 address) {
     return lo;
 }
 
-static const Window* snapshot_find_window(const WindowSnapshot* snap, u64 address) {
-    u32 at = snapshot_at_or_below(snap, address);
-    if (at > 0 && address < snap->entries[at - 1].end)
-        return &snap->entries[at - 1];
-    return nullptr;
+static inline void snap_reset_cache(WindowSnapReaderSlot& s, u64 seq) {
+    s.last_seq = seq;
+    s.mru0_base = 0;
+    s.mru0_end = 0;
+    s.neg_lo = 0;
+    s.neg_hi = 0;
+    s.mru0_index = 0;
+    s.mru_len = 0;
 }
 
-static inline const Window* snapshot_find_window_cached(const WindowSnapshot* snap, u64 address, u32 slot) {
+static inline void snap_cache_insert_mru(WindowSnapReaderSlot& s, u64 base, u64 end, u32 idx) {
+    if (s.mru0_end > s.mru0_base) {
+        u32 shift = s.mru_len < 3 ? s.mru_len : 2;
+        for (u32 k = shift; k > 0; k--) {
+            s.mru_base[k] = s.mru_base[k - 1];
+            s.mru_end[k] = s.mru_end[k - 1];
+            s.mru_index[k] = s.mru_index[k - 1];
+        }
+        s.mru_base[0] = s.mru0_base;
+        s.mru_end[0] = s.mru0_end;
+        s.mru_index[0] = s.mru0_index;
+        if (s.mru_len < 3)
+            s.mru_len++;
+    }
+    s.mru0_base = base;
+    s.mru0_end = end;
+    s.mru0_index = idx;
+}
+
+static inline void snap_cache_promote_mru(WindowSnapReaderSlot& s, u32 k) {
+    u64 hb = s.mru_base[k];
+    u64 he = s.mru_end[k];
+    u32 hi = s.mru_index[k];
+    for (u32 j = k; j > 0; j--) {
+        s.mru_base[j] = s.mru_base[j - 1];
+        s.mru_end[j] = s.mru_end[j - 1];
+        s.mru_index[j] = s.mru_index[j - 1];
+    }
+    s.mru_base[0] = s.mru0_base;
+    s.mru_end[0] = s.mru0_end;
+    s.mru_index[0] = s.mru0_index;
+    s.mru0_base = hb;
+    s.mru0_end = he;
+    s.mru0_index = hi;
+}
+
+static inline const Window* snapshot_find_window_cached(const WindowSnapshot* snap, u64 address, u32 slot,
+                                                        u32* idx_out = nullptr) {
     if (slot != WINDOW_SNAP_OVERFLOW) {
         WindowSnapReaderSlot& s = g_snap_readers[slot];
-        if (s.last_seq == snap->seq && address >= s.last_base && address < s.last_end)
-            return &snap->entries[s.last_index];
-        const Window* w = snapshot_find_window(snap, address);
-        if (w) {
-            s.last_seq = snap->seq;
-            s.last_base = w->base;
-            s.last_end = w->end;
-            s.last_index = (u32)(w - snap->entries);
+        if (s.last_seq == snap->seq) {
+            if (address >= s.mru0_base && address < s.mru0_end) {
+                if (idx_out)
+                    *idx_out = s.mru0_index;
+                return &snap->entries[s.mru0_index];
+            }
+            if (address >= s.neg_lo && address < s.neg_hi)
+                return nullptr;
+            u32 len = s.mru_len;
+            for (u32 k = 0; k < len; k++) {
+                if (address >= s.mru_base[k] && address < s.mru_end[k]) {
+                    u32 idx = s.mru_index[k];
+                    snap_cache_promote_mru(s, k);
+                    if (idx_out)
+                        *idx_out = idx;
+                    return &snap->entries[idx];
+                }
+            }
+        } else {
+            snap_reset_cache(s, snap->seq);
         }
-        return w;
+        u32 at = snapshot_at_or_below(snap, address);
+        if (at > 0 && address < snap->entries[at - 1].end) {
+            u32 idx = at - 1;
+            const Window* w = &snap->entries[idx];
+            snap_cache_insert_mru(s, w->base, w->end, idx);
+            if (idx_out)
+                *idx_out = idx;
+            return w;
+        }
+        s.neg_lo = at > 0 ? snap->entries[at - 1].end : 0ull;
+        s.neg_hi = at < snap->count ? snap->bases[at] : UINT64_MAX;
+        return nullptr;
     }
-    return snapshot_find_window(snap, address);
+    u32 at = snapshot_at_or_below(snap, address);
+    if (at > 0 && address < snap->entries[at - 1].end) {
+        if (idx_out)
+            *idx_out = at - 1;
+        return &snap->entries[at - 1];
+    }
+    return nullptr;
 }
 
 // Number of translations with base <= address. Lock held.
@@ -212,6 +303,17 @@ static const Window* find_window(u64 address) {
     if (at > 0 && address < g_windows.list.entries[at - 1].end)
         return &g_windows.list.entries[at - 1];
     return nullptr;
+}
+
+// O(1) live re-lookup using the snapshot index when no window mutation occurred since `snap_seq`.
+// Falls back to binary search on any intervening publication. Lock held.
+static inline const Window* find_window_hinted(u64 address, u64 snap_seq, u32 snap_idx) {
+    if (g_windows.snap_seq == snap_seq && snap_idx < g_windows.list.count) {
+        const Window& w = g_windows.list.entries[snap_idx];
+        if (address >= w.base && address < w.end)
+            return &w;
+    }
+    return find_window(address);
 }
 
 static void keep_replaced(const Window& w) {
@@ -536,7 +638,8 @@ static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, bool b
     bool in_window = false;
     bool snap_done = false;
     if (snap) {
-        const Window* w = snapshot_find_window(snap, address);
+        u32 sw_idx = 0;
+        const Window* w = snapshot_find_window_cached(snap, address, snap_slot, &sw_idx);
         if (w && size <= w->end - address) {
             if (!w->own_heap) {
                 fill(w, address, out);
@@ -545,11 +648,12 @@ static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, bool b
                 // The caller's reference (and any escaped marking) must be taken under the lock on the
                 // live entry: the snapshot window may already have been replaced and retired.
                 bool need_escape = escape_mark && !w->escaped;
+                u64 snap_seq = snap->seq;
                 snap_leave(snap_slot);
                 snap_done = true;
                 if (!need_escape) {
                     AcquireSRWLockShared(&g_windows.lock);
-                    const Window* live = find_window(address);
+                    const Window* live = find_window_hinted(address, snap_seq, sw_idx);
                     if (live && live->own_heap && size <= live->end - address) {
                         if (!escape_mark || live->escaped) {
                             live->buffer->AddRef();
@@ -563,7 +667,7 @@ static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, bool b
                 }
                 if (need_escape) {
                     AcquireSRWLockExclusive(&g_windows.lock);
-                    const Window* live = find_window(address);
+                    const Window* live = find_window_hinted(address, snap_seq, sw_idx);
                     if (live && live->own_heap && size <= live->end - address) {
                         Window& mut = g_windows.list.entries[live - g_windows.list.entries];
                         if (!mut.escaped) {
@@ -688,7 +792,8 @@ static bool translate(u64 address, u64 size, bool quiet, bool open_chunk, bool b
 bool gpu_window_find(u64 address, GpuAddress* out, bool* escaped_out) {
     u32 snap_slot;
     const WindowSnapshot* snap = snap_enter(&snap_slot);
-    const Window* sw = snap ? snapshot_find_window_cached(snap, address, snap_slot) : nullptr;
+    u32 sw_idx = 0;
+    const Window* sw = snap ? snapshot_find_window_cached(snap, address, snap_slot, &sw_idx) : nullptr;
     if (!sw) {
         snap_leave(snap_slot);
         return false;
@@ -700,9 +805,10 @@ bool gpu_window_find(u64 address, GpuAddress* out, bool* escaped_out) {
         snap_leave(snap_slot);
         return true;
     }
+    u64 snap_seq = snap->seq;
     snap_leave(snap_slot);
     AcquireSRWLockShared(&g_windows.lock);
-    const Window* w = find_window(address);
+    const Window* w = find_window_hinted(address, snap_seq, sw_idx);
     bool found = w && w->own_heap;
     if (found) {
         w->buffer->AddRef(); // owned reference for the caller, acquired under the lock (no snapshot race)
@@ -764,7 +870,8 @@ void gpu_window_escape_buffer(ID3D12Resource* buffer, u64 base, u64 end) {
 bool gpu_window_find_span(u64 address, GpuAddress* out, u64* base_out, u64* end_out, bool* escaped_out) {
     u32 snap_slot;
     const WindowSnapshot* snap = snap_enter(&snap_slot);
-    const Window* sw = snap ? snapshot_find_window_cached(snap, address, snap_slot) : nullptr;
+    u32 sw_idx = 0;
+    const Window* sw = snap ? snapshot_find_window_cached(snap, address, snap_slot, &sw_idx) : nullptr;
     if (!sw) {
         snap_leave(snap_slot);
         return false;
@@ -778,9 +885,10 @@ bool gpu_window_find_span(u64 address, GpuAddress* out, u64* base_out, u64* end_
         snap_leave(snap_slot);
         return true;
     }
+    u64 snap_seq = snap->seq;
     snap_leave(snap_slot);
     AcquireSRWLockShared(&g_windows.lock);
-    const Window* w = find_window(address);
+    const Window* w = find_window_hinted(address, snap_seq, sw_idx);
     if (w) {
         if (w->own_heap)
             w->buffer->AddRef();
@@ -805,11 +913,39 @@ bool gpu_window_overlaps(u64 address, u64 size) {
     bool overlaps = false;
     if (snap) {
         if (snap_slot != WINDOW_SNAP_OVERFLOW) {
-            const WindowSnapReaderSlot& s = g_snap_readers[snap_slot];
-            if (s.last_seq == snap->seq && s.last_base < end && s.last_end > address) {
+            WindowSnapReaderSlot& s = g_snap_readers[snap_slot];
+            if (s.last_seq == snap->seq) {
+                if (s.mru0_end > address && s.mru0_base < end) {
+                    snap_leave(snap_slot);
+                    return true;
+                }
+                if (s.neg_lo < s.neg_hi && address >= s.neg_lo && end <= s.neg_hi) {
+                    snap_leave(snap_slot);
+                    return false;
+                }
+                u32 len = s.mru_len;
+                for (u32 k = 0; k < len; k++) {
+                    if (s.mru_end[k] > address && s.mru_base[k] < end) {
+                        snap_cache_promote_mru(s, k);
+                        snap_leave(snap_slot);
+                        return true;
+                    }
+                }
+            } else {
+                snap_reset_cache(s, snap->seq);
+            }
+            u32 at = snapshot_at_or_below(snap, end - 1);
+            if (at > 0 && snap->entries[at - 1].end > address) {
+                u32 idx = at - 1;
+                const Window& w = snap->entries[idx];
+                snap_cache_insert_mru(s, w.base, w.end, idx);
                 snap_leave(snap_slot);
                 return true;
             }
+            s.neg_lo = at > 0 ? snap->entries[at - 1].end : 0ull;
+            s.neg_hi = at < snap->count ? snap->bases[at] : UINT64_MAX;
+            snap_leave(snap_slot);
+            return false;
         }
         u32 at = snapshot_at_or_below(snap, end - 1);
         overlaps = at > 0 && snap->entries[at - 1].end > address;
@@ -1140,17 +1276,19 @@ bool gpu_translate_bound_physical(u64 address, u64 size, bool allow_open_chunk, 
     bool in_window = false;
     bool snap_done = false;
     if (snap) {
-        const Window* w = snapshot_find_window(snap, address);
+        u32 sw_idx = 0;
+        const Window* w = snapshot_find_window_cached(snap, address, snap_slot, &sw_idx);
         if (w && size <= w->end - address) {
             if (!w->own_heap) {
                 fill(w, address, out);
                 in_window = true;
             } else {
                 // Private snapshot hit: lease on the live entry under the lock (never borrowed).
+                u64 snap_seq = snap->seq;
                 snap_leave(snap_slot);
                 snap_done = true;
                 AcquireSRWLockShared(&g_windows.lock);
-                const Window* live = find_window(address);
+                const Window* live = find_window_hinted(address, snap_seq, sw_idx);
                 if (live && live->own_heap && size <= live->end - address) {
                     live->buffer->AddRef();
                     fill(live, address, out);
