@@ -391,6 +391,20 @@ add_custom_command(TARGET sludgemu POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${implot_SOURCE_DIR}/LICENSE $<TARGET_FILE_DIR:sludgemu>/assets/licenses/implot-LICENSE.txt
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SLUDGE_AGILITY_DLLS} $<TARGET_FILE_DIR:sludgemu>/D3D12)
 
+# Explicit local install only. Neither the normal build nor the launcher package
+# redistributes the separately licensed NVIDIA binaries.
+set(streamline_bin "${streamline_sdk_SOURCE_DIR}/bin/x64")
+add_custom_target(sludgemu-dlss
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${streamline_bin}/sl.interposer.dll"
+        "${streamline_bin}/sl.common.dll"
+        "${streamline_bin}/sl.dlss.dll"
+        "${streamline_bin}/nvngx_dlss.dll"
+        "$<TARGET_FILE_DIR:sludgemu>"
+    DEPENDS sludgemu
+    COMMENT "Installing signed DLSS Super Resolution runtime for local use"
+    VERBATIM)
+
 # sludgemu.exe's implicit TLS slot (index 0) belongs to the title exe (see loader/tls_reserve.h),
 # so nothing else may use implicit TLS: no thread_local in our code, and no thread-safe static
 # initialization (the CRT implements it with a thread_local epoch counter). /Zc:threadSafeInit- is

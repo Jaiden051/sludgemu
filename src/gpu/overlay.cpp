@@ -867,8 +867,13 @@ static void build_page(int category) {
             status_line(ffx_quality_queried() ? "Game requested an FSR render ratio" : "No FSR size request yet",
                         k_col_dim);
             ImGui::TextWrapped("FSR mode applies next launch. Games that set their own render size ignore it.");
-            if (!ready)
-                ImGui::TextWrapped("DLSS requires an RTX GPU, the signed runtime and an Automatic or DLSS launch profile.");
+            if (!ready) {
+                const char* why = options.warp ? "DLSS can't run on WARP; launch without --gpu-warp"
+                                               : streamline_dlss_unavailable_reason();
+                ImGui::PushStyleColor(ImGuiCol_Text, rgba(k_col_amber));
+                ImGui::TextWrapped("%s", why);
+                ImGui::PopStyleColor();
+            }
         }
         section("Pipeline preparation");
         bool warm = !set.no_warm_pipelines;

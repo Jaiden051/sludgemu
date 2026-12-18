@@ -49,7 +49,9 @@ Illinois at Urbana-Champaign. Distributed under the University of Illinois/NCSA 
 | [Inter](https://github.com/rsms/inter) v4.1 | Overlay fonts (`extras/ttf` static instances, deployed to `assets/fonts/` next to `sludgemu.exe` with the license text) | OFL-1.1 |
 | [NVIDIA Streamline SDK](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16) | Headers for optional DLSS (`--upscaler=dlss`) | Streamline SDK license; NVIDIA RTX SDK terms apply to DLSS binaries |
 
-The Streamline runtime is not part of the build or its output. To use DLSS, get the
+The default build and launcher package omit the Streamline runtime. For local use,
+the optional `sludgemu-dlss` target copies the production runtime from the downloaded
+SDK after you review the licenses. For manual installation, get the
 [official SDK release](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16), review its
 licenses, and put the production `bin/x64/sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll` and
 `nvngx_dlss.dll` next to `sludgemu.exe` (not the `development` ones: sludgemu loads only NVIDIA-signed

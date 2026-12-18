@@ -49,6 +49,8 @@ bool streamline_native_interface(void* proxy, void** native);
 
 // Whether upscales can go to DLSS: a session whose device supports it and no evaluation failed yet.
 bool streamline_dlss_ready();
+// Empty while usable. The caller handles WARP, which skips Streamline entirely.
+const char* streamline_dlss_unavailable_reason();
 // Selection for subsequent dispatches. Switching leaves both providers' GPU resources alive.
 bool streamline_dlss_enabled();
 void streamline_set_dlss_enabled(bool enabled);

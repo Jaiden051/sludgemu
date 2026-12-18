@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
+#include <stdio.h>
 
 #include <sl.h>
 #include <sl_dlss.h>
@@ -44,6 +45,19 @@ static struct {
     u32 frame;
     DlssViewport viewports[DLSS_MAX_VIEWPORTS];
 } g_sl = {};
+
+// Why DLSS can't take upscales right now, in the overlay's words (streamline_dlss_unavailable_reason).
+// Written by streamline_start on the main thread, or once when an evaluation latches the failure.
+static char g_sl_reason[192] = "DLSS was disabled at launch. Choose Automatic or DLSS in the launcher.";
+
+static void set_reason(const char* text) {
+    str_copy(g_sl_reason, sizeof(g_sl_reason), text);
+}
+
+template <typename T>
+static void set_reason(const char* fmt, T detail) {
+    snprintf(g_sl_reason, sizeof(g_sl_reason), fmt, detail);
+}
 
 static const char* result_name(sl::Result r) {
     switch (r) {
@@ -140,23 +154,34 @@ static bool resolve_dlss_functions(PFun_slGetFeatureFunction* get_feature_functi
 static HMODULE load_interposer(wchar_t* dir, usize dir_cap) {
     wchar_t exe[MAX_PATH], path[MAX_PATH];
     DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    if (!n || n >= MAX_PATH)
+    if (!n || n >= MAX_PATH) {
+        set_reason("DLSS unavailable: could not locate the executable folder.");
         return nullptr;
+    }
     path_dir_w(dir, dir_cap, exe);
     _snwprintf(path, MAX_PATH, L"%s\\sl.interposer.dll", dir);
     path[MAX_PATH - 1] = 0;
     HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
-        LOG_W("streamline", "no sl.interposer.dll next to sludgemu.exe (see THIRD_PARTY.md)");
+        DWORD error = GetLastError();
+        LOG_W("streamline", "cannot open sl.interposer.dll next to sludgemu.exe (%lu)", error);
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+            set_reason("Missing sl.interposer.dll. Build the sludgemu-dlss target and restart.");
+        else
+            set_reason("Cannot open sl.interposer.dll (Windows error %lu). Check file permissions.", error);
         return nullptr;
     }
     HMODULE module = nullptr;
-    if (!sl::security::verifyEmbeddedSignature(path))
+    if (!sl::security::verifyEmbeddedSignature(path)) {
         LOG_W("streamline", "sl.interposer.dll doesn't carry a valid NVIDIA signature; not loaded");
-    else if (!(module = LoadLibraryExW(path, nullptr,
-                                       LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)))
-        LOG_W("streamline", "cannot load sl.interposer.dll (%lu)", GetLastError());
+        set_reason("sl.interposer.dll isn't NVIDIA-signed; reinstall it with the sludgemu-dlss target");
+    } else if (!(module = LoadLibraryExW(path, nullptr,
+                                        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32))) {
+        DWORD error = GetLastError();
+        LOG_W("streamline", "cannot load sl.interposer.dll (%lu)", error);
+        set_reason("Cannot load sl.interposer.dll (Windows error %lu). Check the runtime files.", error);
+    }
     CloseHandle(file);
     return module;
 }
@@ -178,7 +203,11 @@ static void end_session(PFun_slShutdown* shutdown) {
 
 bool streamline_start(ID3D12Device* device) {
     InitializeSRWLock(&g_sl.lock);
-    if (!device || g_sl.module)
+    if (!device) {
+        set_reason("no D3D12 device exists to run DLSS on");
+        return false;
+    }
+    if (g_sl.module)
         return false;
     LUID luid = device->GetAdapterLuid();
     IDXGIFactory4* factory = nullptr;
@@ -193,6 +222,7 @@ bool streamline_start(ID3D12Device* device) {
         factory->Release();
     if (!described || desc.VendorId != 0x10DE) {
         LOG_W("streamline", "DLSS needs an NVIDIA GPU");
+        set_reason("DLSS requires a supported NVIDIA RTX adapter.");
         return false;
     }
 
@@ -211,6 +241,7 @@ bool streamline_start(ID3D12Device* device) {
     if (!init || !shutdown || !is_supported || !set_device || !get_feature_function || !g_sl.upgrade ||
         !g_sl.get_native) {
         LOG_W("streamline", "sl.interposer.dll lacks functions this build uses");
+        set_reason("Incompatible Streamline runtime. Reinstall with the sludgemu-dlss target.");
         FreeLibrary(g_sl.module);
         g_sl.module = nullptr;
         return false;
@@ -236,6 +267,8 @@ bool streamline_start(ID3D12Device* device) {
     sl::Result r = init(pref, sl::kSDKVersion);
     if (r != sl::Result::eOk) {
         LOG_W("streamline", "slInit failed (%s)", result_name(r));
+        set_reason("Streamline initialization failed (%s); check the NVIDIA driver and runtime files",
+                   result_name(r));
         FreeLibrary(g_sl.module);
         g_sl.module = nullptr;
         return false;
@@ -243,6 +276,7 @@ bool streamline_start(ID3D12Device* device) {
     r = set_device(device);
     if (r != sl::Result::eOk) {
         LOG_W("streamline", "slSetD3DDevice failed (%s)", result_name(r));
+        set_reason("Streamline rejected the D3D12 device (%s); update the NVIDIA driver", result_name(r));
         end_session(shutdown);
         return false;
     }
@@ -252,11 +286,14 @@ bool streamline_start(ID3D12Device* device) {
     r = is_supported(feature, info);
     if (r != sl::Result::eOk) {
         LOG_W("streamline", "DLSS isn't supported on this device (%s)", result_name(r));
+        set_reason("DLSS isn't supported on this GPU (%s); an RTX GPU and current driver are needed",
+                   result_name(r));
         end_session(shutdown);
         return false;
     }
     if (!resolve_dlss_functions(get_feature_function)) {
         LOG_W("streamline", "the DLSS plugin lacks functions this build uses");
+        set_reason("DLSS plugin unavailable. Reinstall with the sludgemu-dlss target.");
         end_session(shutdown);
         return false;
     }
@@ -266,6 +303,7 @@ bool streamline_start(ID3D12Device* device) {
     if (r != sl::Result::eOk || !proxy) {
         device->Release();
         LOG_W("streamline", "cannot get the Streamline device proxy (%s)", result_name(r));
+        set_reason("Streamline couldn't wrap the D3D12 device (%s)", result_name(r));
         end_session(shutdown);
         return false;
     }
@@ -273,6 +311,7 @@ bool streamline_start(ID3D12Device* device) {
         device->Release(); // the proxy holds its own reference to the device
     g_sl.proxy_device = (ID3D12Device*)proxy;
     g_sl.dlss_supported = true;
+    g_sl_reason[0] = 0;
     LOG_I("streamline", "DLSS Super Resolution is available");
     return true;
 }
@@ -305,6 +344,12 @@ bool streamline_native_interface(void* proxy, void** native) {
 
 bool streamline_dlss_ready() {
     return g_sl.proxy_device && g_sl.dlss_supported && !InterlockedCompareExchange(&g_sl.dlss_failed, 0, 0);
+}
+
+const char* streamline_dlss_unavailable_reason() {
+    if (streamline_dlss_ready())
+        return "";
+    return g_sl_reason;
 }
 
 bool streamline_dlss_enabled() {
@@ -459,9 +504,10 @@ bool streamline_dlss_upscale(const DlssUpscale& u) {
         LOG_W_ONCE("streamline", "Streamline reports the video memory budget is exceeded");
         r = sl::Result::eOk;
     }
-    if (r != sl::Result::eOk)
+    if (r != sl::Result::eOk) {
+        set_reason("DLSS evaluation failed (%s); FSR upscales from now on", result_name(r));
         InterlockedExchange(&g_sl.dlss_failed, 1);
-    else
+    } else
         InterlockedExchange(&g_sl.dlss_last_mode, (LONG)from_sl_mode(vp.mode));
     ReleaseSRWLockExclusive(&g_sl.lock);
     if (r != sl::Result::eOk) {

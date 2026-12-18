@@ -107,12 +107,12 @@ falling back to AMD FidelityFX. `--upscaler=fsr` skips Streamline entirely;
 `--upscaler=dlss` requests DLSS even if the saved preference is FidelityFX.
 Neither flag changes the saved preference.
 
-The build does not ship the Streamline runtime. To use DLSS, obtain the
-official Streamline SDK release, review its licenses, and place the
-production `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`, and
-`nvngx_dlss.dll` beside `sludgemu.exe` (not the `development` builds;
-only NVIDIA-signed runtimes are loaded). See
-[Third-Party notices](../THIRD_PARTY.md#fetched-at-build-time).
+The normal build and launcher package do not include the NVIDIA runtime.
+After reviewing the [SDK licenses](../THIRD_PARTY.md#fetched-at-build-time),
+close sludgemu and run `cmake --build --preset vs2026-release --target sludgemu-dlss`
+(use your build preset). This installs the four production DLLs from the pinned SDK
+beside the local executable. Restart with an Automatic or DLSS launcher profile.
+Repeat for a new build folder or after updating the SDK.
 
 ## Sharing diagnostics safely
 
