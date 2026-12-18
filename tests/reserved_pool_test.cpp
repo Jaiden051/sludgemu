@@ -266,8 +266,10 @@ static void test_lifo_lru_and_overflow() {
     CHECK(pool->ready_count == RESERVED_POOL_READY_CAP);
 
     ReservedTextureKey kExtra = {};
-    CHECK(reserved_texture_key_from_desc(
-        make_desc0(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 4096, 64, 1, 1, DXGI_FORMAT_BC1_UNORM), &kExtra));
+    CHECK(reserved_texture_key_from_desc(make_desc0(D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                                                    64 + (u64)RESERVED_POOL_READY_CAP * 4, 64, 1, 1,
+                                                    DXGI_FORMAT_BC1_UNORM),
+                                         &kExtra));
     reserved_pool_insert_ready(pool, (void*)(uintptr_t)0x99999, kExtra, &ev);
     CHECK(ev == (void*)(uintptr_t)0x10000); // oldest inserted was evicted
     CHECK(pool->ready_count == RESERVED_POOL_READY_CAP);
@@ -278,9 +280,166 @@ static void test_lifo_lru_and_overflow() {
     free(pool);
 }
 
+static void test_per_key_cap_and_lru_tail_reinsert() {
+    ReservedTexturePool* pool = (ReservedTexturePool*)calloc(1, sizeof(ReservedTexturePool));
+    CHECK(pool != nullptr);
+    if (!pool)
+        return;
+
+    ReservedTextureKey kRare = {}, kFlood = {};
+    CHECK(reserved_texture_key_from_desc(
+        make_desc0(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 2048, 1024, 1, 10, DXGI_FORMAT_BC5_UNORM), &kRare));
+    CHECK(reserved_texture_key_from_desc(
+        make_desc0(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 512, 512, 1, 8, DXGI_FORMAT_BC7_UNORM), &kFlood));
+
+    void* ev = nullptr;
+    void* rare_res = (void*)(uintptr_t)0xA001;
+    reserved_pool_insert_ready(pool, rare_res, kRare, &ev);
+    CHECK(ev == nullptr);
+
+    // Flooding one common shape caps it at RESERVED_POOL_PER_KEY_CAP and evicts its own oldest
+    // entries without ever disturbing the rare shape.
+    for (u32 i = 0; i < RESERVED_POOL_PER_KEY_CAP + 32u; i++) {
+        void* res = (void*)(uintptr_t)(0xB0000 + i);
+        reserved_pool_insert_ready(pool, res, kFlood, &ev);
+        if (i < RESERVED_POOL_PER_KEY_CAP)
+            CHECK(ev == nullptr);
+        else
+            CHECK(ev == (void*)(uintptr_t)(0xB0000 + (i - RESERVED_POOL_PER_KEY_CAP)));
+    }
+    CHECK(pool->ready_count == 1u + RESERVED_POOL_PER_KEY_CAP);
+    CHECK(pool->evicted_ready == 32u);
+    CHECK(reserved_pool_key_count(pool, kFlood) == RESERVED_POOL_PER_KEY_CAP);
+    CHECK(reserved_pool_pop_ready(pool, kRare) == rare_res);
+
+    // Drain guard: with release_cap == 0, promoting a reached entry whose key is already at
+    // RESERVED_POOL_PER_KEY_CAP (even while ready_count < RESERVED_POOL_READY_CAP) must leave it
+    // pending instead of overflowing out_release.
+    void* overflow = nullptr;
+    void* capped_pend = (void*)(uintptr_t)0xC001;
+    reserved_pool_push_pending(pool, capped_pend, kFlood, make_point(5), 100, &overflow);
+    CHECK(overflow == nullptr);
+    MockPoolCtx ctx = {10, false, 0};
+    void* ret[RESERVED_POOL_DRAIN_MAX];
+    u32 rel_n = 0, ret_n = 0;
+    CHECK(reserved_pool_drain_pending(pool, 110, mock_lock, mock_point_reached, &ctx, nullptr, &rel_n, 0, ret,
+                                      &ret_n, ARRAY_COUNT(ret)) == 0);
+    CHECK(pool->pending_count == 1);
+    CHECK(rel_n == 0 && ret_n == 0);
+
+    // With room in out_release, it promotes and evicts kFlood's oldest ready entry cleanly.
+    void* rel[RESERVED_POOL_DRAIN_MAX];
+    CHECK(drain_pool(pool, &ctx, 110, rel, &rel_n, ret, &ret_n) == 1);
+    CHECK(pool->pending_count == 0);
+    CHECK(rel_n == 1 && rel[0] == (void*)(uintptr_t)(0xB0000 + 32u));
+    CHECK(reserved_pool_pop_ready(pool, kFlood) == capped_pend);
+
+    free(pool);
+
+    // Edge case: pool full with RESERVED_POOL_READY_CAP distinct keys; inserting another copy of
+    // the exact key currently at lru_tail evicts its old slot (freeing its KeySlot) and cleanly
+    // re-links the new entry for that key.
+    pool = (ReservedTexturePool*)calloc(1, sizeof(ReservedTexturePool));
+    CHECK(pool != nullptr);
+    if (!pool)
+        return;
+    ReservedTextureKey kFirst = {};
+    for (u32 i = 0; i < RESERVED_POOL_READY_CAP; i++) {
+        ReservedTextureKey k = {};
+        CHECK(reserved_texture_key_from_desc(
+            make_desc0(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 64 + (u64)i * 4, 64, 1, 1, DXGI_FORMAT_BC1_UNORM),
+            &k));
+        if (i == 0)
+            kFirst = k;
+        reserved_pool_insert_ready(pool, (void*)(uintptr_t)(0x20000 + i), k, &ev);
+        CHECK(ev == nullptr);
+    }
+    void* replacement = (void*)(uintptr_t)0x90001;
+    reserved_pool_insert_ready(pool, replacement, kFirst, &ev);
+    CHECK(ev == (void*)(uintptr_t)0x20000);
+    CHECK(pool->ready_count == RESERVED_POOL_READY_CAP);
+    CHECK(reserved_pool_pop_ready(pool, kFirst) == replacement);
+    CHECK(reserved_pool_pop_ready(pool, kFirst) == nullptr);
+    CHECK(pool->ready_count == RESERVED_POOL_READY_CAP - 1u);
+
+    free(pool);
+}
+
+static void test_pending_cursor_no_convoy() {
+    ReservedTexturePool* pool = (ReservedTexturePool*)calloc(1, sizeof(ReservedTexturePool));
+    CHECK(pool != nullptr);
+    if (!pool)
+        return;
+
+    ReservedTextureKey kA = {};
+    CHECK(reserved_texture_key_from_desc(
+        make_desc0(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1024, 1024, 1, 9, DXGI_FORMAT_BC1_UNORM), &kA));
+
+    void* overflow = nullptr;
+    // Fill slots 0..RESERVED_POOL_DRAIN_MAX-1 with unreached entries, then 16 reached entries behind them.
+    for (u32 i = 0; i < RESERVED_POOL_DRAIN_MAX; i++) {
+        reserved_pool_push_pending(pool, (void*)(uintptr_t)(0xD0000 + i), kA, make_point(9999), 1000,
+                                   &overflow);
+        CHECK(overflow == nullptr);
+    }
+    for (u32 i = 0; i < 16u; i++) {
+        reserved_pool_push_pending(pool, (void*)(uintptr_t)(0xE0000 + i), kA, make_point(10), 1000,
+                                   &overflow);
+        CHECK(overflow == nullptr);
+    }
+
+    MockPoolCtx ctx = {10, false, 0};
+    void* rel[RESERVED_POOL_DRAIN_MAX];
+    void* ret[RESERVED_POOL_DRAIN_MAX];
+    u32 rel_n = 0, ret_n = 0;
+
+    // Round 1 inspects slots 0..DRAIN_MAX-1 (all unreached) and advances pending_cursor.
+    CHECK(drain_pool(pool, &ctx, 1050, rel, &rel_n, ret, &ret_n) == 0);
+    CHECK(pool->ready_count == 0);
+    // Round 2 starts from pending_cursor and immediately promotes all 16 reached entries without
+    // convoying behind the unreached front slots.
+    CHECK(drain_pool(pool, &ctx, 1050, rel, &rel_n, ret, &ret_n) == 16u);
+    CHECK(pool->ready_count == 16u);
+    CHECK(pool->pending_count == RESERVED_POOL_DRAIN_MAX);
+    CHECK(ctx.point_while_locked == 0);
+
+    free(pool);
+
+    // Aged min_retired_ms refresh: an old entry promotes early, so the next drain at the old
+    // deadline sees 0 aged entries and refreshes pending_min_retired_ms; a later entry still
+    // ages out right on schedule.
+    pool = (ReservedTexturePool*)calloc(1, sizeof(ReservedTexturePool));
+    CHECK(pool != nullptr);
+    if (!pool)
+        return;
+    void* early = (void*)(uintptr_t)0xF001;
+    void* later = (void*)(uintptr_t)0xF002;
+    reserved_pool_push_pending(pool, early, kA, make_point(5), 100, &overflow);
+    CHECK(overflow == nullptr);
+    reserved_pool_push_pending(pool, later, kA, make_point(9999), 3000, &overflow);
+    CHECK(overflow == nullptr);
+
+    ctx.completed = 5;
+    CHECK(drain_pool(pool, &ctx, 200, rel, &rel_n, ret, &ret_n) == 1u); // early promotes
+    CHECK(pool->pending_count == 1u);
+    // At 100 + MAX_DEFER_MS: early is gone, later is not yet aged -> refreshes min_retired_ms to 3000.
+    CHECK(drain_pool(pool, &ctx, 100 + RESERVED_POOL_MAX_DEFER_MS, rel, &rel_n, ret, &ret_n) == 0u);
+    CHECK(pool->pending_min_retired_ms == 3000ull);
+    CHECK(pool->pending_count == 1u);
+    // At 3000 + MAX_DEFER_MS: later ages out on schedule.
+    CHECK(drain_pool(pool, &ctx, 3000 + RESERVED_POOL_MAX_DEFER_MS, rel, &rel_n, ret, &ret_n) == 1u);
+    CHECK(ret_n == 1u && ret[0] == later);
+    CHECK(pool->pending_count == 0u);
+    CHECK(pool->pending_min_retired_ms == ~0ull);
+
+    free(pool);
+}
+
 void test_reserved_pool() {
     test_reserved_keys();
     test_pending_drain_and_defer();
     test_pending_slots_and_overflow();
     test_lifo_lru_and_overflow();
+    test_per_key_cap_and_lru_tail_reinsert();
+    test_pending_cursor_no_convoy();
 }
