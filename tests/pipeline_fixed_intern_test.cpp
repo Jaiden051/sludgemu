@@ -79,6 +79,7 @@ static PipelineOutputs make_outputs(u32 seed) {
 struct VariantShared {
     PipelineVariantStore* store;
     PipelineOutputs key;
+    u8 key_flags;
     volatile long added_count;
     volatile long failures;
     PipelineVariant* volatile seen;
@@ -88,7 +89,7 @@ static DWORD WINAPI variant_adder(void* p) {
     VariantShared* s = (VariantShared*)p;
     for (u32 iter = 0; iter != 200u; iter++) {
         bool added = false, oom = false;
-        PipelineVariant* v = pipeline_variant_add(s->store, s->key, 0, &added, &oom);
+        PipelineVariant* v = pipeline_variant_add(s->store, s->key, 0, &added, &oom, s->key_flags);
         if (!v)
             InterlockedIncrement(&s->failures);
         if (oom)
@@ -96,7 +97,7 @@ static DWORD WINAPI variant_adder(void* p) {
         if (added)
             InterlockedIncrement(&s->added_count);
         if (v) {
-            if (memcmp(&v->outputs, &s->key, sizeof(PipelineOutputs)) != 0)
+            if (!pipeline_outputs_equal(v->outputs, s->key))
                 InterlockedIncrement(&s->failures);
             InterlockedCompareExchangePointer((void* volatile*)&s->seen, v, nullptr);
             if (v != s->seen)
@@ -109,9 +110,11 @@ static DWORD WINAPI variant_adder(void* p) {
 static DWORD WINAPI variant_finder(void* p) {
     VariantShared* s = (VariantShared*)p;
     for (u32 iter = 0; iter != 2000u; iter++) {
-        PipelineVariant* v = pipeline_variant_find(s->store, s->key);
+        PipelineVariant* v = pipeline_variant_find_inline(s->store, s->key);
         if (v) {
-            if (memcmp(&v->outputs, &s->key, sizeof(PipelineOutputs)) != 0)
+            if (s->store->key_flags != s->key_flags)
+                InterlockedIncrement(&s->failures);
+            if (!pipeline_outputs_equal(v->outputs, s->key))
                 InterlockedIncrement(&s->failures);
             if (v->state != VARIANT_BUILDING)
                 InterlockedIncrement(&s->failures);
@@ -272,32 +275,69 @@ void test_pipeline_fixed_intern() {
 }
 
 void test_pipeline_variant_publication() {
-    // Sequential: lazy allocation, reuse, capacity, OOM flag clear at capacity, destroy/reuse.
+    // Key comparison and masking helpers: exact 16-byte equality and selective flag masking.
+    {
+        PipelineOutputs a = make_outputs(3);
+        a.depth_format = (u8)DXGI_FORMAT_D32_FLOAT;
+        a.rect_list = 1;
+        a.quad_mask = 1;
+        PipelineOutputs b = a;
+        CHECK(pipeline_outputs_equal(a, b));
+        b.render_target_formats[7] = 1;
+        CHECK(!pipeline_outputs_equal(a, b));
+        b = a;
+        b.sample_mask = 0x1234u;
+        CHECK(!pipeline_outputs_equal(a, b));
+
+        PipelineOutputs m = pipeline_outputs_mask(&a, VARIANT_KEY_IGNORE_DEPTH | VARIANT_KEY_IGNORE_RECT);
+        CHECK(m.depth_format == DXGI_FORMAT_UNKNOWN);
+        CHECK(m.rect_list == 0);
+        CHECK(m.quad_mask == 1);
+        CHECK(m.render_target_formats[0] == a.render_target_formats[0]);
+
+        PipelineOutputs m_all = pipeline_outputs_mask(&a, VARIANT_KEY_IGNORE_DEPTH | VARIANT_KEY_IGNORE_RECT |
+                                                              VARIANT_KEY_IGNORE_QUAD);
+        CHECK(m_all.depth_format == DXGI_FORMAT_UNKNOWN);
+        CHECK(m_all.rect_list == 0);
+        CHECK(m_all.quad_mask == 0);
+
+        PipelineOutputs m_null = pipeline_outputs_mask(nullptr, VARIANT_KEY_IGNORE_DEPTH);
+        PipelineOutputs zero = {};
+        CHECK(pipeline_outputs_equal(m_null, zero));
+    }
+
+    // Sequential: lazy allocation, reuse, capacity, OOM flag clear at capacity, key_flags publication,
+    // destroy/reuse.
     {
         PipelineVariantStore store;
         pipeline_variant_store_init(&store, PIPELINE_MAX_VARIANTS);
+        CHECK(store.key_flags == 0u);
         PipelineOutputs k0 = make_outputs(0);
         CHECK(pipeline_variant_find(&store, k0) == nullptr); // nothing allocated yet
         bool added = false, oom = true;
-        PipelineVariant* v0 = pipeline_variant_add(&store, k0, 7, &added, &oom);
+        const u8 first_flags = VARIANT_KEY_IGNORE_DEPTH | VARIANT_KEY_IGNORE_RECT;
+        PipelineVariant* v0 = pipeline_variant_add(&store, k0, 7, &added, &oom, first_flags);
         CHECK(v0 != nullptr);
         CHECK(added);
         CHECK(!oom);
+        CHECK(store.key_flags == first_flags);
         CHECK(v0->builder == 7u);
         CHECK(store.own_slots);
         CHECK(v0->build_claimed == 1);
         CHECK(v0->state == VARIANT_BUILDING);
-        CHECK(memcmp(&v0->outputs, &k0, sizeof(k0)) == 0);
+        CHECK(pipeline_outputs_equal(v0->outputs, k0));
         CHECK(pipeline_variant_find(&store, k0) == v0);
-        PipelineVariant* again = pipeline_variant_add(&store, k0, 0, &added, &oom);
+        PipelineVariant* again = pipeline_variant_add(&store, k0, 0, &added, &oom, VARIANT_KEY_IGNORE_QUAD);
         CHECK(again == v0);
         CHECK(!added);
+        CHECK(store.key_flags == first_flags);
         PipelineVariant* all[PIPELINE_MAX_VARIANTS];
         all[0] = v0;
         for (u32 i = 1; i != PIPELINE_MAX_VARIANTS; i++) {
-            all[i] = pipeline_variant_add(&store, make_outputs(i), 0, &added, &oom);
+            all[i] = pipeline_variant_add(&store, make_outputs(i), 0, &added, &oom, VARIANT_KEY_IGNORE_QUAD);
             CHECK(all[i] != nullptr);
             CHECK(added);
+            CHECK(store.key_flags == first_flags);
             CHECK(pipeline_variant_find(&store, make_outputs(i)) == all[i]);
         }
         for (u32 i = 0; i != PIPELINE_MAX_VARIANTS; i++) {
@@ -317,6 +357,7 @@ void test_pipeline_variant_publication() {
         CHECK(g_retired_count == PIPELINE_MAX_VARIANTS);
         CHECK(store.slots == nullptr);
         CHECK(store.count == 0);
+        CHECK(store.key_flags == 0u);
         pipeline_variant_store_init(&store, PIPELINE_MAX_VARIANTS);
         PipelineVariant* reused = pipeline_variant_add(&store, k0, 0, &added, &oom);
         CHECK(reused != nullptr);
@@ -357,6 +398,7 @@ void test_pipeline_variant_publication() {
         memset(&shared, 0, sizeof(shared));
         shared.store = &store;
         shared.key = make_outputs(0);
+        shared.key_flags = VARIANT_KEY_IGNORE_DEPTH | VARIANT_KEY_IGNORE_QUAD;
         HANDLE handles[8];
         u32 h = 0;
         for (u32 t = 0; t != 4u; t++)

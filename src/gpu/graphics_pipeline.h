@@ -10,6 +10,9 @@
 
 #pragma once
 
+#include <intrin.h>
+#include <stddef.h>
+#include <string.h>
 #include <windows.h>
 #include <d3d12.h>
 
@@ -33,6 +36,50 @@ struct PipelineOutputs {
     u8 quad_mask;
     u16 sample_mask;
 };
+
+static_assert(sizeof(PipelineOutputs) == 16, "PipelineOutputs is 16 bytes with no padding");
+static_assert(offsetof(PipelineOutputs, depth_format) == 9, "depth_format byte offset");
+static_assert(offsetof(PipelineOutputs, rect_list) == 11, "rect_list byte offset");
+static_assert(offsetof(PipelineOutputs, quad_mask) == 13, "quad_mask byte offset");
+
+enum PipelineVariantKeyFlags : u8 {
+    VARIANT_KEY_IGNORE_DEPTH = 1u << 0,
+    VARIANT_KEY_IGNORE_RECT = 1u << 1,
+    VARIANT_KEY_IGNORE_QUAD = 1u << 2,
+};
+
+inline constexpr u64 k_pipeline_outputs_hi_mask[8] = {
+    ~0ull,
+    ~(0xFFull << 8),
+    ~(0xFFull << 24),
+    ~((0xFFull << 8) | (0xFFull << 24)),
+    ~(0xFFull << 40),
+    ~((0xFFull << 8) | (0xFFull << 40)),
+    ~((0xFFull << 24) | (0xFFull << 40)),
+    ~((0xFFull << 8) | (0xFFull << 24) | (0xFFull << 40)),
+};
+
+inline bool pipeline_outputs_equal(const PipelineOutputs& a, const PipelineOutputs& b) {
+    u64 a0, a1, b0, b1;
+    memcpy(&a0, (const u8*)&a, 8);
+    memcpy(&a1, (const u8*)&a + 8, 8);
+    memcpy(&b0, (const u8*)&b, 8);
+    memcpy(&b1, (const u8*)&b + 8, 8);
+    return a0 == b0 && a1 == b1;
+}
+
+inline PipelineOutputs pipeline_outputs_mask(const PipelineOutputs* outputs, u8 key_flags) {
+    if (!outputs)
+        return PipelineOutputs{};
+    u64 lo, hi;
+    memcpy(&lo, (const u8*)outputs, 8);
+    memcpy(&hi, (const u8*)outputs + 8, 8);
+    hi &= k_pipeline_outputs_hi_mask[key_flags & 7u];
+    PipelineOutputs key;
+    memcpy((u8*)&key, &lo, 8);
+    memcpy((u8*)&key + 8, &hi, 8);
+    return key;
+}
 
 // Fixed-function state of a graphics pipeline, decoded from its registers or set by deriving.
 struct PipelineFixedState {
@@ -92,17 +139,32 @@ struct PipelineVariantStore {
     volatile long count;
     PipelineVariant* volatile slots; // allocated on the first add, published before `count`
     bool own_slots;                  // the slots came from that allocation (false for a tail slot in the owner)
+    u8 key_flags;                    // PipelineVariantKeyFlags published before count leaves 0
     u32 max_slots;
 };
 
+static_assert(sizeof(PipelineVariantStore) == 32, "PipelineVariantStore size unchanged");
+
 void pipeline_variant_store_init(PipelineVariantStore* store, u32 max_slots);
+inline PipelineVariant* pipeline_variant_find_inline(const PipelineVariantStore* store,
+                                                     const PipelineOutputs& key) {
+    long count = store->count; // volatile load, published after slots and key_flags
+    if (!count)
+        return nullptr;
+    _ReadBarrier();
+    PipelineVariant* slots = store->slots;
+    for (long i = 0; i != count; i++)
+        if (pipeline_outputs_equal(slots[i].outputs, key))
+            return &slots[i];
+    return nullptr;
+}
 // The variant for `key`, or nullptr when none was added yet (the slots may not be allocated).
 PipelineVariant* pipeline_variant_find(PipelineVariantStore* store, const PipelineOutputs& key);
 // The variant for `key`, adding it being built (`*added`, `builder` building what it adds or 0):
 // nullptr when the store is full (logged by the caller) or, with `*oom` set, when the lazy slots
 // allocation failed: nothing is published then, and the next add retries it.
 PipelineVariant* pipeline_variant_add(PipelineVariantStore* store, const PipelineOutputs& key, u32 builder,
-                                      bool* added, bool* oom = nullptr);
+                                      bool* added, bool* oom = nullptr, u8 key_flags = 0);
 // Retires each made variant's desktop pipeline through `retire` (skipped when nullptr) and frees
 // the slots. The store may be re-initialized afterwards.
 void pipeline_variant_store_destroy(PipelineVariantStore* store, void (*retire)(void*));

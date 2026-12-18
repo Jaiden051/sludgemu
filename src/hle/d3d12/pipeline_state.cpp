@@ -34,6 +34,7 @@
 // recipes also tell which formats a pipeline was drawn with after a translator change, when the record
 // log starts empty.
 
+#include <intrin.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1252,25 +1253,27 @@ static ID3D12PipelineState* create_compute(const ConsolePipelineState* pso, ID3D
 // What a variant is keyed by: the formats drawn to. A pipeline that neither tests nor writes depth or
 // stencil works with any depth target bound; desktop wants no depth format in it then (and its
 // variants don't differ by depth target). Programs must be ready.
-static PipelineOutputs variant_key(const ConsolePipelineState* pso, const PipelineOutputs* outputs) {
-    PipelineOutputs key;
-    memset(&key, 0, sizeof(key));
-    if (!pso->compute && outputs)
-        key = *outputs;
+static u8 variant_key_flags(const ConsolePipelineState* pso) {
+    u8 flags = 0;
     if (pso->mesh)
-        key.rect_list = 0; // the mesh shader decides what it draws
+        flags |= VARIANT_KEY_IGNORE_RECT; // the mesh shader decides what it draws
     const ShaderProgram* ps = pso->programs[1];
     if (!ps)
-        key.quad_mask = 0;
+        flags |= VARIANT_KEY_IGNORE_QUAD;
     if ((!pso->fixed ||
          (!pso->fixed->depth_stencil.DepthEnable && !pso->fixed->depth_stencil.StencilEnable)) &&
         !(ps && ps->binary.ps_writes_depth))
-        key.depth_format = DXGI_FORMAT_UNKNOWN;
-    return key;
+        flags |= VARIANT_KEY_IGNORE_DEPTH;
+    return flags;
+}
+
+static PipelineOutputs variant_key(const ConsolePipelineState* pso, const PipelineOutputs* outputs) {
+    return pipeline_outputs_mask(pso->compute ? nullptr : outputs,
+                                 pso->compute ? 0u : variant_key_flags(pso));
 }
 
 static PipelineVariant* find_variant(ConsolePipelineState* pso, const PipelineOutputs& key) {
-    return pipeline_variant_find(&pso->variant_store, key);
+    return pipeline_variant_find_inline(&pso->variant_store, key);
 }
 
 // The variant for `key`: an existing one, or a new one being built (`*added`: the caller builds it,
@@ -1280,7 +1283,9 @@ static PipelineVariant* find_variant(ConsolePipelineState* pso, const PipelineOu
 static PipelineVariant* add_variant(ConsolePipelineState* pso, const PipelineOutputs& key, u32 builder,
                                     bool* added, bool* oom = nullptr) {
     bool alloc_oom = false;
-    PipelineVariant* v = pipeline_variant_add(&pso->variant_store, key, builder, added, &alloc_oom);
+    u8 key_flags = pso->compute ? 0u : variant_key_flags(pso);
+    PipelineVariant* v =
+        pipeline_variant_add(&pso->variant_store, key, builder, added, &alloc_oom, key_flags);
     if (oom)
         *oom = alloc_oom;
     if (!v) {
@@ -2364,17 +2369,40 @@ ID3D12PipelineState* console_pipeline_desktop(ConsolePipelineState* pso, const P
                                               ID3D12RootSignature** signature, bool* building) {
     if (pso && pso->twin)
         pso = pso->twin;
-    if (!pso || !desktop_signature_exists(pso))
+    if (!pso)
         return nullptr;
-    // Made already: found without locks or clocks, as nearly every draw is.
-    if (programs_ready(pso)) {
-        PipelineVariant* v = find_variant(pso, variant_key(pso, outputs));
-        if (v && v->state == VARIANT_READY) {
-            remember_dispatched(pso, v);
+    // Made already: found from the variant store without chasing root_signature, programs or fixed state.
+    // A VARIANT_READY slot is only published after desktop_signature_exists, programs_ready and
+    // variant_store.key_flags are permanently finalized.
+    if (pso->compute) {
+        PipelineVariant* v = (PipelineVariant*)(pso + 1);
+        if (v->state == VARIANT_READY) {
+            _ReadBarrier();
+            if (!pso->dispatch_remembered)
+                remember_dispatched(pso, v);
             *signature = v->signature;
             return v->desktop;
         }
+    } else {
+        long count = pso->variant_store.count;
+        if (count > 0) {
+            _ReadBarrier();
+            PipelineOutputs key = pipeline_outputs_mask(outputs, pso->variant_store.key_flags);
+            PipelineVariant* slots = pso->variant_store.slots;
+            for (long i = 0; i != count; i++) {
+                if (pipeline_outputs_equal(slots[i].outputs, key)) {
+                    if (slots[i].state == VARIANT_READY) {
+                        _ReadBarrier();
+                        *signature = slots[i].signature;
+                        return slots[i].desktop;
+                    }
+                    break;
+                }
+            }
+        }
     }
+    if (!desktop_signature_exists(pso))
+        return nullptr;
     ID3D12PipelineState* desktop = wait_for_pipeline(pso, outputs, signature, building);
     if (desktop)
         remember_dispatched(pso, find_variant(pso, variant_key(pso, outputs)));
@@ -2407,6 +2435,19 @@ static void hold_variant(PipelineVariant* v) {
 PipelineAvailability console_pipeline_request(ConsolePipelineState* pso, PipelineRequest* out) {
     if (pso && pso->twin)
         pso = pso->twin;
+    if (pso && pso->compute) {
+        PipelineVariant* v = (PipelineVariant*)(pso + 1);
+        if (v->state == VARIANT_READY) {
+            _ReadBarrier();
+            if (!pso->dispatch_remembered)
+                remember_dispatched(pso, v);
+            out->pso = pso;
+            out->variant = v;
+            out->desktop = v->desktop;
+            out->signature = v->signature;
+            return PIPELINE_MADE;
+        }
+    }
     out->pso = pso;
     out->variant = nullptr;
     out->desktop = nullptr;

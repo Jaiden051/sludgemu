@@ -222,29 +222,21 @@ void pipeline_variant_store_init(PipelineVariantStore* store, u32 max_slots) {
     store->count = 0;
     store->slots = nullptr;
     store->own_slots = false;
+    store->key_flags = 0;
     store->max_slots = max_slots;
 }
 
 PipelineVariant* pipeline_variant_find(PipelineVariantStore* store, const PipelineOutputs& key) {
-    long count = store->count; // volatile load, as the count is only ever incremented (published) under the lock
-    if (!count)
-        return nullptr;
-    // The slots were published (InterlockedExchangePointer) before the count that fills them was
-    // incremented, so a nonzero count always comes with allocated slots.
-    PipelineVariant* slots = store->slots;
-    for (long i = 0; i != count; i++)
-        if (memcmp(&slots[i].outputs, &key, sizeof(key)) == 0)
-            return &slots[i];
-    return nullptr;
+    return pipeline_variant_find_inline(store, key);
 }
 
 PipelineVariant* pipeline_variant_add(PipelineVariantStore* store, const PipelineOutputs& key, u32 builder,
-                                      bool* added, bool* oom) {
+                                      bool* added, bool* oom, u8 key_flags) {
     *added = false;
     if (oom)
         *oom = false;
     AcquireSRWLockExclusive(&store->lock);
-    PipelineVariant* v = pipeline_variant_find(store, key);
+    PipelineVariant* v = pipeline_variant_find_inline(store, key);
     if (!v) {
         if (store->count != (long)store->max_slots) {
             PipelineVariant* slots = store->slots;
@@ -264,6 +256,8 @@ PipelineVariant* pipeline_variant_add(PipelineVariantStore* store, const Pipelin
                 v->state = VARIANT_BUILDING;
                 v->builder = builder;
                 v->build_claimed = builder ? 1 : 0; // a builder builds what it adds; the rest is zero from the calloc
+                if (store->count == 0)
+                    store->key_flags = key_flags;
                 InterlockedIncrement(&store->count); // publishes it, filled in
                 *added = true;
             }
@@ -286,6 +280,7 @@ void pipeline_variant_store_destroy(PipelineVariantStore* store, void (*retire)(
         free(slots); // a tail slot belongs to the owning object and dies with it
     store->slots = nullptr;
     store->own_slots = false;
+    store->key_flags = 0;
     store->count = 0;
 }
 
