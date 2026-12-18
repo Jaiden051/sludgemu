@@ -138,6 +138,12 @@ void log_printf(LogLevel level, const char* channel, const char* fmt, ...) {
     va_end(args);
 }
 
+static void (*g_fatal_hook)();
+
+void log_set_fatal_hook(void (*hook)()) {
+    g_fatal_hook = hook;
+}
+
 void sludge_fatal(const char* file, int line, const char* fmt, ...) {
     char msg[2048];
     va_list args;
@@ -145,6 +151,9 @@ void sludge_fatal(const char* file, int line, const char* fmt, ...) {
     vsnprintf(msg, sizeof(msg), fmt, args);
     va_end(args);
     log_printf(LOG_LEVEL_FATAL, "fatal", "%s (%s:%d)", msg, file, line);
+    log_flush(); // the message is on disk before a hook that may block
+    if (g_fatal_hook)
+        g_fatal_hook();
     log_flush();
     if (IsDebuggerPresent())
         __debugbreak();

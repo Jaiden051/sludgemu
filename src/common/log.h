@@ -30,6 +30,9 @@ void log_printf(LogLevel level, const char* channel, const char* fmt, ...);
 #define LOG_W(ch, ...) log_printf(LOG_LEVEL_WARN, ch, __VA_ARGS__)
 #define LOG_E(ch, ...) log_printf(LOG_LEVEL_ERROR, ch, __VA_ARGS__)
 
+// Called by a fatal error after its message is logged and before the process ends: for a report that
+// explains the error and would be cut off otherwise (a device removal's). One hook; may block.
+void log_set_fatal_hook(void (*hook)());
 [[noreturn]] void sludge_fatal(const char* file, int line, const char* fmt, ...);
 
 #define FATAL(...) sludge_fatal(__FILE__, __LINE__, __VA_ARGS__)

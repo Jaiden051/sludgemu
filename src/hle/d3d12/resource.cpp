@@ -2024,8 +2024,43 @@ static void count_texture(ConsoleResource* r, const D3D12_RESOURCE_DESC1& deskto
     ReleaseSRWLockExclusive(&g_textures.lock);
 }
 
+// --- video memory relief ------------------------------------------------------------------------------
+//
+// While the process stays over the adapter's local budget, the tile pool gives back what it holds
+// without need: its empty spare heaps, and the frame-read heaps the page tables can empty by packing
+// their tiles. One sample over the budget asks for nothing (a burst passes, and a heap released
+// then is made again at once); the pressure has to last from one sample to the next.
+
+#define MEMORY_RELIEF_INTERVAL_MS 10000
+
+static volatile LONG64 g_memory_relief_due_ms; // GetTickCount64() of the next sample
+static volatile long g_memory_over_budget;     // the last sample was over the local budget
+
+static void relieve_video_memory() {
+    s64 now = (s64)GetTickCount64();
+    s64 due = g_memory_relief_due_ms;
+    if (now < due ||
+        InterlockedCompareExchange64(&g_memory_relief_due_ms, now + MEMORY_RELIEF_INTERVAL_MS, due) != due)
+        return;
+    GpuVideoMemory video = {};
+    bool over = gpu_video_memory(&video) && video.local_budget && video.local_usage > video.local_budget;
+    bool lasting = InterlockedExchange(&g_memory_over_budget, over) && over;
+    if (!lasting) {
+        gpu_page_tables_request_pack(0); // the pressure went (or just came): nothing is asked
+        return;
+    }
+    gpu_tiles_trim_empty(video);
+    // Only whole-heap slack is asked for: taken tiles may be spread over the live frame-read heaps, so
+    // ceil(taken / heap tiles) of them may be partly used.
+    GpuTilePoolStats tiles = {};
+    gpu_tiles_pool_stats(&tiles);
+    u32 taken_heaps = (tiles.frame_read_taken + GPU_TILE_HEAP_TILES - 1) / GPU_TILE_HEAP_TILES;
+    gpu_page_tables_request_pack(tiles.frame_read_heaps > taken_heaps ? tiles.frame_read_heaps - taken_heaps : 0);
+}
+
 void console_memory_check() {
     mem_audit_report_if_due(false);
+    relieve_video_memory();
     u64 tiles = 0, tile_heaps = 0;
     gpu_tile_usage(&tiles, &tile_heaps);
     AcquireSRWLockShared(&g_textures.lock);
