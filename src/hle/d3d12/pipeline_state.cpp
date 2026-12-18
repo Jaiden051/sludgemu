@@ -1924,8 +1924,9 @@ static void cold_compile_promote(const ConsolePipelineState* pso, const Pipeline
 }
 
 // Builds an added variant. Runs on worker threads; the programs are ready. `urgent`: a draw or dispatch
-// asked for it (it isn't being built ahead). Cold compiles are offloaded when `allow_defer` is set so
-// shader workers stay free for fast translations and cached pipeline loads.
+// asked for it (it isn't being built ahead). Even a stored blob can trigger seconds of driver work.
+// Keep speculative loads on the bounded driver pool so they can't occupy all translation workers
+// before the first slow load completes. Demand can still promote the queued variant.
 static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool urgent, bool remember,
                           bool count_ahead, bool allow_defer) {
     // The programs' inline samplers go to the root signature, each stage's for that stage (a quad sample
@@ -1967,9 +1968,9 @@ static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool ur
         return;
     }
     urgent = urgent || v->wanted; // a draw may have asked for it since it was queued to be built ahead
-    bool fast = (key && store_loads_fast() && (!pso->mesh || graphics_pipeline_mesh_cached()) &&
-                 pipeline_store_has(key)) ||
-                is_small_urgent_graphics(pso, urgent);
+    bool fast = urgent && (is_small_urgent_graphics(pso, true) ||
+                           (key && store_loads_fast() && (!pso->mesh || graphics_pipeline_mesh_cached()) &&
+                            pipeline_store_has(key)));
     if (allow_defer && !fast && g_cold.started) {
         ColdCompileJob* cjob = (ColdCompileJob*)malloc(sizeof(ColdCompileJob));
         if (cjob && console_try_add_ref(pso)) {
