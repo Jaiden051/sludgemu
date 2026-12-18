@@ -55,6 +55,7 @@ struct Warmup {
     BookPipeline* entries; // dispatched compute pipelines (list order)
     BookRecipe* recipes;   // graphics pipelines for the active sub-pass (list order)
     WarmShader* shaders;
+    SRWLOCK shader_lock;
     u32 shader_slots;
     WarmCounts counts[2];  // compute, graphics
     // Compute pipelines earlier runs dispatched whose compile went past the helpers' commit cap: the title
@@ -294,23 +295,65 @@ static bool on_tick(void* context) {
 
 // --- the warm-up -------------------------------------------------------------------------------------
 
+// Distribute independent cache reads, never driver calls. Leave workers for translations queued
+// by the readers. The caller pumps the window and joins even on cancellation: jobs borrow the
+// phase's arrays and, during validation, the caller's shared hold on the book.
+struct WarmReads {
+    SRWLOCK lock;
+    CONDITION_VARIABLE drained;
+    volatile LONG next;
+    u32 count, active;
+    void (*read)(void*, u32);
+    void* context;
+};
+
+static void read_batch(void* context) {
+    WarmReads* b = (WarmReads*)context;
+    for (;;) {
+        u32 i = (u32)InterlockedIncrement(&b->next) - 1;
+        if (i >= b->count)
+            break;
+        b->read(b->context, i);
+    }
+    AcquireSRWLockExclusive(&b->lock);
+    if (!--b->active)
+        WakeConditionVariable(&b->drained);
+    ReleaseSRWLockExclusive(&b->lock);
+}
+
+static bool warm_reads(Warmup* w, u32 count, void (*read)(void*, u32), void* context) {
+    WarmReads b = {};
+    b.count = count;
+    b.read = read;
+    b.context = context;
+    ShaderSchedule s = shader_programs_schedule();
+    u32 readers = s.background < s.workers / 2 ? s.background : s.workers / 2;
+    AcquireSRWLockExclusive(&b.lock);
+    while (b.active < readers && b.active < count && gpu_job_queue(read_batch, &b))
+        b.active++;
+    if (!b.active && count) {
+        b.active++;
+        ReleaseSRWLockExclusive(&b.lock);
+        read_batch(&b);
+        AcquireSRWLockExclusive(&b.lock);
+    }
+    while (b.active) {
+        SleepConditionVariableSRW(&b.drained, &b.lock, 100, 0);
+        ReleaseSRWLockExclusive(&b.lock);
+        if (!on_tick(w))
+            InterlockedExchange(&b.next, (LONG)count);
+        AcquireSRWLockExclusive(&b.lock);
+    }
+    ReleaseSRWLockExclusive(&b.lock);
+    return !w->closed && !w->out_of_time;
+}
+
 // A program the warm-up asked for: built from the code store, or nullptr when it couldn't be.
 struct WarmProgram {
     u64 key;
     ShaderProgram* program;
+    u32 code_size;
 };
-
-static ShaderProgram* asked_for(const Array<WarmProgram>& asked, u64 key, bool* found) {
-    // After a translator change every program of the book (a few thousand) is asked for: some millions of
-    // compares, once per run of a new generation, against seconds of reading and translating them.
-    for (u32 i = 0; i < asked.count; i++)
-        if (asked[i].key == key) {
-            *found = true;
-            return asked[i].program;
-        }
-    *found = false;
-    return nullptr;
-}
 
 // The program `key` from the code store, created as a title creates it (shader_program_get) and hurried:
 // built on every worker (nothing else runs before the title), DXIL written into this generation's shader
@@ -365,12 +408,8 @@ static void move_item(Warmup* w, u32 to, u32 from) {
         w->entries[to] = w->entries[from];
 }
 
-// Where one program of a pipeline stands.
-enum ProgramSource : u8 {
-    SOURCE_MISSING, // in neither this generation's shader cache nor the code store
-    SOURCE_CACHED,  // in this generation's shader cache
-    SOURCE_BUILT,   // asked for from the code store: see its program
-};
+// A dependency is either already cached or an index into the batch of unique programs to translate.
+static constexpr u32 CACHED_PROGRAM = ~0u;
 
 // Makes sure the programs of the running phase's `count` pipelines are in this generation's shader cache,
 // translating from the code store what isn't (a new translator build starts with an empty cache, while
@@ -382,11 +421,8 @@ static u32 provide_programs(Warmup* w, u32 count, bool* quit) {
     *quit = false;
     Array<WarmProgram> asked = {};
     // Per pipeline and program.
-    ShaderProgram** built = (ShaderProgram**)calloc((usize)count * 2 + 2, sizeof(ShaderProgram*));
-    u8* source = (u8*)calloc((usize)count * 2 + 2, 1);
-    if (!built || !source) {
-        free(built);
-        free(source);
+    u32* built = (u32*)calloc((usize)count * 2 + 2, sizeof(u32));
+    if (!built) {
         return count; // the helpers skip what the cache lacks, as before
     }
     bool stopped = false;
@@ -402,18 +438,22 @@ static u32 provide_programs(Warmup* w, u32 count, bool* quit) {
         for (u32 k = 0; k < n; k++) {
             u32 at = i * 2 + k;
             if (shader_cache_has(keys[k], sizes[k])) {
-                source[at] = SOURCE_CACHED;
+                built[at] = CACHED_PROGRAM;
                 continue;
             }
-            bool found;
-            built[at] = asked_for(asked, keys[k], &found);
-            if (!found) {
-                built[at] = program_from_store(keys[k], sizes[k]);
-                asked.push({keys[k], built[at]});
-            }
-            source[at] = built[at] ? SOURCE_BUILT : SOURCE_MISSING;
+            u32 j = 0;
+            while (j < asked.count && (asked[j].key != keys[k] || asked[j].code_size != sizes[k]))
+                j++;
+            if (j == asked.count)
+                asked.push({keys[k], nullptr, sizes[k]});
+            built[at] = j;
         }
     }
+    if (!stopped && asked.count)
+        stopped = !warm_reads(w, asked.count, [](void* data, u32 i) {
+            WarmProgram& item = ((WarmProgram*)data)[i];
+            item.program = program_from_store(item.key, item.code_size);
+        }, asked.data);
     u32 translating = 0;
     for (u32 i = 0; i < asked.count; i++)
         translating += asked[i].program != nullptr;
@@ -470,8 +510,10 @@ static u32 provide_programs(Warmup* w, u32 count, bool* quit) {
         bool ready = true, any_failed = false, any_late = false;
         for (u32 k = 0; k < n; k++) {
             u32 at = i * 2 + k;
-            const ShaderProgram* p = built[at];
-            bool ok = source[at] == SOURCE_CACHED || (p && p->state == PROGRAM_READY);
+            if (built[at] == CACHED_PROGRAM)
+                continue;
+            const ShaderProgram* p = asked[built[at]].program;
+            bool ok = p && p->state == PROGRAM_READY;
             ready &= ok;
             any_failed |= !ok && p && p->state == PROGRAM_FAILED;
             any_late |= !ok && p && p->state != PROGRAM_FAILED;
@@ -517,7 +559,6 @@ static u32 provide_programs(Warmup* w, u32 count, bool* quit) {
               translating ? "translating" : "looking up", kind);
     asked.release();
     free(built);
-    free(source);
     return stopped ? 0 : kept;
 }
 
@@ -588,23 +629,19 @@ static bool write_phase_list(Warmup* w, ID3D12Device* device, const D3D12_SHADER
 
 // Checks whether the shared pipeline store already holds a kept blob for compute pipeline `p` whose
 // PipelineDigest matches this generation's DXIL and root signature. Also returns the program's DXIL byte
-// size in `*out_dxil_bytes` (when non-null and present in the shader cache).
+// size in `*out_dxil_bytes` when present in the shader cache.
 static bool pipeline_store_matches_compute(const BookPipeline& p, const PipelineBook* book,
                                            u64* out_dxil_bytes) {
-    if (out_dxil_bytes)
-        *out_dxil_bytes = 0;
+    *out_dxil_bytes = 0;
     const BookSignature* s = book_find_signature(book, p.signature);
     if (!s)
         return false;
     u64 kept[PIPELINE_DIGEST_PARTS];
     bool stored = pipeline_store_read_digest(book_entry_id(p), kept);
-    if (!stored && !out_dxil_bytes)
-        return false; // no blob to validate, and not yet classifying the compile by size
     ShaderBinary bin = {};
     if (!shader_cache_load(p.program, p.code_size, &bin))
         return false;
-    if (out_dxil_bytes)
-        *out_dxil_bytes = bin.dxil_size;
+    *out_dxil_bytes = bin.dxil_size;
     bool match = false;
     if (stored) {
         u64 dxil_h = pipeline_digest_hash(bin.dxil, bin.dxil_size);
@@ -617,38 +654,42 @@ static bool pipeline_store_matches_compute(const BookPipeline& p, const Pipeline
 
 static bool graphics_shader(Warmup* w, u64 key, u32 code_size, WarmShader* out) {
     WarmShader* slot = w->shaders ? &w->shaders[key % w->shader_slots] : nullptr;
-    if (slot && slot->key == key && slot->code_size == code_size && slot->dxil_size) {
-        *out = *slot;
-        return true;
+    if (slot) {
+        AcquireSRWLockShared(&w->shader_lock);
+        bool hit = slot->key == key && slot->code_size == code_size && slot->dxil_size;
+        if (hit)
+            *out = *slot;
+        ReleaseSRWLockShared(&w->shader_lock);
+        if (hit)
+            return true;
     }
     ShaderBinary bin = {};
     if (!shader_cache_load(key, code_size, &bin))
         return false;
     *out = {key, pipeline_digest_bytes(bin.dxil, bin.dxil_size, 1), code_size, (u32)bin.dxil_size};
     shader_binary_free(&bin);
-    if (slot)
+    if (slot) {
+        AcquireSRWLockExclusive(&w->shader_lock);
         *slot = *out;
+        ReleaseSRWLockExclusive(&w->shader_lock);
+    }
     return true;
 }
 
 // Same for graphics/mesh recipe `r`. `rect_gs` is optional (checked when provided).
 static bool pipeline_store_matches_recipe(Warmup* w, const BookRecipe& r, const D3D12_SHADER_BYTECODE* rect_gs,
                                           const PipelineBook* book, u64* out_dxil_bytes) {
-    if (out_dxil_bytes)
-        *out_dxil_bytes = 0;
+    *out_dxil_bytes = 0;
     const BookSignature* s = book_find_signature(book, r.signature);
     if (!s)
         return false;
     u64 kept[PIPELINE_DIGEST_PARTS];
     bool stored = pipeline_store_read_digest(book_recipe_id(r), kept);
-    if (!stored && !out_dxil_bytes)
-        return false;
     WarmShader first, pixel = {};
     if (!graphics_shader(w, r.programs[0], r.code_sizes[0], &first) ||
         (r.programs[1] && !graphics_shader(w, r.programs[1], r.code_sizes[1], &pixel)))
         return false;
-    if (out_dxil_bytes)
-        *out_dxil_bytes = (u64)first.dxil_size + pixel.dxil_size;
+    *out_dxil_bytes = (u64)first.dxil_size + pixel.dxil_size;
     if (!stored || kept[0] != first.digest || kept[1] != pixel.digest ||
         kept[PIPELINE_DIGEST_SIGNATURE] != pipeline_digest_hash(book->blobs.data + s->offset, s->size))
         return false;
@@ -745,29 +786,39 @@ static bool run_phase(Warmup* w, ID3D12Device* device, const wchar_t* exe_path, 
         free(geometry);
         return !w->closed;
     }
-    const PipelineBook* book = pipeline_book_hold();
+    // Each reader owns one result slot. Compact in demand order, never in I/O completion order.
+    struct Filter {
+        Warmup* warm;
+        const PipelineBook* book;
+        const D3D12_SHADER_BYTECODE** geometry;
+        HeavySortItem* results;
+    } filter = {w, pipeline_book_hold(), geometry, heavy_items};
+    bool complete = warm_reads(w, count, [](void* data, u32 i) {
+        Filter& f = *(Filter*)data;
+        Warmup* warm = f.warm;
+        u64 bytes = 0;
+        bool match = warm->graphics
+            ? pipeline_store_matches_recipe(warm, warm->recipes[i], f.geometry[i], f.book, &bytes)
+            : pipeline_store_matches_compute(warm->entries[i], f.book, &bytes);
+        u32 ms = warm->graphics ? warm->recipes[i].driver_ms : warm->entries[i].driver_ms;
+        f.results[i] = {match ? ~0u : i, ms, bytes};
+    }, &filter);
+    pipeline_book_release();
+    if (!complete) {
+        free(light_idx);
+        free(heavy_items);
+        free(geometry);
+        return !w->closed;
+    }
     for (u32 i = 0; i < count; i++) {
-        u64 dxil_bytes = 0;
-        bool matched = false;
-        u32 driver_ms = 0;
-        if (!w->graphics) {
-            matched = pipeline_store_matches_compute(w->entries[i], book, &dxil_bytes);
-            driver_ms = w->entries[i].driver_ms;
-        } else {
-            const D3D12_SHADER_BYTECODE* gs = geometry ? geometry[i] : nullptr;
-            matched = pipeline_store_matches_recipe(w, w->recipes[i], gs, book, &dxil_bytes);
-            driver_ms = w->recipes[i].driver_ms;
-        }
-        if (matched) {
+        HeavySortItem item = heavy_items[i];
+        if (item.index == ~0u)
             reused++;
-            continue;
-        }
-        if (dxil_bytes >= WARM_HEAVY_DXIL_BYTES || driver_ms >= WARM_HEAVY_DRIVER_MS)
-            heavy_items[heavy_count++] = {i, driver_ms, dxil_bytes};
+        else if (item.dxil_bytes >= WARM_HEAVY_DXIL_BYTES || item.driver_ms >= WARM_HEAVY_DRIVER_MS)
+            heavy_items[heavy_count++] = item;
         else
             light_idx[light_count++] = i;
     }
-    pipeline_book_release();
 
     phase(w).reused += reused;
     u32 to_compile = light_count + heavy_count;
@@ -937,30 +988,13 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
     const PipelineBook* book = pipeline_book_hold();
     u32 recorded = book->pipelines.count, recorded_recipes = book->recipes.count;
     u32 recorded_dispatched = 0;
-    // Fast-skip the entries a dispatch used whose program is already in this generation's shader cache AND
-    // whose kept blob in the shared pipeline store matches this generation's exact PipelineDigest. Those no
-    // dispatch used aren't warmed at all, so they are left out before their digest is read.
-    for (u32 i = 0; i < recorded; i++) {
-        const BookPipeline& p = book->pipelines[i];
-        if (!(p.flags & BOOK_DISPATCHED))
-            continue;
-        recorded_dispatched++;
-        u64 id = book_entry_id(p);
-        if (p.program && shader_cache_has(p.program, p.code_size) &&
-            pipeline_store_matches_compute(p, book, nullptr))
-            done.ids.push(id);
-    }
+    // Filter the book before touching the disk. Check each eligible blob once, after its programs
+    // are available, including the actual rectangle geometry shader for recipes that require it.
+    for (u32 i = 0; i < recorded; i++)
+        recorded_dispatched += (book->pipelines[i].flags & BOOK_DISPATCHED) != 0;
     w.shader_slots = recorded_recipes;
     if (w.shader_slots)
         w.shaders = (WarmShader*)calloc(w.shader_slots, sizeof(WarmShader));
-    for (u32 i = 0; i < recorded_recipes; i++) {
-        const BookRecipe& r = book->recipes[i];
-        u64 id = book_recipe_id(r);
-        if (r.programs[0] && shader_cache_has(r.programs[0], r.code_sizes[0]) &&
-            (!r.programs[1] || shader_cache_has(r.programs[1], r.code_sizes[1])) &&
-            pipeline_store_matches_recipe(&w, r, nullptr, book, nullptr))
-            done.ids.push(id);
-    }
     warm_set_sort(&done);
     u32* order = (u32*)malloc(
         ((usize)(recorded_dispatched > recorded_recipes ? recorded_dispatched : recorded_recipes) + 1) *
