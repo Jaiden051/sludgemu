@@ -66,7 +66,7 @@ interface UserRowProps {
   children: ReactNode;
 }
 
-function UserRow({ label, description, children }: UserRowProps) {
+export function UserRow({ label, description, children }: UserRowProps) {
   return (
     <div className="flex items-center justify-between gap-4 border-b border-border px-4 py-3 last:border-b-0">
       <div className="min-w-0 max-w-md">
@@ -123,15 +123,16 @@ export function ProfileEditor({ value, onChange, variant = "full" }: EditorProps
           </UserRow>
           <UserRow
             label="Upscaling"
-            description="How rendering is scaled to your display. DLSS needs a supported NVIDIA GPU."
+            description="Automatic follows in-game settings. By default it prefers DLSS Quality with a supported NVIDIA GPU and Streamline, otherwise FidelityFX."
           >
             <Select value={value.upscaler} onValueChange={(v) => set({ upscaler: v as Profile["upscaler"] })}>
               <SelectTrigger aria-label="Upscaling">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="fsr">FidelityFX (FSR)</SelectItem>
+                <SelectItem value="auto">Automatic</SelectItem>
                 <SelectItem value="dlss">DLSS</SelectItem>
+                <SelectItem value="fsr">FidelityFX (FSR)</SelectItem>
               </SelectContent>
             </Select>
           </UserRow>

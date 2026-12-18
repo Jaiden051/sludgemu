@@ -165,8 +165,8 @@ set(SLUDGE_FIDELITYFX_DLLS
     ${fidelityfx_sdk_SOURCE_DIR}/Kits/FidelityFX/signedbin/amd_fidelityfx_loader_dx12.dll
     ${fidelityfx_sdk_SOURCE_DIR}/Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll)
 
-# Streamline's SDK archive includes its own CMake project; only its headers are used here.
-# The runtime is loaded optionally and is not redistributed by this build.
+# Do not configure Streamline's own CMake project. The optional local runtime target
+# uses the production DLLs from the same pinned archive as the headers.
 FetchContent_Declare(streamline_sdk
     URL https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip
     URL_HASH SHA256=32041e51db0cab709a271b72a352281b690c2abbd669a827809401a5dd23956b

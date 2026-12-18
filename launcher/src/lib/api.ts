@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { Diagnostics, LauncherState, Profile, TitleEntry } from "./types";
+import type { Diagnostics, Hotkeys, LauncherState, Profile, TitleEntry } from "./types";
 
 /**
  * IPC boundary to the Rust commands. Every command is keyed by title id;
@@ -50,8 +50,8 @@ export function openAppDataFolder(): Promise<void> {
   return call("open_app_data_folder") as Promise<void>;
 }
 
-export function saveDefaults(profile: Profile): Promise<void> {
-  return call("save_defaults", { profile }) as Promise<void>;
+export function saveDefaults(profile: Profile, hotkeys: Hotkeys): Promise<void> {
+  return call("save_defaults", { profile, hotkeys }) as Promise<void>;
 }
 
 export interface LaunchPreview {

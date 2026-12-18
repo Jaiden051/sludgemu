@@ -1,4 +1,4 @@
-use crate::config::{validate_profile, Profile, TitleEntry};
+use crate::config::{validate_hotkeys, validate_profile, Hotkeys, Profile, TitleEntry};
 use crate::paths::{canonical_stripped, check_max_path};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -10,15 +10,18 @@ use std::process::Command;
 /// Option order matters to the native parser in src/main.cpp: all
 /// sludgemu options first, the title path as first positional, then
 /// "--" and the title's own arguments. Defaults the native side already
-/// applies (auto model, fsr, info log level) are omitted, so a default
-/// profile invokes sludgemu with only the title path.
+/// applies (auto model, automatic upscaler, info log level) are omitted, so
+/// a default profile invokes sludgemu with only the title path.
 pub fn build_args(p: &Profile, title_path: &str) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
     if p.model != "auto" {
         args.push(format!("--model={}", p.model));
     }
-    if p.upscaler == "dlss" {
-        args.push("--upscaler=dlss".to_string());
+    // "auto" emits nothing: the native side prefers DLSS Quality where the
+    // GPU supports it and falls back to FidelityFX. An explicit choice is
+    // passed through, so it also overrides a saved in-game preference.
+    if p.upscaler != "auto" {
+        args.push(format!("--upscaler={}", p.upscaler));
     }
     if p.log_level != "info" {
         args.push(format!("--log-level={}", p.log_level));
@@ -112,6 +115,17 @@ pub fn build_env(p: &Profile) -> Vec<(String, String)> {
     env
 }
 
+/// The overlay/settings shortcut pair the native window reads at startup
+/// (SLUDGE_OVERLAY_KEY, SLUDGE_SETTINGS_KEY). Always emitted, so the pair
+/// shown in Settings is what the next launch uses even when the invoking
+/// shell presets different values.
+pub fn build_hotkey_env(hotkeys: &Hotkeys) -> Vec<(String, String)> {
+    vec![
+        ("SLUDGE_OVERLAY_KEY".to_string(), hotkeys.overlay.clone()),
+        ("SLUDGE_SETTINGS_KEY".to_string(), hotkeys.settings.clone()),
+    ]
+}
+
 fn exe_candidate() -> Result<PathBuf, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("Cannot locate the launcher executable: {}", e))?;
@@ -161,15 +175,22 @@ pub struct LaunchPreview {
 /// What launch_blocking would run for this entry and (possibly unsaved)
 /// profile, computed on the Rust side so the UI never duplicates the
 /// CLI/environment mapping.
-pub fn preview(entry: &TitleEntry, profile: &Profile) -> Result<LaunchPreview, String> {
+pub fn preview(
+    entry: &TitleEntry,
+    profile: &Profile,
+    hotkeys: &Hotkeys,
+) -> Result<LaunchPreview, String> {
     validate_profile(profile)?;
+    validate_hotkeys(hotkeys)?;
     let title_exe = resolve_launch_target(entry)?;
     let title_label = title_exe.display().to_string();
+    let mut env: BTreeMap<String, String> = build_env(profile).into_iter().collect();
+    env.extend(build_hotkey_env(hotkeys));
     Ok(LaunchPreview {
         exe_label: exe_candidate()?.display().to_string(),
         title_path_label: title_label.clone(),
         args: build_args(profile, &title_label),
-        env: build_env(profile).into_iter().collect(),
+        env,
     })
 }
 
@@ -183,14 +204,19 @@ pub fn preview(entry: &TitleEntry, profile: &Profile) -> Result<LaunchPreview, S
 /// relative paths the native side resolves at startup behave as they do
 /// for a direct launch from the runtime folder (the native side moves
 /// into the title directory itself once the title is resolved).
-pub fn launch_blocking(entry: &TitleEntry, profile: &Profile) -> Result<u32, String> {
+pub fn launch_blocking(
+    entry: &TitleEntry,
+    profile: &Profile,
+    hotkeys: &Hotkeys,
+) -> Result<u32, String> {
     validate_profile(profile)?;
+    validate_hotkeys(hotkeys)?;
     let exe = sludgemu_exe()?;
     let title_exe = resolve_launch_target(entry)?;
     let args = build_args(profile, &title_exe.display().to_string());
     let mut command = Command::new(&exe);
     command.args(&args);
-    for (key, value) in build_env(profile) {
+    for (key, value) in build_env(profile).into_iter().chain(build_hotkey_env(hotkeys)) {
         command.env(key, value);
     }
     if let Some(dir) = exe.parent() {
@@ -209,9 +235,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hotkey_env_carries_the_selected_pair() {
+        let hotkeys = Hotkeys {
+            overlay: "F5".to_string(),
+            settings: "Home".to_string(),
+        };
+        assert_eq!(
+            build_hotkey_env(&hotkeys),
+            vec![
+                ("SLUDGE_OVERLAY_KEY".to_string(), "F5".to_string()),
+                ("SLUDGE_SETTINGS_KEY".to_string(), "Home".to_string()),
+            ]
+        );
+    }
+
+    #[test]
     fn default_profile_passes_only_the_title() {
         let args = build_args(&Profile::default(), r"C:\games\title.exe");
         assert_eq!(args, vec![r"C:\games\title.exe".to_string()]);
+    }
+
+    #[test]
+    fn automatic_upscaler_emits_no_flag_but_explicit_choices_do() {
+        let mut p = Profile::default();
+        assert_eq!(p.upscaler, "auto");
+        p.upscaler = "fsr".to_string();
+        assert_eq!(
+            build_args(&p, r"C:\games\pkg"),
+            vec!["--upscaler=fsr".to_string(), r"C:\games\pkg".to_string()]
+        );
+        p.upscaler = "dlss".to_string();
+        assert_eq!(
+            build_args(&p, r"C:\games\pkg"),
+            vec!["--upscaler=dlss".to_string(), r"C:\games\pkg".to_string()]
+        );
     }
 
     #[test]

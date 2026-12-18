@@ -176,6 +176,7 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/d3d12/frame_pacing.h
     hle/d3d12/frame_pacing.cpp
     hle/d3d12/bvh_builder.cpp
+    hle/fidelityfx/fidelityfx.h
     hle/fidelityfx/fidelityfx.cpp
     hle/dstorage/bcpack.cpp
     hle/dstorage/dstorage.cpp
@@ -184,6 +185,8 @@ set(SLUDGE_RUNTIME_SOURCES
     gpu/agility.cpp
     gpu/streamline.h
     gpu/streamline.cpp
+    gpu/user_settings.h
+    gpu/user_settings.cpp
     gpu/presenter.h
     gpu/presenter.cpp
     gpu/overlay.h
@@ -387,6 +390,20 @@ add_custom_command(TARGET sludgemu POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${imgui_SOURCE_DIR}/LICENSE.txt $<TARGET_FILE_DIR:sludgemu>/assets/licenses/imgui-LICENSE.txt
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${implot_SOURCE_DIR}/LICENSE $<TARGET_FILE_DIR:sludgemu>/assets/licenses/implot-LICENSE.txt
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SLUDGE_AGILITY_DLLS} $<TARGET_FILE_DIR:sludgemu>/D3D12)
+
+# Explicit local install only. Neither the normal build nor the launcher package
+# redistributes the separately licensed NVIDIA binaries.
+set(streamline_bin "${streamline_sdk_SOURCE_DIR}/bin/x64")
+add_custom_target(sludgemu-dlss
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${streamline_bin}/sl.interposer.dll"
+        "${streamline_bin}/sl.common.dll"
+        "${streamline_bin}/sl.dlss.dll"
+        "${streamline_bin}/nvngx_dlss.dll"
+        "$<TARGET_FILE_DIR:sludgemu>"
+    DEPENDS sludgemu
+    COMMENT "Installing signed DLSS Super Resolution runtime for local use"
+    VERBATIM)
 
 # sludgemu.exe's implicit TLS slot (index 0) belongs to the title exe (see loader/tls_reserve.h),
 # so nothing else may use implicit TLS: no thread_local in our code, and no thread-safe static

@@ -29,7 +29,7 @@ This repository includes no games or Microsoft GDK code or headers. Use only you
 
 **First run:** Shader compilation can cause hitches or skipped draws. sludgemu caches shaders between runs and may prepare them again after an emulator or driver update.
 
-**Shortcuts:** `F11` or `Alt+Enter` toggles fullscreen. `Insert` toggles the performance overlay. `Home` opens its settings.
+**Shortcuts:** `F11` or `Alt+Enter` toggles fullscreen. `Insert` toggles the performance overlay and `Home` opens [settings](docs/OVERLAY.md) independently. Change both shortcuts in launcher Settings.
 
 To skip the launcher, run this from the directory containing `sludgemu.exe`:
 

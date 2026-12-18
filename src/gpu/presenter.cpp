@@ -32,6 +32,9 @@ struct Presenter {
     DXGI_FRAME_STATISTICS refresh_from; // where watch_refresh counts from
     u32 width;
     u32 height;
+    u32 output_height;
+    u32 failed_width, failed_height;
+    bool unsynced;
     ID3D12Resource* buffers[FRAME_COUNT];
 
     ID3D12DescriptorHeap* rtv_heap;
@@ -51,6 +54,32 @@ struct Presenter {
 };
 
 static Presenter g_presenter = {SRWLOCK_INIT};
+
+void presenter_set_output_height(u32 height) {
+    g_presenter.output_height = height;
+}
+
+void presenter_set_vsync(bool enabled) {
+    g_presenter.unsynced = !enabled;
+}
+
+bool presenter_tearing_supported() {
+    return g_presenter.tearing;
+}
+
+static void output_size(u32 target, u32* width, u32* height) {
+    window_client_size(width, height);
+    if (!target || !*width || !*height)
+        return;
+    const u32 limit = target * 16 / 9;
+    if ((u64)*width * target > (u64)*height * limit) {
+        *height = (u32)(((u64)*height * limit + *width / 2) / *width);
+        *width = limit;
+    } else {
+        *width = (u32)(((u64)*width * target + *height / 2) / *height);
+        *height = target;
+    }
+}
 
 static ID3D12PipelineState* create_pipeline(ID3D12Device* device, ID3D12RootSignature* root, bool blend) {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {};
@@ -111,7 +140,8 @@ static bool setup(Presenter* p, ID3D12CommandQueue* queue) {
     sd.SampleDesc.Count = 1;
     sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     sd.BufferCount = FRAME_COUNT;
-    sd.Scaling = DXGI_SCALING_NONE;
+    // Start at the native size so an unsupported saved preset cannot prevent startup.
+    sd.Scaling = DXGI_SCALING_STRETCH;
     sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     sd.Flags = p->swap_flags;
     IDXGIFactory6* create_factory = factory;
@@ -304,8 +334,11 @@ static void wait_frame(Presenter* p, u64 value) {
 // present (see presenter_present).
 static bool fit_window(Presenter* p) {
     u32 w, h;
-    window_client_size(&w, &h);
-    if (!w || !h || (w == p->width && h == p->height))
+    output_size(p->output_height, &w, &h);
+    if (!w || !h || (w == p->failed_width && h == p->failed_height))
+        return true;
+    p->failed_width = p->failed_height = 0;
+    if (w == p->width && h == p->height)
         return true;
     if (p->fence->GetCompletedValue() < p->fence_value)
         return false;
@@ -314,8 +347,12 @@ static bool fit_window(Presenter* p) {
         p->buffers[i] = nullptr;
     }
     HRESULT hr = p->swap_chain->ResizeBuffers(FRAME_COUNT, w, h, BACK_FORMAT, p->swap_flags);
-    if (FAILED(hr))
+    if (FAILED(hr)) {
+        // Keep presenting the old buffers until the requested dimensions change.
+        p->failed_width = w;
+        p->failed_height = h;
         LOG_E("present", "cannot resize the swap chain to %ux%u (0x%08lx)", w, h, (unsigned long)hr);
+    }
     DXGI_SWAP_CHAIN_DESC1 actual;
     p->native_swap_chain->GetDesc1(&actual);
     p->width = actual.Width;
@@ -421,7 +458,8 @@ static DXGI_FORMAT plane_view_format(DXGI_FORMAT f) {
     }
 }
 
-static void draw_plane(Presenter* p, u32 frame, u32 index, const PresentPlane& plane, const f32 display[4]) {
+static void draw_plane(Presenter* p, u32 frame, u32 index, const PresentPlane& plane, const f32 display[4],
+                       const OverlayBackdrop& panel) {
     ID3D12Device* device = gpu_device();
     D3D12_RESOURCE_DESC desc = plane.texture->GetDesc();
     D3D12_SHADER_RESOURCE_VIEW_DESC v = {};
@@ -443,7 +481,7 @@ static void draw_plane(Presenter* p, u32 frame, u32 index, const PresentPlane& p
     f32 tw = (f32)desc.Width, th = (f32)desc.Height;
     const D3D12_RECT& s = plane.source;
     bool whole = s.right <= s.left || s.bottom <= s.top;
-    f32 constants[9] = {
+    f32 constants[] = {
         x0 / p->width * 2.0f - 1.0f,
         1.0f - y0 / p->height * 2.0f,
         x1 / p->width * 2.0f - 1.0f,
@@ -453,6 +491,7 @@ static void draw_plane(Presenter* p, u32 frame, u32 index, const PresentPlane& p
         whole ? 1.0f : s.right / tw,
         whole ? 1.0f : s.bottom / th,
         p->hdr && !plane.hdr ? PRESENT_SDR_WHITE_NITS : 0.0f,
+        panel.radius, panel.left, panel.top, panel.right, panel.bottom,
     };
     p->list->SetPipelineState(index == 0 ? p->opaque : p->blend);
     p->list->SetGraphicsRoot32BitConstants(0, ARRAY_COUNT(constants), constants, 0);
@@ -695,7 +734,8 @@ u64 presenter_last_present_us() {
 
 u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const PresentPlane* planes,
                       u32 count) {
-    g_last_present_us = shader_wait_now_us();
+    const u64 present_us = shader_wait_now_us();
+    g_last_present_us = present_us;
     Presenter* p = &g_presenter;
     AcquireSRWLockExclusive(&p->lock);
     // Two volatile reads while the overlay was never activated (see gpu/overlay.h).
@@ -757,13 +797,16 @@ u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const Pre
         dw = h * DISPLAY_ASPECT;
     }
     f32 display[4] = {(w - dw) * 0.5f, (h - dh) * 0.5f, (w + dw) * 0.5f, (h + dh) * 0.5f};
+    OverlayBackdrop panel = {};
+    bool drew_overlay = overlay_active() &&
+                        overlay_prepare(queue, BACK_FORMAT, p->hdr, p->width, p->height, present_us, panel);
     for (u32 i = 0; i < count && i < PRESENT_MAX_PLANES; i++)
         if (planes[i].texture)
-            draw_plane(p, frame, i, planes[i], display);
+            draw_plane(p, frame, i, planes[i], display, panel);
     // On top of the planes, before the optional capture copy below (so captures show the HUD).
     // Same list and queue slot: the presenter's fence signal after Close covers the overlay too.
-    if (overlay_active())
-        overlay_draw(p->list, queue, BACK_FORMAT, p->hdr, p->width, p->height, g_last_present_us);
+    if (drew_overlay)
+        overlay_draw(p->list);
     u64 capture_index = g_capture.presented;
     bool capture = capture_this_frame(buffer);
     if (capture)
@@ -775,7 +818,11 @@ u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const Pre
     if (SUCCEEDED(hr)) {
         submit_present(queue, slot, number, p->list);
         capture_frame(); // called under the presenter lock
-        hr = p->swap_chain->Present(1, 0);
+        UINT flags = p->unsynced && p->tearing ? DXGI_PRESENT_ALLOW_TEARING : 0;
+        hr = p->swap_chain->Present(p->unsynced ? 0 : 1, flags);
+        // DXGI_STATUS_OCCLUDED is not a displayed frame. Neither are failed closes or presents.
+        if (drew_overlay && hr == S_OK)
+            overlay_presented(present_us);
         if (FAILED(hr) && !gpu_device_lost(hr))
             LOG_E("present", "Present failed (0x%08lx)", (unsigned long)hr);
         watch_refresh(p);

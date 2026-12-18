@@ -23,6 +23,12 @@ struct PresentPlane {
 // Where SDR white goes in HDR output (BT.2408's reference white).
 #define PRESENT_SDR_WHITE_NITS 203.0f
 
+// Startup or presenter thread only (settings menu). Zero follows the client area;
+// otherwise fit the current aspect into a 16:9 box of the requested height.
+void presenter_set_output_height(u32 height);
+void presenter_set_vsync(bool enabled);
+bool presenter_tearing_supported();
+
 // Whether the display the window is on shows HDR now, and then its luminance range in nits.
 struct DisplayLuminance {
     f32 min, max, max_full_frame;

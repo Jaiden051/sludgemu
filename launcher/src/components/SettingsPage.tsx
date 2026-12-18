@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
 import { Activity, Check, ChevronDown, FolderOpen, LoaderCircle } from "lucide-react";
-import type { Profile } from "@/lib/types";
-import { validateProfile } from "@/lib/args";
+import type { Hotkeys, Profile } from "@/lib/types";
+import { validateHotkeys, validateProfile } from "@/lib/args";
 import { clearArtworkCache, openAppDataFolder } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { ProfileEditor } from "@/components/ProfileEditor";
+import { HotkeySettings } from "@/components/HotkeySettings";
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -16,19 +17,29 @@ function sameProfile(a: Profile, b: Profile): boolean {
 
 interface SettingsPageProps {
   defaults: Profile;
-  onSave: (draft: Profile) => void;
+  hotkeys: Hotkeys;
+  onSave: (draft: Profile, shortcuts: Hotkeys) => void;
   onDirtyChange: (dirty: boolean) => void;
   onError: (message: string) => void;
   onGoDiagnostics: () => void;
 }
 
-export function SettingsPage({ defaults, onSave, onDirtyChange, onError, onGoDiagnostics }: SettingsPageProps) {
+export function SettingsPage({
+  defaults,
+  hotkeys,
+  onSave,
+  onDirtyChange,
+  onError,
+  onGoDiagnostics,
+}: SettingsPageProps) {
   const [draft, setDraft] = useState<Profile>(() => ({ ...defaults }));
   const [devOpen, setDevOpen] = useState(false);
   const [clearing, setClearing] = useState(false);
   const [cacheMsg, setCacheMsg] = useState<string | null>(null);
-  const dirty = !sameProfile(draft, defaults);
-  const validationError = validateProfile(draft);
+  const [shortcuts, setShortcuts] = useState(hotkeys);
+  const dirty = !sameProfile(draft, defaults) ||
+    shortcuts.overlay !== hotkeys.overlay || shortcuts.settings !== hotkeys.settings;
+  const validationError = validateHotkeys(shortcuts) ?? validateProfile(draft);
 
   useEffect(() => {
     onDirtyChange(dirty);
@@ -55,7 +66,7 @@ export function SettingsPage({ defaults, onSave, onDirtyChange, onError, onGoDia
               games immediately; customized games keep their overrides.
             </p>
           </div>
-          <Button size="sm" disabled={!dirty || validationError !== null} onClick={() => onSave(draft)}>
+          <Button size="sm" disabled={!dirty || validationError !== null} onClick={() => onSave(draft, shortcuts)}>
             <Check />
             Save settings
           </Button>
@@ -63,6 +74,8 @@ export function SettingsPage({ defaults, onSave, onDirtyChange, onError, onGoDia
         {validationError ? (
           <p className="mt-2 text-[11px] text-destructive">{validationError}</p>
         ) : null}
+
+        <HotkeySettings hotkeys={shortcuts} onChange={setShortcuts} />
 
         <div className="mt-3 rounded-md border border-border bg-card/40">
           <ProfileEditor value={draft} onChange={setDraft} variant="user" />

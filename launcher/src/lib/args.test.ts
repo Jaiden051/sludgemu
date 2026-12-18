@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { validateProfile } from "./args";
-import { DEFAULT_PROFILE } from "./types";
-import type { Profile } from "./types";
+import { validateHotkeys, validateProfile } from "./args";
+import { DEFAULT_HOTKEYS, DEFAULT_PROFILE, HOTKEY_KEYS } from "./types";
+import type { Hotkeys, Profile } from "./types";
 
 function patched(patch: Partial<Profile>): Profile {
   return { ...DEFAULT_PROFILE, ...patch };
@@ -12,6 +12,14 @@ describe("validateProfile", () => {
     expect(validateProfile(DEFAULT_PROFILE)).toBeNull();
   });
 
+  it("defaults to the automatic upscaler and accepts explicit choices", () => {
+    expect(DEFAULT_PROFILE.upscaler).toBe("auto");
+    expect(validateProfile(patched({ upscaler: "auto" }))).toBeNull();
+    expect(validateProfile(patched({ upscaler: "fsr" }))).toBeNull();
+    expect(validateProfile(patched({ upscaler: "dlss" }))).toBeNull();
+    expect(validateProfile(patched({ upscaler: "xess" as Profile["upscaler"] }))).not.toBeNull();
+  });
+
   it("rejects unknown enums, bad ranges and control characters", () => {
     expect(validateProfile(patched({ model: "series-z" as Profile["model"] }))).not.toBeNull();
     expect(validateProfile(patched({ overlay: "yes" as Profile["overlay"] }))).not.toBeNull();
@@ -19,5 +27,29 @@ describe("validateProfile", () => {
     expect(validateProfile(patched({ frameDumpAt: 90000 }))).not.toBeNull();
     expect(validateProfile(patched({ watchWrite: "bad\u0007" }))).not.toBeNull();
     expect(validateProfile(patched({ watchWrite: "x".repeat(128) }))).not.toBeNull();
+  });
+});
+
+describe("validateHotkeys", () => {
+  it("accepts the default pair and every offered key", () => {
+    expect(validateHotkeys(DEFAULT_HOTKEYS)).toBeNull();
+    for (const key of HOTKEY_KEYS) {
+      const other = key === "Insert" ? "Home" : "Insert";
+      expect(validateHotkeys({ overlay: other, settings: key })).toBeNull();
+      expect(validateHotkeys({ overlay: key, settings: other })).toBeNull();
+    }
+  });
+
+  it("never offers F1, F9 or F10", () => {
+    for (const reserved of ["F1", "F9", "F10"]) {
+      expect(HOTKEY_KEYS).not.toContain(reserved);
+      const pair = { overlay: reserved, settings: "Home" } as unknown as Hotkeys;
+      expect(validateHotkeys(pair)).not.toBeNull();
+    }
+  });
+
+  it("rejects the same key for both windows", () => {
+    expect(validateHotkeys({ overlay: "F5", settings: "F5" })).not.toBeNull();
+    expect(validateHotkeys({ overlay: "Insert", settings: "Insert" })).not.toBeNull();
   });
 });

@@ -28,7 +28,7 @@ otherwise (override with `--model=`).
 | `--gpu-dred` | Enable device removal reports without the D3D12 debug layer |
 | `--gpu-serialize` | Wait for the GPU after every title submission (timing diagnostics) |
 | `--gpu-warp` | Run on the WARP software rasterizer instead of the GPU |
-| `--upscaler=fsr` \| `--upscaler=dlss` | Upscaler for the title's upscale calls; default `fsr` (see [DLSS](#dlss)) |
+| `--upscaler=fsr` \| `--upscaler=dlss` | Override the saved upscaler; default DLSS Quality where supported (see [DLSS](#dlss)) |
 | `--no-warm-pipelines` | Start the title without preparing recorded pipelines first (see [Shader preparation](#shader-preparation)) |
 | `--frame-dump` | Enable frame dumps; press `F9` in the title window to dump the next frame |
 | `--frame-dump=DIR` | Frame dumps to `DIR` (relative paths resolve against the launch directory); default is `frame_dumps` beside `sludgemu.exe` |
@@ -100,16 +100,19 @@ Frame BMP captures go to `SLUDGE_CAPTURE_DIR`, shader dumps to
 
 ## DLSS
 
-`--upscaler=fsr` (default) uses AMD FidelityFX. On supported NVIDIA GPUs,
-`--upscaler=dlss` uses DLSS through Streamline and falls back to FidelityFX
-when DLSS is unavailable or can't process a frame.
+By default SludgeMu tries DLSS Super Resolution through Streamline, preferring
+Quality when the title's render size is in its supported range. The title still
+chooses the render resolution. Other compatible DLSS modes are tried before
+falling back to AMD FidelityFX. `--upscaler=fsr` skips Streamline entirely;
+`--upscaler=dlss` requests DLSS even if the saved preference is FidelityFX.
+Neither flag changes the saved preference.
 
-The build does not ship the Streamline runtime. To use DLSS, obtain the
-official Streamline SDK release, review its licenses, and place the
-production `sl.interposer.dll`, `sl.common.dll`, `sl.dlss.dll`, and
-`nvngx_dlss.dll` beside `sludgemu.exe` (not the `development` builds;
-only NVIDIA-signed runtimes are loaded). See
-[Third-Party notices](../THIRD_PARTY.md#fetched-at-build-time).
+The normal build and launcher package do not include the NVIDIA runtime.
+After reviewing the [SDK licenses](../THIRD_PARTY.md#fetched-at-build-time),
+close sludgemu and run `cmake --build --preset vs2026-release --target sludgemu-dlss`
+(use your build preset). This installs the four production DLLs from the pinned SDK
+beside the local executable. Restart with an Automatic or DLSS launcher profile.
+Repeat for a new build folder or after updating the SDK.
 
 ## Sharing diagnostics safely
 

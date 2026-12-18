@@ -30,6 +30,7 @@
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/texture_sync.h"
 #include "hle/hle.h"
+#include "hle/fidelityfx/fidelityfx.h"
 #include "hle/fidelityfx/texture_handoff.h"
 
 // Legacy Xbox console backend descriptor ID seen in title chains.
@@ -49,6 +50,8 @@ struct FfxHost {
     bool ready;
 };
 
+enum class UpscaleHistory : u8 { None, FidelityFX, Dlss };
+
 // FidelityFX keeps pointers in the create descriptor chain until destroy.
 struct FfxContextEntry {
     ffxContext handle;
@@ -56,6 +59,7 @@ struct FfxContextEntry {
     ffxCreateBackendDX12Desc backend;
     ffxOverrideVersion version;
     u32 dlss_viewport; // the Streamline viewport of this context (DLSS_NO_VIEWPORT: none was free)
+    UpscaleHistory history; // a failed dispatch invalidates both providers' histories
     FfxContextEntry* next;
 };
 #define DLSS_NO_VIEWPORT 0xffffffffu
@@ -64,6 +68,36 @@ static INIT_ONCE g_init_once = INIT_ONCE_STATIC_INIT;
 static FfxHost g_host = {};
 static SRWLOCK g_ctx_lock = SRWLOCK_INIT;
 static FfxContextEntry* g_contexts = nullptr;
+
+// Startup-only preference (written before the title's threads exist, then read).
+static UpscaleMode g_quality_mode = UpscaleMode::Automatic;
+static volatile LONG g_quality_queried = 0;
+
+void ffx_set_quality_mode(UpscaleMode mode) {
+    g_quality_mode = mode;
+}
+
+bool ffx_quality_queried() {
+    return InterlockedCompareExchange(&g_quality_queried, 0, 0) != 0;
+}
+
+// The provider writes results through pointers. Override only a local copy, never the
+// title's descriptor or its dispatch dimensions.
+template <typename Query>
+static ffxReturnCode_t query_quality(const FfxHost* host, ffxContext* context, const ffxQueryDescHeader* desc) {
+    Query q = *(const Query*)desc;
+    bool valid = q.qualityMode <= FFX_UPSCALE_QUALITY_MODE_ULTRA_PERFORMANCE;
+    if (valid && g_quality_mode != UpscaleMode::Automatic && !streamline_dlss_enabled()) {
+        static constexpr u32 modes[] = {FFX_UPSCALE_QUALITY_MODE_QUALITY, FFX_UPSCALE_QUALITY_MODE_BALANCED,
+                                        FFX_UPSCALE_QUALITY_MODE_PERFORMANCE, FFX_UPSCALE_QUALITY_MODE_ULTRA_PERFORMANCE};
+        q.qualityMode = modes[(int)g_quality_mode - 1];
+    }
+    ffxReturnCode_t code = host->fn.Query(context, &q.header);
+    if (code == FFX_API_RETURN_OK && valid && log_once_flag(&g_quality_queried))
+        LOG_I("ffx", "first FSR size query: requested mode %u, answered mode %u",
+              ((const Query*)desc)->qualityMode, q.qualityMode);
+    return code;
+}
 
 static bool parse_fsr31_patch(const char* name, u32* patch) {
     if (!name || strncmp(name, "3.1.", 4) != 0)
@@ -335,6 +369,10 @@ static ffxReturnCode_t ffx_query(ffxContext* context, ffxQueryDescHeader* desc) 
         q.device = host->device;
         return host->fn.Query(context, &q.header);
     }
+    if (desc->type == FFX_API_QUERY_DESC_TYPE_UPSCALE_GETUPSCALERATIOFROMQUALITYMODE)
+        return query_quality<ffxQueryDescUpscaleGetUpscaleRatioFromQualityMode>(host, context, desc);
+    if (desc->type == FFX_API_QUERY_DESC_TYPE_UPSCALE_GETRENDERRESOLUTIONFROMQUALITYMODE)
+        return query_quality<ffxQueryDescUpscaleGetRenderResolutionFromQualityMode>(host, context, desc);
     return host->fn.Query(context, desc);
 }
 
@@ -345,20 +383,9 @@ static bool finite_positive(f32 v) {
 // Records the upscale as a DLSS evaluation when the Streamline session is up and the call is one DLSS can take
 // from what FidelityFX was given; false leaves the list untouched for FidelityFX. `d` already names the desktop
 // textures, in COMMON. Every value comes from the call or the context's create flags.
-static bool dispatch_dlss(ffxContext handle, const ffxDispatchDescUpscale& d, ID3D12GraphicsCommandList* list) {
-    if (!streamline_dlss_ready())
-        return false;
-    u32 create_flags = 0, viewport = DLSS_NO_VIEWPORT;
-    AcquireSRWLockShared(&g_ctx_lock);
-    for (const FfxContextEntry* e = g_contexts; e; e = e->next) {
-        if (e->handle == handle) {
-            create_flags = e->create.flags;
-            viewport = e->dlss_viewport;
-            break;
-        }
-    }
-    ReleaseSRWLockShared(&g_ctx_lock);
-    if (viewport == DLSS_NO_VIEWPORT)
+static bool dispatch_dlss(u32 viewport, u32 create_flags, bool last_dlss, const ffxDispatchDescUpscale& d,
+                          ID3D12GraphicsCommandList* list) {
+    if (viewport == DLSS_NO_VIEWPORT || !streamline_dlss_enabled())
         return false;
     if (create_flags & FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS) {
         LOG_W_ONCE("ffx", "DLSS isn't used: the title's motion vectors are at display resolution");
@@ -391,7 +418,7 @@ static bool dispatch_dlss(ffxContext handle, const ffxDispatchDescUpscale& d, ID
     u.camera_near = finite_positive(d.cameraNear) ? d.cameraNear : 0.0f;
     u.camera_far = finite_positive(d.cameraFar) ? d.cameraFar : 0.0f;
     u.camera_fov = finite_positive(d.cameraFovAngleVertical) ? d.cameraFovAngleVertical : 0.0f;
-    u.reset = d.reset;
+    u.reset = d.reset || !last_dlss;
     u.depth_inverted = (create_flags & FFX_UPSCALE_ENABLE_DEPTH_INVERTED) != 0;
     u.hdr = (create_flags & FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE) != 0;
     u.mvec_jittered = (create_flags & FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION) != 0;
@@ -476,15 +503,47 @@ static ffxReturnCode_t ffx_dispatch(ffxContext* context, const ffxDispatchDescHe
 
     d.commandList = list->desktop;
     ffx_texture_handoff(list->desktop, handoff, handoff_count, true);
-    bool by_dlss = dispatch_dlss(*context, d, list->desktop);
+    // A temporal provider must not reuse history across a gap, including a one-frame
+    // fallback. Snapshot the context, never retaining an entry or a lock across SDK calls.
+    u32 viewport = DLSS_NO_VIEWPORT, flags = 0;
+    UpscaleHistory history = UpscaleHistory::None;
+    const ffxContext handle = *context;
+    if (streamline_active()) {
+        AcquireSRWLockShared(&g_ctx_lock);
+        for (const FfxContextEntry* e = g_contexts; e; e = e->next) {
+            if (e->handle == handle) {
+                viewport = e->dlss_viewport;
+                flags = e->create.flags;
+                history = e->history;
+                break;
+            }
+        }
+        ReleaseSRWLockShared(&g_ctx_lock);
+    }
+    bool by_dlss = dispatch_dlss(viewport, flags, history == UpscaleHistory::Dlss, d, list->desktop);
+    if (!by_dlss && viewport != DLSS_NO_VIEWPORT && history != UpscaleHistory::FidelityFX)
+        d.reset = true;
     ffxReturnCode_t code = by_dlss ? FFX_API_RETURN_OK : host->fn.Dispatch(context, &d.header);
+    UpscaleHistory next = by_dlss ? UpscaleHistory::Dlss : UpscaleHistory::FidelityFX;
+    if (code != FFX_API_RETURN_OK)
+        next = UpscaleHistory::None;
+    if (viewport != DLSS_NO_VIEWPORT && next != history) {
+        AcquireSRWLockExclusive(&g_ctx_lock);
+        for (FfxContextEntry* e = g_contexts; e; e = e->next) {
+            if (e->handle == handle) {
+                e->history = next;
+                break;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_ctx_lock);
+    }
     ffx_texture_handoff(list->desktop, handoff, handoff_count, false);
     list_restore_state(list);
     if (code == FFX_API_RETURN_OK) {
         static volatile long s_first_dispatch = 0;
         if (log_once_flag(&s_first_dispatch)) {
-            LOG_I("ffx", "first FSR dispatch succeeded (%ux%u -> %ux%u)", d.renderSize.width, d.renderSize.height,
-                  d.upscaleSize.width, d.upscaleSize.height);
+            LOG_I("ffx", "first %s dispatch succeeded (%ux%u -> %ux%u)", by_dlss ? "DLSS" : "FSR",
+                  d.renderSize.width, d.renderSize.height, d.upscaleSize.width, d.upscaleSize.height);
         }
     } else {
         LOG_W_ONCE("ffx", "host ffxDispatch returned error %u (render %ux%u -> output %ux%u)", code,

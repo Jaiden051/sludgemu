@@ -1,5 +1,5 @@
 export type ConsoleModel = "auto" | "series-x" | "series-s";
-export type Upscaler = "fsr" | "dlss";
+export type Upscaler = "auto" | "fsr" | "dlss";
 export type LogLevel = "trace" | "debug" | "info" | "warn" | "error";
 export type TriState = "inherit" | "on" | "off";
 export type ShaderBackend = "inherit" | "dxil" | "hlsl";
@@ -31,7 +31,9 @@ export interface Profile {
 
 export const DEFAULT_PROFILE: Profile = {
   model: "auto",
-  upscaler: "fsr",
+  // No --upscaler argument: the native runtime picks DLSS Quality where the GPU
+  // supports it and falls back to FidelityFX otherwise.
+  upscaler: "auto",
   logLevel: "info",
   console: false,
   gpuDebug: false,
@@ -54,6 +56,22 @@ export const DEFAULT_PROFILE: Profile = {
   titleArgs: "",
 };
 
+/**
+ * Bindings the native window accepts (src/platform/window.cpp k_hotkeys). F1 is
+ * GameInput's menu button, F9 captures frame dumps and F10 opens the system
+ * menu, so those stay unassignable.
+ */
+export const HOTKEY_KEYS = ["Insert", "Home", "F2", "F3", "F4", "F5", "F6", "F7", "F8"] as const;
+
+export type HotkeyKey = (typeof HOTKEY_KEYS)[number];
+
+export interface Hotkeys {
+  overlay: HotkeyKey;
+  settings: HotkeyKey;
+}
+
+export const DEFAULT_HOTKEYS: Hotkeys = { overlay: "Insert", settings: "Home" };
+
 export type TitleKind = "package" | "exe";
 
 export interface TitleEntry {
@@ -75,6 +93,7 @@ export interface LauncherState {
   titles: TitleEntry[];
   defaults: Profile;
   profiles: { [id: string]: Profile };
+  hotkeys: Hotkeys;
 }
 
 export interface Diagnostics {

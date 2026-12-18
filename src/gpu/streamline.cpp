@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
+#include <stdio.h>
 
 #include <sl.h>
 #include <sl_dlss.h>
@@ -12,10 +13,11 @@
 #include "common/str.h"
 #include "gpu/dlss_params.h"
 
-// What an upscale context's evaluations were set up for: a new size picks the mode again.
+// What an upscale context's evaluations were set up for: a new size or preference picks the mode again.
 struct DlssViewport {
     u32 render_width, render_height, output_width, output_height;
     sl::DLSSMode mode;
+    UpscaleMode preference;
 };
 
 // Session state: written by streamline_start on the main thread before the title's threads exist, then
@@ -36,10 +38,26 @@ static struct {
     PFun_slDLSSGetOptimalSettings* get_optimal;
 
     SRWLOCK lock; // evaluations and releases (Streamline's per-viewport state, `viewports`, `frame`)
-    volatile bool dlss_failed; // set by the first failed evaluation: later upscales go to FidelityFX
+    volatile LONG dlss_failed; // latched on evaluation failure
+    volatile LONG dlss_disabled; // user choice, independent of capability
+    volatile LONG dlss_mode; // UpscaleMode preference (Automatic until set)
+    volatile LONG dlss_last_mode; // UpscaleMode the last successful evaluation applied
     u32 frame;
     DlssViewport viewports[DLSS_MAX_VIEWPORTS];
 } g_sl = {};
+
+// Why DLSS can't take upscales right now, in the overlay's words (streamline_dlss_unavailable_reason).
+// Written by streamline_start on the main thread, or once when an evaluation latches the failure.
+static char g_sl_reason[192] = "DLSS was disabled at launch. Choose Automatic or DLSS in the launcher.";
+
+static void set_reason(const char* text) {
+    str_copy(g_sl_reason, sizeof(g_sl_reason), text);
+}
+
+template <typename T>
+static void set_reason(const char* fmt, T detail) {
+    snprintf(g_sl_reason, sizeof(g_sl_reason), fmt, detail);
+}
 
 static const char* result_name(sl::Result r) {
     switch (r) {
@@ -136,23 +154,34 @@ static bool resolve_dlss_functions(PFun_slGetFeatureFunction* get_feature_functi
 static HMODULE load_interposer(wchar_t* dir, usize dir_cap) {
     wchar_t exe[MAX_PATH], path[MAX_PATH];
     DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    if (!n || n >= MAX_PATH)
+    if (!n || n >= MAX_PATH) {
+        set_reason("DLSS unavailable: could not locate the executable folder.");
         return nullptr;
+    }
     path_dir_w(dir, dir_cap, exe);
     _snwprintf(path, MAX_PATH, L"%s\\sl.interposer.dll", dir);
     path[MAX_PATH - 1] = 0;
     HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
-        LOG_W("streamline", "no sl.interposer.dll next to sludgemu.exe (see THIRD_PARTY.md)");
+        DWORD error = GetLastError();
+        LOG_W("streamline", "cannot open sl.interposer.dll next to sludgemu.exe (%lu)", error);
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+            set_reason("Missing sl.interposer.dll. Build the sludgemu-dlss target and restart.");
+        else
+            set_reason("Cannot open sl.interposer.dll (Windows error %lu). Check file permissions.", error);
         return nullptr;
     }
     HMODULE module = nullptr;
-    if (!sl::security::verifyEmbeddedSignature(path))
+    if (!sl::security::verifyEmbeddedSignature(path)) {
         LOG_W("streamline", "sl.interposer.dll doesn't carry a valid NVIDIA signature; not loaded");
-    else if (!(module = LoadLibraryExW(path, nullptr,
-                                       LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)))
-        LOG_W("streamline", "cannot load sl.interposer.dll (%lu)", GetLastError());
+        set_reason("sl.interposer.dll isn't NVIDIA-signed; reinstall it with the sludgemu-dlss target");
+    } else if (!(module = LoadLibraryExW(path, nullptr,
+                                        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32))) {
+        DWORD error = GetLastError();
+        LOG_W("streamline", "cannot load sl.interposer.dll (%lu)", error);
+        set_reason("Cannot load sl.interposer.dll (Windows error %lu). Check the runtime files.", error);
+    }
     CloseHandle(file);
     return module;
 }
@@ -174,7 +203,11 @@ static void end_session(PFun_slShutdown* shutdown) {
 
 bool streamline_start(ID3D12Device* device) {
     InitializeSRWLock(&g_sl.lock);
-    if (!device || g_sl.module)
+    if (!device) {
+        set_reason("no D3D12 device exists to run DLSS on");
+        return false;
+    }
+    if (g_sl.module)
         return false;
     LUID luid = device->GetAdapterLuid();
     IDXGIFactory4* factory = nullptr;
@@ -189,6 +222,7 @@ bool streamline_start(ID3D12Device* device) {
         factory->Release();
     if (!described || desc.VendorId != 0x10DE) {
         LOG_W("streamline", "DLSS needs an NVIDIA GPU");
+        set_reason("DLSS requires a supported NVIDIA RTX adapter.");
         return false;
     }
 
@@ -207,6 +241,7 @@ bool streamline_start(ID3D12Device* device) {
     if (!init || !shutdown || !is_supported || !set_device || !get_feature_function || !g_sl.upgrade ||
         !g_sl.get_native) {
         LOG_W("streamline", "sl.interposer.dll lacks functions this build uses");
+        set_reason("Incompatible Streamline runtime. Reinstall with the sludgemu-dlss target.");
         FreeLibrary(g_sl.module);
         g_sl.module = nullptr;
         return false;
@@ -232,6 +267,8 @@ bool streamline_start(ID3D12Device* device) {
     sl::Result r = init(pref, sl::kSDKVersion);
     if (r != sl::Result::eOk) {
         LOG_W("streamline", "slInit failed (%s)", result_name(r));
+        set_reason("Streamline initialization failed (%s); check the NVIDIA driver and runtime files",
+                   result_name(r));
         FreeLibrary(g_sl.module);
         g_sl.module = nullptr;
         return false;
@@ -239,6 +276,7 @@ bool streamline_start(ID3D12Device* device) {
     r = set_device(device);
     if (r != sl::Result::eOk) {
         LOG_W("streamline", "slSetD3DDevice failed (%s)", result_name(r));
+        set_reason("Streamline rejected the D3D12 device (%s); update the NVIDIA driver", result_name(r));
         end_session(shutdown);
         return false;
     }
@@ -248,11 +286,14 @@ bool streamline_start(ID3D12Device* device) {
     r = is_supported(feature, info);
     if (r != sl::Result::eOk) {
         LOG_W("streamline", "DLSS isn't supported on this device (%s)", result_name(r));
+        set_reason("DLSS isn't supported on this GPU (%s); an RTX GPU and current driver are needed",
+                   result_name(r));
         end_session(shutdown);
         return false;
     }
     if (!resolve_dlss_functions(get_feature_function)) {
         LOG_W("streamline", "the DLSS plugin lacks functions this build uses");
+        set_reason("DLSS plugin unavailable. Reinstall with the sludgemu-dlss target.");
         end_session(shutdown);
         return false;
     }
@@ -262,6 +303,7 @@ bool streamline_start(ID3D12Device* device) {
     if (r != sl::Result::eOk || !proxy) {
         device->Release();
         LOG_W("streamline", "cannot get the Streamline device proxy (%s)", result_name(r));
+        set_reason("Streamline couldn't wrap the D3D12 device (%s)", result_name(r));
         end_session(shutdown);
         return false;
     }
@@ -269,7 +311,8 @@ bool streamline_start(ID3D12Device* device) {
         device->Release(); // the proxy holds its own reference to the device
     g_sl.proxy_device = (ID3D12Device*)proxy;
     g_sl.dlss_supported = true;
-    LOG_I("streamline", "DLSS is ready; the title's upscale calls go to DLSS where it can take them");
+    g_sl_reason[0] = 0;
+    LOG_I("streamline", "DLSS Super Resolution is available");
     return true;
 }
 
@@ -300,33 +343,70 @@ bool streamline_native_interface(void* proxy, void** native) {
 }
 
 bool streamline_dlss_ready() {
-    return g_sl.proxy_device && g_sl.dlss_supported && !g_sl.dlss_failed;
+    return g_sl.proxy_device && g_sl.dlss_supported && !InterlockedCompareExchange(&g_sl.dlss_failed, 0, 0);
 }
 
-// The DLSS mode for a render size: the one whose optimal size it is, else the first whose range holds it.
-// eOff: none does.
-static sl::DLSSMode choose_mode(sl::DLSSOptions& options, u32 render_width, u32 render_height) {
-    static const sl::DLSSMode modes[] = {sl::DLSSMode::eMaxPerformance, sl::DLSSMode::eBalanced,
-                                         sl::DLSSMode::eMaxQuality,     sl::DLSSMode::eUltraPerformance,
-                                         sl::DLSSMode::eUltraQuality,   sl::DLSSMode::eDLAA};
-    sl::DLSSMode in_range = sl::DLSSMode::eOff;
-    for (u32 i = 0; i < ARRAY_COUNT(modes); i++) {
-        options.mode = modes[i];
+const char* streamline_dlss_unavailable_reason() {
+    if (streamline_dlss_ready())
+        return "";
+    return g_sl_reason;
+}
+
+bool streamline_dlss_enabled() {
+    return streamline_dlss_ready() && !InterlockedCompareExchange(&g_sl.dlss_disabled, 0, 0);
+}
+
+void streamline_set_dlss_enabled(bool enabled) {
+    InterlockedExchange(&g_sl.dlss_disabled, !enabled);
+}
+
+void streamline_set_dlss_mode(UpscaleMode mode) {
+    InterlockedExchange(&g_sl.dlss_mode, (LONG)mode);
+}
+
+UpscaleMode streamline_last_dlss_mode() {
+    return (UpscaleMode)InterlockedCompareExchange(&g_sl.dlss_last_mode, 0, 0);
+}
+
+// Try the requested mode first, then Quality, an exact size match, or another
+// compatible range. Never tell the plugin a different size than the actual input.
+static constexpr sl::DLSSMode k_modes[] = {
+    sl::DLSSMode::eMaxQuality, sl::DLSSMode::eBalanced, sl::DLSSMode::eMaxPerformance,
+    sl::DLSSMode::eUltraPerformance, sl::DLSSMode::eUltraQuality, sl::DLSSMode::eDLAA,
+};
+
+static UpscaleMode from_sl_mode(sl::DLSSMode mode) {
+    for (int i = 0; i < (int)UpscaleMode::UltraPerformance; ++i)
+        if (k_modes[i] == mode)
+            return (UpscaleMode)(i + 1);
+    return UpscaleMode::Automatic;
+}
+
+static sl::DLSSMode choose_mode(sl::DLSSOptions& options, u32 width, u32 height, UpscaleMode preference) {
+    const int preferred = (int)preference - 1;
+    sl::DLSSMode fallback = sl::DLSSMode::eOff;
+    for (int i = preferred > 0 ? -1 : 0; i < (int)ARRAY_COUNT(k_modes); ++i) {
+        if (i > 0 && i == preferred)
+            continue;
+        options.mode = k_modes[i < 0 ? preferred : i];
         sl::DLSSOptimalSettings s = {};
         if (g_sl.get_optimal(options, s) != sl::Result::eOk)
             continue;
-        if (s.optimalRenderWidth == render_width && s.optimalRenderHeight == render_height)
-            return modes[i];
-        if (in_range == sl::DLSSMode::eOff &&
-            dlss_size_in_range(render_width, render_height, s.renderWidthMin, s.renderHeightMin,
-                               s.renderWidthMax, s.renderHeightMax))
-            in_range = modes[i];
+        if (s.optimalRenderWidth == width && s.optimalRenderHeight == height)
+            return options.mode;
+        if (fallback == sl::DLSSMode::eOff &&
+            dlss_size_in_range(width, height, s.renderWidthMin, s.renderHeightMin,
+                               s.renderWidthMax, s.renderHeightMax)) {
+            if (i <= 0)
+                return options.mode;
+            fallback = options.mode;
+        }
     }
-    return in_range;
+    return fallback;
 }
 
 bool streamline_dlss_upscale(const DlssUpscale& u) {
-    if (!streamline_dlss_ready() || u.viewport >= DLSS_MAX_VIEWPORTS)
+    if (u.viewport >= DLSS_MAX_VIEWPORTS || !g_sl.proxy_device)
         return false;
     if (!u.list || !u.color || !u.depth || !u.motion || !u.output || !u.render_width || !u.render_height ||
         !u.output_width || !u.output_height) {
@@ -334,14 +414,21 @@ bool streamline_dlss_upscale(const DlssUpscale& u) {
         return false;
     }
     AcquireSRWLockExclusive(&g_sl.lock);
+    if (!streamline_dlss_enabled()) {
+        ReleaseSRWLockExclusive(&g_sl.lock);
+        return false;
+    }
     sl::ViewportHandle viewport(u.viewport);
     sl::DLSSOptions options = {};
     options.outputWidth = u.output_width;
     options.outputHeight = u.output_height;
     DlssViewport& vp = g_sl.viewports[u.viewport];
+    const UpscaleMode preference = (UpscaleMode)InterlockedCompareExchange(&g_sl.dlss_mode, 0, 0);
+    bool mode_changed = false;
     if (vp.render_width != u.render_width || vp.render_height != u.render_height ||
-        vp.output_width != u.output_width || vp.output_height != u.output_height) {
-        sl::DLSSMode mode = choose_mode(options, u.render_width, u.render_height);
+        vp.output_width != u.output_width || vp.output_height != u.output_height ||
+        vp.preference != preference) {
+        sl::DLSSMode mode = choose_mode(options, u.render_width, u.render_height, preference);
         if (mode == sl::DLSSMode::eOff) {
             ReleaseSRWLockExclusive(&g_sl.lock);
             LOG_W_ONCE("streamline",
@@ -349,13 +436,15 @@ bool streamline_dlss_upscale(const DlssUpscale& u) {
                        u.render_width, u.render_height, u.output_width, u.output_height);
             return false;
         }
+        mode_changed = vp.mode != mode;
         vp.render_width = u.render_width;
         vp.render_height = u.render_height;
         vp.output_width = u.output_width;
         vp.output_height = u.output_height;
         vp.mode = mode;
-        LOG_I("streamline", "viewport %u: DLSS mode %u for %ux%u -> %ux%u", u.viewport, (u32)mode,
-              u.render_width, u.render_height, u.output_width, u.output_height);
+        vp.preference = preference;
+        LOG_I("streamline", "viewport %u: DLSS mode %u for %ux%u -> %ux%u (preference %d)", u.viewport,
+              (u32)mode, u.render_width, u.render_height, u.output_width, u.output_height, (int)preference);
     }
     options.mode = vp.mode;
     options.preExposure = u.pre_exposure;
@@ -380,7 +469,7 @@ bool streamline_dlss_upscale(const DlssUpscale& u) {
     c.cameraMotionIncluded = sl::Boolean::eTrue;
     c.motionVectors3D = sl::Boolean::eFalse;
     c.motionVectorsJittered = u.mvec_jittered ? sl::Boolean::eTrue : sl::Boolean::eFalse;
-    c.reset = u.reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+    c.reset = (u.reset || mode_changed) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
 
     const u32 state = D3D12_RESOURCE_STATE_COMMON; // how the caller handed the textures over
     sl::Resource color(sl::ResourceType::eTex2d, u.color, state);
@@ -415,8 +504,11 @@ bool streamline_dlss_upscale(const DlssUpscale& u) {
         LOG_W_ONCE("streamline", "Streamline reports the video memory budget is exceeded");
         r = sl::Result::eOk;
     }
-    if (r != sl::Result::eOk)
-        g_sl.dlss_failed = true;
+    if (r != sl::Result::eOk) {
+        set_reason("DLSS evaluation failed (%s); FSR upscales from now on", result_name(r));
+        InterlockedExchange(&g_sl.dlss_failed, 1);
+    } else
+        InterlockedExchange(&g_sl.dlss_last_mode, (LONG)from_sl_mode(vp.mode));
     ReleaseSRWLockExclusive(&g_sl.lock);
     if (r != sl::Result::eOk) {
         // What the plugin recorded before failing stays in the list; it restores the states it changed.
