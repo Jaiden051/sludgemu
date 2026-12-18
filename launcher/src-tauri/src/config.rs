@@ -11,6 +11,29 @@ pub const TRACE_EXEC_MAX: usize = 255;
 pub const TITLE_ARGS_MAX: usize = 1024;
 pub const SECONDS_MAX: u32 = 86_400;
 
+/// The bindings the native window accepts (k_hotkeys in
+/// src/platform/window.cpp). F1 is GameInput's menu button, F9 captures
+/// frame dumps and F10 opens the system menu, so they are not offered.
+pub const HOTKEY_KEYS: [&str; 9] = ["Insert", "Home", "F2", "F3", "F4", "F5", "F6", "F7", "F8"];
+pub const DEFAULT_OVERLAY_KEY: &str = "Insert";
+pub const DEFAULT_SETTINGS_KEY: &str = "Home";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Hotkeys {
+    pub overlay: String,
+    pub settings: String,
+}
+
+impl Default for Hotkeys {
+    fn default() -> Self {
+        Hotkeys {
+            overlay: DEFAULT_OVERLAY_KEY.to_string(),
+            settings: DEFAULT_SETTINGS_KEY.to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Profile {
@@ -145,6 +168,7 @@ pub struct LauncherState {
     pub titles: Vec<TitleEntry>,
     pub defaults: Profile,
     pub profiles: BTreeMap<String, Profile>,
+    pub hotkeys: Hotkeys,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,6 +178,8 @@ pub struct ConfigFile {
     pub defaults: Profile,
     pub titles: Vec<TitleEntry>,
     pub profiles: BTreeMap<String, Profile>,
+    #[serde(default)]
+    pub hotkeys: Hotkeys,
 }
 
 impl Default for ConfigFile {
@@ -163,8 +189,23 @@ impl Default for ConfigFile {
             defaults: Profile::default(),
             titles: Vec::new(),
             profiles: BTreeMap::new(),
+            hotkeys: Hotkeys::default(),
         }
     }
+}
+
+/// Both shortcuts open independent windows, so they must be distinct; the
+/// native side falls back to the default pair for anything else.
+pub fn validate_hotkeys(hotkeys: &Hotkeys) -> Result<(), String> {
+    one_of(&hotkeys.overlay, &HOTKEY_KEYS, "overlay shortcut")?;
+    one_of(&hotkeys.settings, &HOTKEY_KEYS, "settings shortcut")?;
+    if hotkeys.overlay == hotkeys.settings {
+        return Err(format!(
+            "{} is used for both shortcuts. Choose a different key.",
+            hotkeys.overlay
+        ));
+    }
+    Ok(())
 }
 
 static CONFIG_LOCK: Mutex<()> = Mutex::new(());
@@ -242,6 +283,7 @@ pub fn load_state(app: &tauri::AppHandle) -> Result<LauncherState, String> {
             titles: cfg.titles.clone(),
             defaults: cfg.defaults.clone(),
             profiles: cfg.profiles.clone(),
+            hotkeys: cfg.hotkeys.clone(),
         })
     })
 }
@@ -312,6 +354,22 @@ mod tests {
     #[test]
     fn default_profile_validates() {
         validate_profile(&Profile::default()).unwrap();
+    }
+
+    #[test]
+    fn hotkeys_must_be_known_and_distinct() {
+        validate_hotkeys(&Hotkeys::default()).unwrap();
+        let mut h = Hotkeys::default();
+        h.settings = "F2".to_string();
+        validate_hotkeys(&h).unwrap();
+        h.settings = "Insert".to_string();
+        assert!(validate_hotkeys(&h).is_err());
+        h.settings = "F1".to_string();
+        assert!(validate_hotkeys(&h).is_err());
+        h.settings = "F9".to_string();
+        assert!(validate_hotkeys(&h).is_err());
+        h.settings = "F10".to_string();
+        assert!(validate_hotkeys(&h).is_err());
     }
 
     #[test]

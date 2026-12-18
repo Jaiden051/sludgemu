@@ -1,4 +1,5 @@
-import type { Profile } from "./types";
+import { HOTKEY_KEYS } from "./types";
+import type { Hotkeys, Profile } from "./types";
 
 /**
  * The launch CLI/environment mapping lives only in Rust
@@ -30,5 +31,19 @@ export function validateProfile(p: Profile): string | null {
   if (p.titleArgs.length > LIMITS.titleArgs) return "Title arguments exceed the 1024-character limit.";
   if (/[\u0000-\u001f\u007f]/.test(p.watchWrite)) return "Watch-write contains control characters.";
   if (/[\u0000-\u001f\u007f]/.test(p.traceExec)) return "Trace-exec contains control characters.";
+  return null;
+}
+
+/**
+ * Mirrors validate_hotkeys in src-tauri/src/config.rs. The two shortcuts are
+ * independent windows and must differ; the native side restores the default
+ * pair for invalid or conflicting values instead of failing a launch.
+ */
+export function validateHotkeys(hotkeys: Hotkeys): string | null {
+  const keys: readonly string[] = HOTKEY_KEYS;
+  if (!keys.includes(hotkeys.overlay)) return "Unknown overlay shortcut.";
+  if (!keys.includes(hotkeys.settings)) return "Unknown settings shortcut.";
+  if (hotkeys.overlay === hotkeys.settings)
+    return hotkeys.overlay + " is used for both shortcuts. Choose a different key.";
   return null;
 }

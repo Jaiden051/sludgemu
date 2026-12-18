@@ -44,9 +44,18 @@ native runtime: it only starts `sludgemu.exe` as a child process.
   can choose Inherit / On / Off. On sets `SLUDGE_OVERLAY=1`, Off sets
   `SLUDGE_OVERLAY=0`, Inherit leaves the environment untouched. There is
   no overlay command-line flag.
+- Settings → Shortcuts chooses the two in-game hotkeys: Performance
+  overlay (default `Insert`) and Settings panel (default `Home`), from
+  `Insert`, `Home` and `F2`–`F8`. `F1` (GameInput menu), `F9` (frame dump)
+  and `F10` (system menu) are reserved and never offered. The same key for
+  both is rejected in the UI and re-validated in Rust; the pair is saved
+  in `launcher.json` under `hotkeys` and always passed on launch as
+  `SLUDGE_OVERLAY_KEY` and `SLUDGE_SETTINGS_KEY`, appearing in the launch
+  preview like the other environment overrides.
 - Shader cache/backend and DXIL validation map to the existing
   `SLUDGE_SHADER_CACHE`, `SLUDGE_SHADER_BACKEND` and `SLUDGE_DXIL_VALIDATE`
-  variables. No other environment variables are ever set by the launcher.
+  variables. The only other variables the launcher sets are
+  `SLUDGE_OVERLAY_KEY` and `SLUDGE_SETTINGS_KEY` for the chosen shortcuts.
 - Diagnostics tab: whether `sludgemu.exe` sits beside the launcher,
   `sludgemu.log` size and tail, crash dump presence. Manual refresh only;
   no polling anywhere in the UI.
@@ -169,8 +178,9 @@ variable. No debugging port is opened by the shipped launcher.
 
 ## Data locations
 
-- Library, profiles and defaults: `launcher.json` in the Tauri app data
-  directory for `dev.sludgemu.launcher` (written atomically by Rust).
+- Library, profiles, defaults and overlay/settings shortcuts:
+  `launcher.json` in the Tauri app data directory for
+  `dev.sludgemu.launcher` (written atomically by Rust).
 - Artwork cache: the Tauri app cache directory, `artwork/` subfolder,
   files named by title id.
 

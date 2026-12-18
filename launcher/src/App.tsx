@@ -11,7 +11,7 @@ import {
   Trash2,
 } from "lucide-react";
 import logoUrl from "../../assets/icons/sludgemu128.png";
-import type { LauncherState, Profile, TitleEntry } from "@/lib/types";
+import type { Hotkeys, LauncherState, Profile, TitleEntry } from "@/lib/types";
 import {
   addTitleFromPicker,
   getState,
@@ -161,10 +161,10 @@ export function App() {
     }
   };
 
-  const handleSaveDefaults = async (draft: Profile) => {
+  const handleSaveDefaults = async (draft: Profile, hotkeys: Hotkeys) => {
     try {
-      await saveDefaults(draft);
-      setState((current) => (current ? { ...current, defaults: draft } : current));
+      await saveDefaults(draft, hotkeys);
+      setState((current) => (current ? { ...current, defaults: draft, hotkeys } : current));
     } catch (e) {
       setErrorDialog(errorText(e));
     }
@@ -380,7 +380,8 @@ export function App() {
               ) : tab === "settings" ? (
                 <SettingsPage
                   defaults={state.defaults}
-                  onSave={(draft) => void handleSaveDefaults(draft)}
+                  hotkeys={state.hotkeys}
+                  onSave={handleSaveDefaults}
                   onDirtyChange={setFormDirty}
                   onError={setErrorDialog}
                   onGoDiagnostics={() => requestNav(() => setTab("diagnostics"))}

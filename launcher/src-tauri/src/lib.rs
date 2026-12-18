@@ -5,7 +5,7 @@ mod launch;
 mod paths;
 mod title;
 
-use config::{find_title, generate_id, validate_id, validate_profile, Profile};
+use config::{find_title, generate_id, validate_hotkeys, validate_id, validate_profile, Hotkeys, Profile};
 use serde::Serialize;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -145,11 +145,13 @@ async fn open_app_data_folder(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn save_defaults(app: tauri::AppHandle, profile: Profile) -> Result<(), String> {
+async fn save_defaults(app: tauri::AppHandle, profile: Profile, hotkeys: Hotkeys) -> Result<(), String> {
     validate_profile(&profile)?;
+    validate_hotkeys(&hotkeys)?;
     tauri::async_runtime::spawn_blocking(move || {
         config::with_config(&app, true, |cfg| {
             cfg.defaults = profile;
+            cfg.hotkeys = hotkeys;
             Ok(())
         })
     })
@@ -168,8 +170,10 @@ async fn preview_launch(
     validate_id(&id)?;
     validate_profile(&profile)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let entry = config::with_config(&app, false, |cfg| Ok(find_title(cfg, &id)?.clone()))?;
-        launch::preview(&entry, &profile)
+        let (entry, hotkeys) = config::with_config(&app, false, |cfg| {
+            Ok((find_title(cfg, &id)?.clone(), cfg.hotkeys.clone()))
+        })?;
+        launch::preview(&entry, &profile, &hotkeys)
     })
     .await
     .map_err(|e| format!("Preview failed: {}", e))?
@@ -179,16 +183,16 @@ async fn preview_launch(
 async fn launch_title(app: tauri::AppHandle, id: String) -> Result<LaunchOut, String> {
     validate_id(&id)?;
     let pid = tauri::async_runtime::spawn_blocking(move || {
-        let (entry, profile) = config::with_config(&app, false, |cfg| {
+        let (entry, profile, hotkeys) = config::with_config(&app, false, |cfg| {
             let entry = find_title(cfg, &id)?.clone();
             let profile = cfg
                 .profiles
                 .get(&id)
                 .cloned()
                 .unwrap_or_else(|| cfg.defaults.clone());
-            Ok((entry, profile))
+            Ok((entry, profile, cfg.hotkeys.clone()))
         })?;
-        launch::launch_blocking(&entry, &profile)
+        launch::launch_blocking(&entry, &profile, &hotkeys)
     })
     .await
     .map_err(|e| format!("Launch failed: {}", e))??;

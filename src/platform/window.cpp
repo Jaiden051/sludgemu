@@ -1,5 +1,7 @@
 #include "platform/window.h"
 
+#include <stdlib.h>
+
 #include "common/log.h"
 #include "common/profile.h"
 #include "common/str.h"
@@ -9,12 +11,38 @@
 #define MIN_CLIENT_WIDTH 320
 #define MIN_CLIENT_HEIGHT 180
 
+struct Hotkey {
+    const char* name;
+    WPARAM vk;
+};
+
+// F1 is GameInput's menu button, F9 captures dumps, F10 activates the system menu.
+static constexpr Hotkey k_hotkeys[] = {
+    {"Insert", VK_INSERT}, {"Home", VK_HOME}, {"F2", VK_F2}, {"F3", VK_F3}, {"F4", VK_F4},
+    {"F5", VK_F5}, {"F6", VK_F6}, {"F7", VK_F7}, {"F8", VK_F8},
+};
+
+static const Hotkey* hotkey(const char* variable, const Hotkey* fallback) {
+    const char* value = getenv(variable);
+    if (!value || !*value)
+        return fallback;
+    for (const Hotkey& key : k_hotkeys)
+        if (str_ieq(key.name, value))
+            return &key;
+    return nullptr;
+}
+
 struct WindowState {
     wchar_t display_name[256];
     HWND hwnd;
+    DWORD thread_id;
     WNDPROC title_proc;
-    bool fullscreen;
+    volatile LONG fullscreen_request; // asked for (main, overlay menu, F11): thread-safe
+    bool fullscreen;                  // actually applied; the window thread's own state
     WINDOWPLACEMENT windowed_placement;
+    UINT fullscreen_message;
+    const Hotkey* overlay_key;
+    const Hotkey* settings_key;
     volatile LONG client_width;
     volatile LONG client_height;
 };
@@ -26,7 +54,18 @@ void window_init(const wchar_t* display_name) {
     g_window.windowed_placement.length = sizeof(WINDOWPLACEMENT);
     if (display_name)
         str_copy_w(g_window.display_name, ARRAY_COUNT(g_window.display_name), display_name);
+    g_window.fullscreen_message = RegisterWindowMessageW(L"SludgeMu.Window.Fullscreen");
+    g_window.overlay_key = hotkey("SLUDGE_OVERLAY_KEY", &k_hotkeys[0]);
+    g_window.settings_key = hotkey("SLUDGE_SETTINGS_KEY", &k_hotkeys[1]);
+    if (!g_window.overlay_key || !g_window.settings_key || g_window.overlay_key == g_window.settings_key) {
+        LOG_W("window", "invalid or conflicting shortcuts; using Insert and Home");
+        g_window.overlay_key = &k_hotkeys[0];
+        g_window.settings_key = &k_hotkeys[1];
+    }
 }
+
+const char* window_overlay_key_name() { return g_window.overlay_key->name; }
+const char* window_settings_key_name() { return g_window.settings_key->name; }
 
 HWND window_main() { return g_window.hwnd; }
 
@@ -35,16 +74,17 @@ void window_client_size(u32* width, u32* height) {
     *height = (u32)g_window.client_height;
 }
 
-bool window_is_fullscreen() { return g_window.fullscreen; }
+bool window_is_fullscreen() { return InterlockedCompareExchange(&g_window.fullscreen_request, 0, 0) != 0; }
 
 static const DWORD k_windowed_style = WS_OVERLAPPEDWINDOW;
 
-void window_toggle_fullscreen() {
+// Window thread only: changes the window's style and placement to match `on`.
+static void apply_fullscreen(bool on) {
     HWND hwnd = g_window.hwnd;
-    if (!hwnd)
+    if (!hwnd || on == g_window.fullscreen)
         return;
     DWORD style = (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE);
-    if (!g_window.fullscreen) {
+    if (on) {
         MONITORINFO mi = {sizeof(mi)};
         if (!GetWindowPlacement(hwnd, &g_window.windowed_placement) ||
             !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY), &mi))
@@ -64,6 +104,26 @@ void window_toggle_fullscreen() {
         LOG_I("window", "left fullscreen");
     }
 }
+
+void window_set_fullscreen(bool fullscreen) {
+    // The request is the cross-thread state; the window thread applies it. Before the title has
+    // created its window there is nothing to apply to, so apply it when the window appears.
+    InterlockedExchange(&g_window.fullscreen_request, fullscreen ? 1 : 0);
+    HWND hwnd = g_window.hwnd;
+    if (!hwnd)
+        return;
+    if (GetCurrentThreadId() == g_window.thread_id) {
+        apply_fullscreen(fullscreen);
+        return;
+    }
+    // Present-thread caller (the overlay menu): SetWindowPos and friends send synchronously to
+    // the window thread, which the presenter must never wait on. Post, and let it converge on
+    // the latest request.
+    if (!g_window.fullscreen_message || !PostMessageW(hwnd, g_window.fullscreen_message, 0, 0))
+        LOG_W("window", "cannot post fullscreen change");
+}
+
+void window_toggle_fullscreen() { window_set_fullscreen(!window_is_fullscreen()); }
 
 u32 window_refresh_rate() {
     MONITORINFOEXW mi = {};
@@ -103,6 +163,10 @@ static LRESULT call_title_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_window.fullscreen_message && msg == g_window.fullscreen_message) {
+        apply_fullscreen(window_is_fullscreen());
+        return 0;
+    }
     switch (msg) {
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN: {
@@ -117,16 +181,23 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         // Overlay hotkeys are ours even while the panel is open (handled before any forwarding).
-        if (!repeat && wp == VK_INSERT) {
-            InterlockedIncrement(&g_overlay_toggles);
-            return 0;
-        }
-        if (!repeat && wp == VK_HOME) {
-            InterlockedIncrement(&g_overlay_panel_toggles);
+        if (wp == g_window.overlay_key->vk || wp == g_window.settings_key->vk) {
+            if (!repeat)
+                InterlockedIncrement(wp == g_window.overlay_key->vk ? &g_overlay_toggles
+                                                                    : &g_overlay_panel_toggles);
             return 0;
         }
         break;
     }
+    case WM_KEYUP:
+    case WM_SYSKEYUP:
+        if (wp == g_window.overlay_key->vk || wp == g_window.settings_key->vk)
+            return 0;
+        break;
+    case WM_SHOWWINDOW:
+        if (wp && window_is_fullscreen() && g_window.fullscreen_message)
+            PostMessageW(hwnd, g_window.fullscreen_message, 0, 0);
+        break;
     case WM_SYSCHAR:
         if (wp == VK_RETURN)
             return 0; // suppress the Alt+Enter beep
@@ -219,6 +290,7 @@ static HWND create_window(Create create, DWORD ex_style, Str class_name, Str win
         return nullptr;
     }
     g_window.hwnd = hwnd;
+    g_window.thread_id = GetCurrentThreadId();
     g_window.title_proc = (WNDPROC)(IsWindowUnicode(hwnd) ? SetWindowLongPtrW : SetWindowLongPtrA)(
         hwnd, GWLP_WNDPROC, (LONG_PTR)&window_proc);
     if (g_window.display_name[0])
@@ -228,6 +300,8 @@ static HWND create_window(Create create, DWORD ex_style, Str class_name, Str win
     g_window.client_width = cr.right;
     g_window.client_height = cr.bottom;
     LOG_I("window", "main window %p, client %ldx%ld", hwnd, cr.right, cr.bottom);
+    if ((style & WS_VISIBLE) && window_is_fullscreen())
+        apply_fullscreen(true);
     return hwnd;
 }
 
