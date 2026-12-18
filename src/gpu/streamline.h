@@ -2,7 +2,7 @@
 
 #include "common/types.h"
 
-// NVIDIA Streamline (optional, --upscaler=dlss): DLSS Super Resolution for the title's upscale calls.
+// NVIDIA Streamline (optional, disabled with --upscaler=fsr): DLSS Super Resolution for title upscales.
 // The runtime (sl.interposer.dll and its plugins) is not part of the build: it is loaded from next to
 // sludgemu.exe when present and NVIDIA-signed. Streamline runs with manual hooking: the queues and the
 // swap chain are made through its proxies (gpu/presenter.cpp, hle/d3d12/command_queue.cpp), everything
@@ -48,6 +48,9 @@ bool streamline_native_interface(void* proxy, void** native);
 
 // Whether upscales can go to DLSS: a session whose device supports it and no evaluation failed yet.
 bool streamline_dlss_ready();
+// Selection for subsequent dispatches. Switching leaves both providers' GPU resources alive.
+bool streamline_dlss_enabled();
+void streamline_set_dlss_enabled(bool enabled);
 // Records a DLSS evaluation into `u.list`, whose textures the caller handed over in COMMON. False: nothing
 // was recorded (the caller upscales another way); a failed evaluation turns DLSS off for the session.
 bool streamline_dlss_upscale(const DlssUpscale& u);

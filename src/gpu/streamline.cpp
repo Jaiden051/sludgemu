@@ -36,7 +36,8 @@ static struct {
     PFun_slDLSSGetOptimalSettings* get_optimal;
 
     SRWLOCK lock; // evaluations and releases (Streamline's per-viewport state, `viewports`, `frame`)
-    volatile bool dlss_failed; // set by the first failed evaluation: later upscales go to FidelityFX
+    volatile LONG dlss_failed; // latched on evaluation failure
+    volatile LONG dlss_disabled; // user choice, independent of capability
     u32 frame;
     DlssViewport viewports[DLSS_MAX_VIEWPORTS];
 } g_sl = {};
@@ -269,7 +270,7 @@ bool streamline_start(ID3D12Device* device) {
         device->Release(); // the proxy holds its own reference to the device
     g_sl.proxy_device = (ID3D12Device*)proxy;
     g_sl.dlss_supported = true;
-    LOG_I("streamline", "DLSS is ready; the title's upscale calls go to DLSS where it can take them");
+    LOG_I("streamline", "DLSS Super Resolution is available");
     return true;
 }
 
@@ -300,14 +301,22 @@ bool streamline_native_interface(void* proxy, void** native) {
 }
 
 bool streamline_dlss_ready() {
-    return g_sl.proxy_device && g_sl.dlss_supported && !g_sl.dlss_failed;
+    return g_sl.proxy_device && g_sl.dlss_supported && !InterlockedCompareExchange(&g_sl.dlss_failed, 0, 0);
 }
 
-// The DLSS mode for a render size: the one whose optimal size it is, else the first whose range holds it.
-// eOff: none does.
+bool streamline_dlss_enabled() {
+    return streamline_dlss_ready() && !InterlockedCompareExchange(&g_sl.dlss_disabled, 0, 0);
+}
+
+void streamline_set_dlss_enabled(bool enabled) {
+    InterlockedExchange(&g_sl.dlss_disabled, !enabled);
+}
+
+// Prefer Quality whenever it accepts the title's actual input size. The emulator cannot
+// change that size; otherwise prefer an exact match, then any supported range.
 static sl::DLSSMode choose_mode(sl::DLSSOptions& options, u32 render_width, u32 render_height) {
-    static const sl::DLSSMode modes[] = {sl::DLSSMode::eMaxPerformance, sl::DLSSMode::eBalanced,
-                                         sl::DLSSMode::eMaxQuality,     sl::DLSSMode::eUltraPerformance,
+    static const sl::DLSSMode modes[] = {sl::DLSSMode::eMaxQuality, sl::DLSSMode::eBalanced,
+                                         sl::DLSSMode::eMaxPerformance, sl::DLSSMode::eUltraPerformance,
                                          sl::DLSSMode::eUltraQuality,   sl::DLSSMode::eDLAA};
     sl::DLSSMode in_range = sl::DLSSMode::eOff;
     for (u32 i = 0; i < ARRAY_COUNT(modes); i++) {
@@ -319,14 +328,17 @@ static sl::DLSSMode choose_mode(sl::DLSSOptions& options, u32 render_width, u32 
             return modes[i];
         if (in_range == sl::DLSSMode::eOff &&
             dlss_size_in_range(render_width, render_height, s.renderWidthMin, s.renderHeightMin,
-                               s.renderWidthMax, s.renderHeightMax))
+                               s.renderWidthMax, s.renderHeightMax)) {
+            if (modes[i] == sl::DLSSMode::eMaxQuality)
+                return modes[i];
             in_range = modes[i];
+        }
     }
     return in_range;
 }
 
 bool streamline_dlss_upscale(const DlssUpscale& u) {
-    if (!streamline_dlss_ready() || u.viewport >= DLSS_MAX_VIEWPORTS)
+    if (u.viewport >= DLSS_MAX_VIEWPORTS || !g_sl.proxy_device)
         return false;
     if (!u.list || !u.color || !u.depth || !u.motion || !u.output || !u.render_width || !u.render_height ||
         !u.output_width || !u.output_height) {
@@ -334,6 +346,10 @@ bool streamline_dlss_upscale(const DlssUpscale& u) {
         return false;
     }
     AcquireSRWLockExclusive(&g_sl.lock);
+    if (!streamline_dlss_enabled()) {
+        ReleaseSRWLockExclusive(&g_sl.lock);
+        return false;
+    }
     sl::ViewportHandle viewport(u.viewport);
     sl::DLSSOptions options = {};
     options.outputWidth = u.output_width;
@@ -416,7 +432,7 @@ bool streamline_dlss_upscale(const DlssUpscale& u) {
         r = sl::Result::eOk;
     }
     if (r != sl::Result::eOk)
-        g_sl.dlss_failed = true;
+        InterlockedExchange(&g_sl.dlss_failed, 1);
     ReleaseSRWLockExclusive(&g_sl.lock);
     if (r != sl::Result::eOk) {
         // What the plugin recorded before failing stays in the list; it restores the states it changed.
