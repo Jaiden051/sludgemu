@@ -695,7 +695,8 @@ u64 presenter_last_present_us() {
 
 u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const PresentPlane* planes,
                       u32 count) {
-    g_last_present_us = shader_wait_now_us();
+    const u64 present_us = shader_wait_now_us();
+    g_last_present_us = present_us;
     Presenter* p = &g_presenter;
     AcquireSRWLockExclusive(&p->lock);
     // Two volatile reads while the overlay was never activated (see gpu/overlay.h).
@@ -762,8 +763,8 @@ u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const Pre
             draw_plane(p, frame, i, planes[i], display);
     // On top of the planes, before the optional capture copy below (so captures show the HUD).
     // Same list and queue slot: the presenter's fence signal after Close covers the overlay too.
-    if (overlay_active())
-        overlay_draw(p->list, queue, BACK_FORMAT, p->hdr, p->width, p->height, g_last_present_us);
+    bool drew_overlay = overlay_active() &&
+                        overlay_draw(p->list, queue, BACK_FORMAT, p->hdr, p->width, p->height, present_us);
     u64 capture_index = g_capture.presented;
     bool capture = capture_this_frame(buffer);
     if (capture)
@@ -776,6 +777,9 @@ u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const Pre
         submit_present(queue, slot, number, p->list);
         capture_frame(); // called under the presenter lock
         hr = p->swap_chain->Present(1, 0);
+        // DXGI_STATUS_OCCLUDED is not a displayed frame. Neither are failed closes or presents.
+        if (drew_overlay && hr == S_OK)
+            overlay_presented(present_us);
         if (FAILED(hr) && !gpu_device_lost(hr))
             LOG_E("present", "Present failed (0x%08lx)", (unsigned long)hr);
         watch_refresh(p);

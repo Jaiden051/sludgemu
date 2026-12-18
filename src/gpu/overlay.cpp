@@ -1,7 +1,9 @@
 #include "gpu/overlay.h"
 
+#include <float.h>
 #include <math.h>
 #include <psapi.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +15,8 @@
 #include "gpu/overlay_telemetry.h"
 #include "generated/overlay_icon.h" // build-time RGBA pixels of sludgemu32.png (src/CMakeLists.txt)
 #include "gpu/presenter.h"
+#include "gpu/streamline.h"
+#include "gpu/user_settings.h"
 #include "implot.h"
 #include "imgui.h"
 #include "platform/window.h"
@@ -73,7 +77,7 @@
 // are not stamped.
 // The font glyph set is fixed: fonts carry ImFontFlags_LockBakedSizes (one baked size for
 // life - FontScaleMain/DPI/user-scale changes reuse it scaled, never rebake), and the first
-// frame pre-touches every glyph the HUD can emit (see overlay_draw). The atlas texture is
+// frame pre-touches every glyph the overlay can emit (see overlay_draw). The atlas texture is
 // therefore created once by that upload and never updated or destroyed while the process
 // lives: no cross-queue lifetime question arises for it. Overlay resources are process-lifetime on
 // purpose: there is no shutdown free racing the GPU (the destroy path simply exits).
@@ -82,6 +86,12 @@
 // NewFrame whenever the rectangle's packed position or texture changes (see
 // overlay_icon_write_pixels), always before the frame that uploads the texture, and drawn
 // with ImGui::Image at an explicit size, so DPI/UI-scale changes never rebake anything.
+//
+// Two independent surfaces (HUD and settings panel): each hotkey toggles only its own flag, so
+// closing one never closes the other, and the panel's "Show performance HUD" action brings the
+// HUD back without closing the panel. The frametime ring only records presents while the HUD is
+// visible: a hidden HUD never reports FPS for frames nobody was watching, and showing it starts
+// from an empty ring. The panel never feeds the graph from its own presents.
 
 #define OVERLAY_SRV_SLOTS 16
 #define OVERLAY_EVENT_RING 256
@@ -103,8 +113,8 @@ struct OverlayState {
     u32 ev_overflow; // ring was reset on overflow; drain synthesises button-ups (under event_lock)
 
     volatile long env_checked;
-    volatile long active;
-    volatile long panel;
+    volatile long active;      // HUD visible
+    volatile long panel;       // settings panel open (independent of active)
     volatile long initialized; // published (InterlockedExchange) only once the backend is ready
     volatile long failed;      // init failed once; never retried (logged then)
     bool release_buttons;      // present thread only: feed synthetic button-ups next draw
@@ -118,12 +128,20 @@ struct OverlayState {
     u32 srv_used_mask;
 
     ImFont* font_regular; // also ImGui's default font: most HUD text
-    ImFont* font_semibold; // FPS value
+    ImFont* font_semibold; // headings and the FPS value
     ImFontAtlasRectId icon_rect_id; // custom atlas rect holding the icon; -1 until registered
     ImTextureData* icon_tex;        // present thread only: texture the icon pixels were written to
     int icon_x, icon_y;             // ... and the rect position they were written at
 
-    OverlaySettings settings;
+    UserSettings settings;    // persisted preferences (gpu/user_settings.h)
+    ImGuiStyle base_style;    // unscaled style for DPI and user scale changes
+    f32 ui_scale;             // current dpi * settings.scale, set before NewFrame, used by ui()
+    bool settings_dirty;      // an edit awaits its debounced save
+    bool save_failed;         // last save attempt failed (shown in the panel footer)
+    double saved_at;          // ImGui time of the last successful save (for the "Saved" cue)
+    int category;             // selected sidebar page
+    int last_category;        // page the content scroll position belongs to
+
     OverlayFrames frames;
     u64 last_draw_us;
     f32 delta_time;
@@ -131,6 +149,7 @@ struct OverlayState {
 
     u64 last_poll_us;
     u64 ram_private, ram_working, ram_peak, sys_avail;
+    u32 refresh_rate;
     GpuVideoMemory video;
     bool video_ok;
     f32 p50_ms, p95_ms; // cached at poll time (sorting per frame would be wasted present work)
@@ -142,6 +161,34 @@ static OverlayState g_overlay = {SRWLOCK_INIT};
 
 static void flag_set(volatile long* flag, long value) {
     InterlockedExchange(flag, value);
+}
+
+// Palette, RGB without alpha (see rgba()): graphite surfaces, a mint accent matching the icon,
+// amber for warnings. Kept as ImU32 constants so both ImGui style colors and draw-list calls
+// can share them.
+enum : u32 {
+    k_col_bg = 0x171b20,
+    k_col_header = 0x1e242b,
+    k_col_sidebar = 0x14181d,
+    k_col_card = 0x212730,
+    k_col_card_hover = 0x2a323c,
+    k_col_edge = 0x2e3640,
+    k_col_text = 0xe6ebf0,
+    k_col_dim = 0x8d98a5,
+    k_col_mint = 0x62e5bc,
+    k_col_mint_dim = 0x3f8f78,
+    k_col_amber = 0xe6b567,
+};
+static ImVec4 rgba(u32 rgb, f32 a = 1.0f) {
+    return ImVec4((f32)((rgb >> 16) & 0xff) / 255.0f, (f32)((rgb >> 8) & 0xff) / 255.0f,
+                  (f32)(rgb & 0xff) / 255.0f, a);
+}
+static ImU32 rgba32(u32 rgb, f32 a = 1.0f) {
+    return ImGui::ColorConvertFloat4ToU32(rgba(rgb, a));
+}
+// Design-space (96 dpi, scale 1.0) pixels to current scaled pixels.
+static f32 ui(f32 v) {
+    return v * g_overlay.ui_scale;
 }
 
 static void srv_alloc(ImGui_ImplDX12_InitInfo*, D3D12_CPU_DESCRIPTOR_HANDLE* out_cpu,
@@ -194,40 +241,53 @@ static ImFont* load_font(const wchar_t* dir, const wchar_t* file, float pixels) 
     return font;
 }
 
-static void apply_style() {
-    ImGuiStyle& s = ImGui::GetStyle();
+// Base style in design pixels: copied (see OverlayState::base_style) and scaled every frame by
+// dpi * the user's UI scale, so a scale change applies live without rebuilding anything.
+static void apply_style(ImGuiStyle& s) {
     ImGui::StyleColorsDark(&s);
-    const ImVec4 graphite = {0.114f, 0.129f, 0.149f, 1.0f}; // #1d2126 at full alpha (window alpha multiplies)
-    const ImVec4 panel = {0.149f, 0.169f, 0.192f, 1.0f};    // #262b31
-    const ImVec4 edge = {0.227f, 0.255f, 0.286f, 1.0f};     // #3a4149
-    const ImVec4 mint = {0.384f, 0.898f, 0.737f, 1.0f};     // #62e5bc
-    s.Colors[ImGuiCol_WindowBg] = graphite;
-    s.Colors[ImGuiCol_Border] = edge;
-    s.Colors[ImGuiCol_FrameBg] = panel;
-    s.Colors[ImGuiCol_FrameBgHovered] = {0.188f, 0.212f, 0.239f, 1.0f};
-    s.Colors[ImGuiCol_FrameBgActive] = {0.188f, 0.212f, 0.239f, 1.0f};
-    s.Colors[ImGuiCol_Text] = {0.914f, 0.929f, 0.945f, 1.0f};
-    s.Colors[ImGuiCol_TextDisabled] = {0.545f, 0.584f, 0.631f, 1.0f};
-    s.Colors[ImGuiCol_CheckMark] = mint;
-    s.Colors[ImGuiCol_SliderGrab] = mint;
-    s.Colors[ImGuiCol_SliderGrabActive] = mint;
-    s.Colors[ImGuiCol_Button] = panel;
-    s.Colors[ImGuiCol_ButtonHovered] = {0.188f, 0.212f, 0.239f, 1.0f};
-    s.Colors[ImGuiCol_ButtonActive] = {0.188f, 0.212f, 0.239f, 1.0f};
-    s.Colors[ImGuiCol_Header] = {0.122f, 0.227f, 0.196f, 1.0f};
-    s.Colors[ImGuiCol_HeaderHovered] = {0.161f, 0.290f, 0.251f, 1.0f};
-    s.Colors[ImGuiCol_Separator] = edge;
-    s.Colors[ImGuiCol_PlotLines] = mint;
-    s.WindowRounding = 6.0f;
+    s.Colors[ImGuiCol_WindowBg] = rgba(k_col_bg);
+    s.Colors[ImGuiCol_ChildBg] = ImVec4(0, 0, 0, 0);
+    s.Colors[ImGuiCol_PopupBg] = rgba(k_col_header, 0.98f);
+    s.Colors[ImGuiCol_Border] = rgba(k_col_edge);
+    s.Colors[ImGuiCol_FrameBg] = rgba(k_col_card);
+    s.Colors[ImGuiCol_FrameBgHovered] = rgba(k_col_card_hover);
+    s.Colors[ImGuiCol_FrameBgActive] = rgba(k_col_card_hover);
+    s.Colors[ImGuiCol_Text] = rgba(k_col_text);
+    s.Colors[ImGuiCol_TextDisabled] = rgba(k_col_dim);
+    s.Colors[ImGuiCol_TextLink] = rgba(k_col_mint);
+    s.Colors[ImGuiCol_CheckMark] = rgba(k_col_mint);
+    s.Colors[ImGuiCol_SliderGrab] = rgba(k_col_mint);
+    s.Colors[ImGuiCol_SliderGrabActive] = rgba(k_col_mint);
+    s.Colors[ImGuiCol_Button] = rgba(k_col_card);
+    s.Colors[ImGuiCol_ButtonHovered] = rgba(k_col_card_hover);
+    s.Colors[ImGuiCol_ButtonActive] = rgba(k_col_mint_dim);
+    s.Colors[ImGuiCol_Header] = rgba(k_col_mint, 0.14f);
+    s.Colors[ImGuiCol_HeaderHovered] = rgba(k_col_mint, 0.20f);
+    s.Colors[ImGuiCol_HeaderActive] = rgba(k_col_mint, 0.28f);
+    s.Colors[ImGuiCol_Separator] = rgba(k_col_edge);
+    s.Colors[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
+    s.Colors[ImGuiCol_ScrollbarGrab] = rgba(k_col_card_hover);
+    s.Colors[ImGuiCol_ScrollbarGrabHovered] = rgba(k_col_dim, 0.55f);
+    s.Colors[ImGuiCol_ScrollbarGrabActive] = rgba(k_col_dim, 0.75f);
+    s.Colors[ImGuiCol_PlotLines] = rgba(k_col_mint);
+    s.Colors[ImGuiCol_PlotHistogram] = rgba(k_col_mint);
+    s.WindowRounding = 8.0f;
     s.ChildRounding = 6.0f;
-    s.FrameRounding = 4.0f;
-    s.GrabRounding = 4.0f;
+    s.FrameRounding = 5.0f;
+    s.GrabRounding = 5.0f;
     s.PopupRounding = 6.0f;
-    s.ScrollbarRounding = 4.0f;
+    s.ScrollbarRounding = 6.0f;
+    s.ScrollbarSize = 10.0f;
+    s.GrabMinSize = 12.0f;
     s.WindowBorderSize = 1.0f;
-    s.WindowPadding = {10.0f, 8.0f};
-    s.ItemSpacing = {8.0f, 4.0f};
-    s.FramePadding = {6.0f, 3.0f};
+    s.ChildBorderSize = 1.0f;
+    s.WindowPadding = {14.0f, 12.0f};
+    s.FramePadding = {9.0f, 5.0f};
+    s.ItemSpacing = {10.0f, 8.0f};
+    s.ItemInnerSpacing = {6.0f, 5.0f};
+    s.SeparatorTextBorderSize = 1.0f;
+    s.SeparatorTextPadding = {10.0f, 6.0f};
+    s.DisabledAlpha = 0.45f;
 }
 
 static bool overlay_init(ID3D12CommandQueue* queue, DXGI_FORMAT rtv_format) {
@@ -292,20 +352,26 @@ static bool overlay_init(ID3D12CommandQueue* queue, DXGI_FORMAT rtv_format) {
     g->icon_rect_id = io.Fonts->AddCustomRect(OVERLAY_ICON_WIDTH, OVERLAY_ICON_HEIGHT);
     if (g->icon_rect_id == ImFontAtlasRectId_Invalid)
         LOG_W("overlay", "icon rect unavailable; no icon is drawn");
-    apply_style();
+    apply_style(g->base_style);
+    ImGui::GetStyle() = g->base_style;
     {
         ImPlotStyle& ps = ImPlot::GetStyle();
         // AddColormap requires at least two colors (upstream assert); the line samples index 0.
         const ImVec4 mint_line[2] = {{0.384f, 0.898f, 0.737f, 1.0f}, {0.247f, 0.576f, 0.475f, 1.0f}};
         ps.Colormap = ImPlot::AddColormap("overlay", mint_line, 2);
-        ps.Colors[ImPlotCol_FrameBg] = {0.114f, 0.129f, 0.149f, 1.0f};
-        ps.Colors[ImPlotCol_PlotBg] = {0.090f, 0.102f, 0.118f, 1.0f};
-        ps.Colors[ImPlotCol_AxisBg] = {0.090f, 0.102f, 0.118f, 1.0f};
+        ps.Colors[ImPlotCol_FrameBg] = rgba(k_col_bg);
+        ps.Colors[ImPlotCol_PlotBg] = rgba(k_col_sidebar);
+        ps.Colors[ImPlotCol_AxisBg] = rgba(k_col_sidebar);
+        ps.Colors[ImPlotCol_AxisGrid] = rgba(k_col_edge, 0.6f);
+        ps.Colors[ImPlotCol_AxisText] = rgba(k_col_dim);
+        ps.Colors[ImPlotCol_PlotBorder] = rgba(k_col_edge);
         ps.PlotPadding = {0.0f, 0.0f};
         ps.PlotBorderSize = 0.0f;
+        ps.UseLocalTime = false;
     }
-    g->settings = {0.92f, 1.0f, true, true, true};
+    g->settings = user_settings_load();
     g->delta_time = 1.0f / 60.0f;
+    g->saved_at = -100.0;
 
     ImGui_ImplDX12_InitInfo init_info = {};
     init_info.Device = device;
@@ -330,7 +396,8 @@ static bool overlay_init(ID3D12CommandQueue* queue, DXGI_FORMAT rtv_format) {
     queue->AddRef();
     g->presenter_queue = queue;
     flag_set(&g->initialized, 1);
-    LOG_I("overlay", "shown (Insert toggles, Home opens the panel; dpi %lu)", (unsigned long)g->dpi);
+    LOG_I("overlay", "shown (%s HUD, %s settings; dpi %lu)", window_overlay_key_name(),
+          window_settings_key_name(), (unsigned long)g->dpi);
     return true;
 }
 
@@ -339,6 +406,14 @@ static void overlay_poll(u64 now_us) {
     if (!overlay_poll_due(now_us, g->last_poll_us, OVERLAY_POLL_INTERVAL_US))
         return;
     u64 dt = g->last_poll_us && now_us > g->last_poll_us ? now_us - g->last_poll_us : 0;
+    g->last_poll_us = now_us;
+    g->refresh_rate = window_refresh_rate();
+    if (HWND hwnd = window_main()) {
+        if (u32 dpi = GetDpiForWindow(hwnd))
+            g->dpi = dpi;
+    }
+    if (!g->active)
+        return;
     g->stream_prev = g->stream_cur;
     dstorage_overlay_stats(&g->stream_cur);
     g->stream_req_rate = overlay_rate_per_second(g->stream_cur.requests, g->stream_prev.requests, dt);
@@ -357,13 +432,6 @@ static void overlay_poll(u64 now_us) {
     if (GlobalMemoryStatusEx(&ms))
         g->sys_avail = ms.ullAvailPhys;
     g->video_ok = gpu_video_memory(&g->video);
-    HWND hwnd = window_main();
-    if (hwnd) {
-        u32 dpi = GetDpiForWindow(hwnd);
-        if (dpi)
-            g->dpi = dpi;
-    }
-    g->last_poll_us = now_us;
 }
 
 static void drain_events() {
@@ -431,159 +499,550 @@ static void overlay_icon_write_pixels() {
     g->icon_y = (int)r.y;
 }
 
-static void build_ui() {
+// ---------------------------------------------------------------------------------------------
+// Shared UI helpers. Everything here runs inside a frame: sizes are scaled by ui() and text
+// colors go through the palette so the HUD and the panel stay one visual language.
+
+static void help_tooltip(const char* text) {
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort) &&
+        ImGui::BeginTooltip()) {
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 22.0f);
+        ImGui::TextUnformatted(text);
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
+    }
+}
+
+static void section(const char* title) {
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Text, rgba(k_col_mint));
+    ImGui::SeparatorText(title);
+    ImGui::PopStyleColor();
+}
+
+// Right-aligns `text` on the current row. `y` (>= 0) re-applies a baseline offset, since SameLine
+// resets the cursor Y to the line top.
+static void same_line_right(const char* text, u32 color, f32 y = -1.0f) {
+    ImGui::SameLine();
+    f32 avail = ImGui::GetContentRegionAvail().x;
+    f32 tw = ImGui::CalcTextSize(text).x;
+    if (avail > tw)
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail - tw);
+    if (y >= 0.0f)
+        ImGui::SetCursorPosY(y);
+    ImGui::TextColored(rgba(color), "%s", text);
+}
+
+static void info_row(const char* label, const char* fmt, ...) {
+    char value[128];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(value, sizeof(value), fmt, args);
+    va_end(args);
+    ImGui::TextDisabled("%s", label);
+    same_line_right(value, k_col_text);
+}
+
+static void status_line(const char* text, u32 color) {
+    f32 h = ImGui::GetTextLineHeight();
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::GetWindowDrawList()->AddCircleFilled(
+        ImVec2(p.x + h * 0.35f, p.y + h * 0.52f), h * 0.20f, rgba32(color));
+    ImGui::Dummy(ImVec2(h * 0.75f, h));
+    ImGui::SameLine(0.0f, 0.0f);
+    ImGui::TextColored(rgba(color), "%s", text);
+}
+
+static bool row_check(const char* label, const char* help, bool* value, bool enabled = true) {
+    ImGui::BeginDisabled(!enabled);
+    bool changed = ImGui::Checkbox(label, value);
+    ImGui::EndDisabled();
+    help_tooltip(help);
+    ImGui::SameLine();
+    ImGui::TextDisabled("(?)");
+    help_tooltip(help);
+    return changed;
+}
+
+static void row_slider(const char* label, const char* help, float* value, float lo, float hi) {
+    ImGui::TextUnformatted(label);
+    help_tooltip(help);
+    char percent[16];
+    snprintf(percent, sizeof(percent), "%.0f%%", *value * 100.0);
+    same_line_right(percent, k_col_mint);
+    ImGui::PushID(label);
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::SliderFloat("##value", value, lo, hi, "", ImGuiSliderFlags_NoInput))
+        g_overlay.settings_dirty = true;
+    help_tooltip(help);
+    ImGui::PopID();
+}
+
+static void frame_graph(const char* id, f32 height, bool interactive) {
     OverlayState* g = &g_overlay;
-    const OverlaySettings& set = g->settings;
-    const ImVec4 mint = {0.384f, 0.898f, 0.737f, 1.0f};
+    f32 ys[OVERLAY_FRAME_RING - 1];
+    u32 n = overlay_frames_intervals_ms(&g->frames, ys, OVERLAY_FRAME_RING - 1);
+    if (n < 2) {
+        ImGui::TextDisabled("Collecting frame samples...");
+        return;
+    }
+    f32 avg_ms = 0.0f;
+    for (u32 i = 0; i < n; i++)
+        avg_ms += ys[i];
+    avg_ms /= (f32)n;
+    f32 ymax = avg_ms * 2.5f;
+    if (g->p95_ms * 1.25f > ymax)
+        ymax = g->p95_ms * 1.25f;
+    if (ymax < 8.0f)
+        ymax = 8.0f;
+    if (!interactive) {
+        if (ImPlot::BeginPlot(id, ImVec2(ImGui::GetContentRegionAvail().x, height),
+                              ImPlotFlags_CanvasOnly | ImPlotFlags_NoInputs)) {
+            ImPlot::SetupAxis(ImAxis_X1, nullptr, ImPlotAxisFlags_NoDecorations);
+            ImPlot::SetupAxis(ImAxis_Y1, nullptr, ImPlotAxisFlags_NoDecorations);
+            ImPlot::SetupAxesLimits(0, (double)(n - 1), 0, (double)ymax, ImPlotCond_Always);
+            ImPlot::PlotLine("ms", ys, (int)n);
+            ImPlot::EndPlot();
+        }
+        return;
+    }
+    ImPlotFlags flags = ImPlotFlags_NoLegend | ImPlotFlags_NoMenus | ImPlotFlags_NoBoxSelect |
+                        ImPlotFlags_NoMouseText | ImPlotFlags_NoTitle;
+    if (ImPlot::BeginPlot(id, ImVec2(-FLT_MIN, height), flags)) {
+        ImPlot::SetupAxis(ImAxis_X1, nullptr, ImPlotAxisFlags_NoDecorations);
+        ImPlot::SetupAxis(ImAxis_Y1, nullptr, ImPlotAxisFlags_Lock);
+        ImPlot::SetupAxesLimits(0, (double)(n - 1), 0, (double)ymax, ImPlotCond_Always);
+        ImPlot::SetupAxisFormat(ImAxis_Y1, "%.0f ms");
+        ImPlot::PlotLine("ms", ys, (int)n);
+        ImPlot::EndPlot();
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Performance HUD: a compact card in the top-left corner, mouse-transparent unless the panel is
+// open. Its layout follows the saved preferences; the panel edits the same record.
+
+static void build_hud() {
+    OverlayState* g = &g_overlay;
+    const UserSettings& set = g->settings;
     f32 fps = overlay_frames_fps(&g->frames, g->frames.last_us, 1000000);
     f32 avg_ms = fps > 0.0f ? 1000.0f / fps : 0.0f;
 
     ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-                             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize;
-    if (!g->panel)
-        flags |= ImGuiWindowFlags_NoInputs; // HUD only: the mouse stays the title's
+                             ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize |
+                             ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoFocusOnAppearing |
+                             ImGuiWindowFlags_NoNav;
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, set.opacity);
-    ImGui::SetNextWindowPos(ImVec2(12.0f, 12.0f), ImGuiCond_Always);
-    // Fixed width (scaled like the font, so FPS digits cannot make the HUD breathe) and the
-    // panel must fit smaller windows too: height capped at the back buffer minus a margin.
-    {
-        f32 dpi_scale = g->dpi ? (f32)g->dpi / 96.0f : 1.0f;
-        f32 w = 288.0f * dpi_scale * set.scale;
-        ImVec2 limit = ImGui::GetIO().DisplaySize;
-        f32 max_h = limit.y > 24.0f ? limit.y - 24.0f : limit.y;
-        if (w > limit.x - 24.0f && limit.x > 24.0f)
-            w = limit.x - 24.0f;
-        ImGui::SetNextWindowSizeConstraints(ImVec2(w, 0.0f), ImVec2(w, max_h));
-    }
-    if (ImGui::Begin("##overlay", nullptr, flags)) {
-        // One compact row: the icon (when the atlas has its rect), then FPS and frame time on
-        // a common baseline, vertically centered on the icon. SameLine resets the cursor Y to
-        // the line top, so each text item re-applies its centering offset from the line top.
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ui(12.0f), ui(10.0f)));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, ui(8.0f));
+    ImGui::SetNextWindowPos(ImVec2(ui(12.0f), ui(12.0f)), ImGuiCond_Always);
+    // Fixed width (scaled with the font, so FPS digits cannot make the HUD breathe); height is
+    // free but capped so a small window or large scale still keeps the HUD on screen.
+    ImVec2 limit = ImGui::GetIO().DisplaySize;
+    f32 w = ui(264.0f);
+    if (w > limit.x - ui(24.0f) && limit.x > ui(24.0f))
+        w = limit.x - ui(24.0f);
+    f32 max_h = limit.y > ui(24.0f) ? limit.y - ui(24.0f) : limit.y;
+    ImGui::SetNextWindowSizeConstraints(ImVec2(w, 0.0f), ImVec2(w, max_h));
+    if (ImGui::Begin("##hud", nullptr, flags)) {
         ImFontAtlasRect icon_r;
         bool have_icon = g->icon_rect_id != ImFontAtlasRectId_Invalid &&
                          ImGui::GetIO().Fonts->GetCustomRect(g->icon_rect_id, &icon_r);
         f32 line_y = ImGui::GetCursorPosY();
         f32 icon_h = 0.0f;
         if (have_icon) {
-            f32 dpi_scale = g->dpi ? (f32)g->dpi / 96.0f : 1.0f;
-            f32 icon_px = 26.0f * dpi_scale * set.scale;
+            f32 icon_px = ui(22.0f);
             icon_h = icon_px * (f32)OVERLAY_ICON_HEIGHT / (f32)OVERLAY_ICON_WIDTH;
             ImGui::Image(ImGui::GetIO().Fonts->TexRef, ImVec2(icon_px, icon_h), icon_r.uv0, icon_r.uv1);
-            ImGui::SameLine();
+            ImGui::SameLine(0.0f, ui(8.0f));
         }
-        if (g->font_semibold)
-            ImGui::PushFont(g->font_semibold);
-        if (icon_h > 0.0f) {
-            f32 dy = (icon_h - ImGui::GetTextLineHeight()) * 0.5f;
-            if (dy > 0.0f)
-                ImGui::SetCursorPosY(line_y + dy);
-        }
-        ImGui::TextColored(mint, "%.1f FPS", (double)fps);
-        if (g->font_semibold)
+        // FPS on the card: the value large and mint, its unit small and dim on the same baseline.
+        ImFont* big_font = g->font_semibold ? g->font_semibold : g->font_regular;
+        f32 big_base = ImGui::GetStyle().FontSizeBase * 1.55f;
+        if (big_font)
+            ImGui::PushFont(big_font, big_base);
+        f32 big_h = ImGui::GetFontSize();
+        f32 row_h = icon_h > big_h ? icon_h : big_h;
+        f32 big_y = line_y + (row_h - big_h) * 0.5f;
+        ImGui::SetCursorPosY(big_y);
+        ImGui::TextColored(rgba(k_col_mint), "%.1f", (double)fps);
+        if (big_font)
             ImGui::PopFont();
-        ImGui::SameLine();
-        if (icon_h > 0.0f) {
-            f32 dy = (icon_h - ImGui::GetTextLineHeight()) * 0.5f;
-            if (dy > 0.0f)
-                ImGui::SetCursorPosY(line_y + dy);
-        }
-        ImGui::TextDisabled("%.2f ms", (double)avg_ms);
+        f32 small_y = big_y + big_h - ImGui::GetFontSize();
+        char ms[32];
+        snprintf(ms, sizeof(ms), "%.2f ms", (double)avg_ms);
+        ImGui::SameLine(0.0f, ui(5.0f));
+        ImGui::SetCursorPosY(small_y);
+        ImGui::TextDisabled("native FPS");
+        same_line_right(ms, k_col_text, small_y);
 
         if (set.graph) {
-            f32 ys[OVERLAY_FRAME_RING - 1];
-            u32 n = overlay_frames_intervals_ms(&g->frames, ys, OVERLAY_FRAME_RING - 1);
-            if (n >= 2) {
-                f32 ymax = avg_ms * 2.0f > g->p95_ms * 1.25f ? avg_ms * 2.0f : g->p95_ms * 1.25f;
-                if (ymax < 8.0f)
-                    ymax = 8.0f;
-                ImGui::TextDisabled("frame ms");
-                if (ImPlot::BeginPlot("##frametime", ImVec2(ImGui::GetContentRegionAvail().x, 40.0f),
-                                      ImPlotFlags_CanvasOnly | ImPlotFlags_NoInputs)) {
-                    ImPlot::SetupAxis(ImAxis_X1, nullptr, ImPlotAxisFlags_NoDecorations);
-                    ImPlot::SetupAxis(ImAxis_Y1, nullptr, ImPlotAxisFlags_NoDecorations);
-                    ImPlot::SetupAxesLimits(0, (double)(n - 1), 0, (double)ymax, ImPlotCond_Always);
-                    ImPlot::PlotLine("ms", ys, (int)n);
-                    ImPlot::EndPlot();
-                }
-            }
+            ImGui::Spacing();
+            frame_graph("##hudgraph", ui(36.0f), false);
         }
         if (set.memory) {
-            ImGui::Text("RAM %.0f MiB", (double)g->ram_private / (double)MiB(1));
-            ImGui::SameLine();
+            info_row("Private memory", "%.0f MiB", (double)g->ram_private / MiB(1));
             if (g->video_ok)
-                ImGui::Text("VRAM %.0f / %.0f MiB", (double)g->video.local_usage / (double)MiB(1),
-                            (double)g->video.local_budget / (double)MiB(1));
-            else
-                ImGui::TextDisabled("VRAM n/a");
-            if (g->panel) {
-                ImGui::TextDisabled("working %.0f MiB · peak %.0f MiB",
-                                    (double)g->ram_working / (double)MiB(1),
-                                    (double)g->ram_peak / (double)MiB(1));
-                ImGui::TextDisabled("sys avail %.0f MiB", (double)g->sys_avail / (double)MiB(1));
-            }
+                info_row("VRAM", "%.0f / %.0f MiB", (double)g->video.local_usage / MiB(1),
+                         (double)g->video.local_budget / MiB(1));
         }
         if (set.streaming) {
-            ImGui::Text("stream %.0f req/s · %.1f MiB/s", (double)g->stream_req_rate,
-                        (double)g->stream_mib_rate);
-            if (g->panel) {
-                ImGui::TextDisabled("requests %llu · zlib %llu",
-                                    (unsigned long long)g->stream_cur.requests,
-                                    (unsigned long long)g->stream_cur.zlib);
-                ImGui::TextDisabled("bcpack %llu · pages %llu",
-                                    (unsigned long long)g->stream_cur.bcpack,
-                                    (unsigned long long)g->stream_cur.pages);
-            }
+            ImGui::TextDisabled("stream");
+            ImGui::SameLine(0.0f, ui(5.0f));
+            ImGui::Text("%.0f req/s", (double)g->stream_req_rate);
+            ImGui::SameLine(0.0f, ui(4.0f));
+            ImGui::TextDisabled("·");
+            ImGui::SameLine(0.0f, ui(4.0f));
+            ImGui::Text("%.1f MiB/s", (double)g->stream_mib_rate);
         }
-        if (g->panel) {
-            ImGui::Separator();
-            ImGui::TextDisabled("p50 %.1f ms · p95 %.1f ms · %llu presents", (double)g->p50_ms,
-                                (double)g->p95_ms, (unsigned long long)g->frames.total);
-            ImGui::TextDisabled("Frame generation: unsupported");
-            ImGui::TextDisabled("Opacity");
-            ImGui::SliderFloat("##opacity", &g->settings.opacity, 0.35f, 1.0f, "%.2f");
-            ImGui::TextDisabled("Scale");
-            ImGui::SliderFloat("##scale", &g->settings.scale, 0.8f, 1.6f, "%.2f");
-            ImGui::Checkbox("Frametime graph", &g->settings.graph);
-            ImGui::Checkbox("Memory", &g->settings.memory);
-            ImGui::Checkbox("Streaming", &g->settings.streaming);
-            // Fullscreen is the window procedure's job (F11): post the same key message instead
-            // of calling window APIs from the present thread (a synchronous cross-thread
-            // SendMessage from under the presenter lock is exactly what the threading model avoids).
-            if (ImGui::Button("Toggle fullscreen (F11)")) {
-                HWND hwnd = window_main();
-                if (hwnd)
-                    PostMessageW(hwnd, WM_KEYDOWN, VK_F11, 0);
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Hide overlay")) {
-                flag_set(&g->panel, 0);
-                flag_set(&g->active, 0);
-                g->release_buttons = true;
-            }
-            ImGui::TextDisabled("Insert hide · Home panel");
-        }
+        // Signpost the panel's key while the HUD is up; the HUD holds no mouse interaction.
+        ImGui::TextDisabled("%s settings", window_settings_key_name());
     }
     ImGui::End();
-    ImGui::PopStyleVar();
+    ImGui::PopStyleVar(3);
 }
 
-bool overlay_active() {
-    return g_overlay.active != 0 && g_overlay.failed == 0;
-}
+// ---------------------------------------------------------------------------------------------
+// Settings panel: sidebar of categories, a scrollable page per category and a footer that
+// reports the save state and the active hotkeys.
 
-bool overlay_panel_open() {
-    return g_overlay.panel != 0 && g_overlay.initialized != 0 && g_overlay.failed == 0;
-}
+enum PanelCategory { Graphics, Display, Performance, Compatibility, Diagnostics, Shortcuts, CategoryCount };
+static const char* const k_categories[CategoryCount] = {
+    "Graphics", "Display", "Performance", "Compatibility", "Diagnostics", "Shortcuts",
+};
 
-// Showing the overlay starts telemetry from empty: no interval may span the hidden period, and
-// the first poll is immediate. Present thread only (the sole writer of active/panel).
-static void overlay_show() {
+// Showing the performance HUD starts telemetry from empty: no interval may span the hidden
+// period, and the first poll is immediate. Present thread only (the sole writer of these fields).
+static void hud_show() {
     OverlayState* g = &g_overlay;
     overlay_frames_init(&g->frames);
     g->last_draw_us = 0;
     g->last_poll_us = 0;
     g->delta_time = 1.0f / 60.0f;
     flag_set(&g->active, 1);
+}
+static void hud_hide() {
+    flag_set(&g_overlay.active, 0);
+}
+static void save_edits() {
+    OverlayState* g = &g_overlay;
+    if (!g->settings_dirty)
+        return;
+    g->settings_dirty = false;
+    g->save_failed = !user_settings_save(g->settings);
+    if (g->save_failed)
+        LOG_W("overlay", "could not save settings");
+    else
+        g->saved_at = ImGui::GetTime();
+}
+
+static void panel_close() {
+    OverlayState* g = &g_overlay;
+    save_edits();
+    flag_set(&g->panel, 0);
+    g->release_buttons = true;
+}
+
+static void nav_item(const char* label, int index, f32 width, f32 height) {
+    OverlayState* g = &g_overlay;
+    ImGui::PushID(index);
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::InvisibleButton("##nav", ImVec2(width, height));
+    bool hovered = ImGui::IsItemHovered();
+    bool selected = g->category == index;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (selected)
+        dl->AddRectFilled(p, ImVec2(p.x + width, p.y + height), rgba32(k_col_mint, 0.13f), ui(6.0f));
+    else if (hovered)
+        dl->AddRectFilled(p, ImVec2(p.x + width, p.y + height), rgba32(0xffffff, 0.05f), ui(6.0f));
+    if (selected)
+        dl->AddRectFilled(ImVec2(p.x, p.y + ui(7.0f)), ImVec2(p.x + ui(2.0f), p.y + height - ui(7.0f)),
+                          rgba32(k_col_mint), ui(1.0f));
+    f32 ty = p.y + (height - ImGui::GetTextLineHeight()) * 0.5f;
+    dl->AddText(ImVec2(p.x + ui(12.0f), ty),
+                selected ? rgba32(k_col_mint) : rgba32(hovered ? k_col_text : k_col_dim), label);
+    if (ImGui::IsItemClicked())
+        g->category = index;
+    ImGui::PopID();
+}
+
+static void build_page(int category) {
+    OverlayState& g = g_overlay;
+    UserSettings& set = g.settings;
+    const GpuOptions& options = gpu_options();
+    switch (category) {
+    case Graphics: {
+        const bool ready = streamline_dlss_ready();
+        bool dlss = ready && streamline_dlss_enabled();
+        section("Upscaling");
+        status_line(ready ? "NVIDIA DLSS available" : "FidelityFX only", ready ? k_col_mint : k_col_dim);
+        if (row_check("NVIDIA DLSS Super Resolution",
+                      "Reconstruct higher resolution images from fewer pixels. Turn off to use FidelityFX.",
+                      &dlss, ready)) {
+            streamline_set_dlss_enabled(dlss);
+            set.dlss = dlss;
+            g.settings_dirty = true;
+        }
+        if (!ready) {
+            ImGui::TextWrapped("Requires a supported GeForce RTX GPU and signed Streamline runtime. "
+                               "An explicit FSR launch also disables Streamline.");
+        } else {
+            ImGui::TextWrapped("Quality is preferred when the game's render size allows it. "
+                               "Incompatible upscales fall back to FidelityFX.");
+            if (dlss != set.dlss)
+                ImGui::TextWrapped("This launch overrides the saved upscaler.");
+        }
+        section("Pipeline preparation");
+        bool warm = !set.no_warm_pipelines;
+        if (row_check("Prepare pipelines before launch",
+                      "Use recorded pipelines during startup to reduce first-use delays in game.", &warm)) {
+            set.no_warm_pipelines = !warm;
+            g.settings_dirty = true;
+        }
+        ImGui::TextWrapped("Applies at next launch. Startup flags take precedence.");
+        break;
+    }
+    case Display: {
+        section("Window");
+        bool fullscreen = window_is_fullscreen();
+        if (row_check("Borderless fullscreen", "Use the entire monitor. F11 toggles only this session.",
+                      &fullscreen)) {
+            window_set_fullscreen(fullscreen);
+            set.fullscreen = fullscreen;
+            g.settings_dirty = true;
+        }
+        u32 width, height;
+        window_client_size(&width, &height);
+        info_row("Window size", "%u x %u", width, height);
+        info_row("Monitor refresh", "%u Hz", g.refresh_rate);
+        section("Interface");
+        row_slider("Interface scale", "Scale the menu and HUD relative to Windows display scaling.",
+                   &set.scale, 0.8f, 1.6f);
+        row_slider("HUD opacity", "Change HUD transparency without dimming the menu.",
+                   &set.opacity, 0.35f, 1.0f);
+        break;
+    }
+    case Performance: {
+        section("Performance overlay");
+        bool visible = g.active != 0;
+        if (row_check("Show HUD", "Toggle for this session. Set startup visibility in the launcher.", &visible))
+            visible ? hud_show() : hud_hide();
+        g.settings_dirty |= row_check("Frame time graph", "Show intervals between native presents.", &set.graph);
+        g.settings_dirty |= row_check("Memory usage", "Show private bytes and video memory usage and budget.",
+                                      &set.memory);
+        g.settings_dirty |= row_check("Streaming", "Show DirectStorage requests and throughput.", &set.streaming);
+        if (g.active) {
+            section("Frame time");
+            frame_graph("##timings", ui(100), true);
+            info_row("Median", "%.2f ms", (double)g.p50_ms);
+            info_row("95th percentile", "%.2f ms", (double)g.p95_ms);
+            info_row("Native presents", "%llu", g.frames.total);
+            if (set.memory) {
+                section("Memory");
+                info_row("Working set", "%.0f MiB", (double)g.ram_working / MiB(1));
+                info_row("Peak working set", "%.0f MiB", (double)g.ram_peak / MiB(1));
+                info_row("System available", "%.0f MiB", (double)g.sys_avail / MiB(1));
+            }
+            if (set.streaming) {
+                section("DirectStorage");
+                info_row("Requests", "%llu", g.stream_cur.requests);
+                info_row("Zlib blocks", "%llu", g.stream_cur.zlib);
+                info_row("BCPack blocks", "%llu", g.stream_cur.bcpack);
+                info_row("Tiled pages", "%llu", g.stream_cur.pages);
+            }
+        } else {
+            ImGui::TextWrapped("Frame sampling is paused while the HUD is hidden.");
+        }
+        break;
+    }
+    case Compatibility:
+        section("GPU synchronization");
+        g.settings_dirty |= row_check("Serialize GPU submissions",
+                                      "Wait for each submission to finish before continuing. This can be very slow.",
+                                      &set.gpu_serialize);
+        ImGui::TextWrapped("Use only to investigate timing issues. Changes apply at next launch.");
+        section("Current session");
+        info_row("Renderer", "%s", options.warp ? "WARP" : "Hardware");
+        info_row("Submission mode", "%s", options.serialize ? "Serialized" : "Normal");
+        break;
+    case Diagnostics:
+        section("Next launch");
+        g.settings_dirty |= row_check("D3D12 debug layer", "Validate graphics API calls. Also enables DRED.",
+                                      &set.gpu_debug);
+        g.settings_dirty |= row_check("Device removal reports", "Collect DRED breadcrumbs and GPU page faults.",
+                                      &set.gpu_dred);
+        g.settings_dirty |= row_check("Log frame statistics", "Log present rates and frame intervals each second.",
+                                      &set.frame_stats);
+        ImGui::TextWrapped("Debugging can slow rendering. Explicit launch flags take precedence.");
+        section("Current session");
+        info_row("Debug layer requested", "%s", options.debug_layer ? "On" : "Off");
+        info_row("DRED requested", "%s", options.dred || options.debug_layer ? "On" : "Off");
+        info_row("Frame logging", "%s", options.frame_stats ? "On" : "Off");
+        break;
+    case Shortcuts:
+        section("In-game shortcuts");
+        info_row("Performance HUD", "%s", window_overlay_key_name());
+        info_row("Settings", "%s", window_settings_key_name());
+        info_row("Fullscreen", "F11 / Alt+Enter");
+        info_row("Debugger capture", "F12");
+        info_row("Frame dump (when enabled)", "F9");
+        ImGui::Spacing();
+        ImGui::TextWrapped("Change the HUD and settings keys in launcher Settings. New bindings apply "
+                           "the next time you launch a game.");
+        break;
+    }
+}
+
+static void build_panel() {
+    OverlayState* g = &g_overlay;
+    ImGuiIO& io = ImGui::GetIO();
+    f32 pad = ui(14.0f);
+    f32 header_h = ui(48.0f);
+    f32 footer_h = ui(28.0f);
+    f32 margin = ui(12.0f);
+    f32 w = ui(600.0f);
+    f32 h = ui(460.0f);
+    // Fit small windows and large scales: never larger than the back buffer less a margin.
+    if (w > io.DisplaySize.x - margin * 2.0f)
+        w = io.DisplaySize.x - margin * 2.0f;
+    if (h > io.DisplaySize.y - margin * 2.0f)
+        h = io.DisplaySize.y - margin * 2.0f;
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - w - margin, margin), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(w, h), ImGuiCond_Always);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, ui(10.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+    ImGui::Begin("##settings", nullptr,
+                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize |
+                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoScrollbar |
+                     ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoCollapse |
+                     ImGuiWindowFlags_NoNav);
+    ImVec2 wp = ImGui::GetWindowPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(wp, ImVec2(wp.x + w, wp.y + header_h), rgba32(k_col_header), ui(10.0f),
+                      ImDrawFlags_RoundCornersTop);
+    dl->AddLine(ImVec2(wp.x, wp.y + header_h), ImVec2(wp.x + w, wp.y + header_h), rgba32(k_col_edge));
+
+    // Header: icon, product name + "settings", close button (the same as toggling the key).
+    f32 tx = wp.x + pad;
+    ImFontAtlasRect ir;
+    if (g->icon_rect_id != ImFontAtlasRectId_Invalid && io.Fonts->GetCustomRect(g->icon_rect_id, &ir)) {
+        f32 ip = ui(20.0f);
+        f32 ih = ip * (f32)OVERLAY_ICON_HEIGHT / (f32)OVERLAY_ICON_WIDTH;
+        ImGui::SetCursorScreenPos(ImVec2(tx, wp.y + (header_h - ih) * 0.5f));
+        ImGui::Image(io.Fonts->TexRef, ImVec2(ip, ih), ir.uv0, ir.uv1);
+        tx += ip + ui(9.0f);
+    }
+    {
+        ImFont* semibold = g->font_semibold ? g->font_semibold : g->font_regular;
+        f32 base = ImGui::GetStyle().FontSizeBase * (14.0f / OVERLAY_FONT_BASE_PX);
+        if (semibold)
+            ImGui::PushFont(semibold, base);
+        f32 th = ImGui::GetFontSize();
+        ImGui::SetCursorScreenPos(ImVec2(tx, wp.y + (header_h - th) * 0.5f));
+        ImGui::TextUnformatted("SludgeMu");
+        if (semibold)
+            ImGui::PopFont();
+        ImGui::SameLine(0.0f, ui(7.0f));
+        ImGui::SetCursorPosY((header_h - ImGui::GetFontSize()) * 0.5f);
+        ImGui::TextDisabled("settings");
+    }
+    {
+        f32 btn = ui(26.0f);
+        ImVec2 bp(wp.x + w - pad - btn, wp.y + (header_h - btn) * 0.5f);
+        ImGui::SetCursorScreenPos(bp);
+        if (ImGui::InvisibleButton("##close", ImVec2(btn, btn)))
+            panel_close();
+        bool hov = ImGui::IsItemHovered();
+        if (hov)
+            dl->AddRectFilled(bp, ImVec2(bp.x + btn, bp.y + btn), rgba32(0xffffff, 0.07f), ui(6.0f));
+        // A drawn cross rather than a glyph keeps the button crisp at every scale.
+        f32 r = ui(4.0f);
+        ImVec2 c(bp.x + btn * 0.5f, bp.y + btn * 0.5f);
+        ImU32 xc = rgba32(hov ? k_col_text : k_col_dim);
+        dl->AddLine(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), xc, ui(1.5f));
+        dl->AddLine(ImVec2(c.x - r, c.y + r), ImVec2(c.x + r, c.y - r), xc, ui(1.5f));
+    }
+
+    // Sidebar + content region.
+    f32 sw = ui(152.0f);
+    f32 body_y = wp.y + header_h;
+    f32 body_h = h - header_h - footer_h;
+    if (body_h < ui(40.0f))
+        body_h = ui(40.0f);
+    dl->AddRectFilled(ImVec2(wp.x, body_y), ImVec2(wp.x + sw, body_y + body_h), rgba32(k_col_sidebar));
+    dl->AddLine(ImVec2(wp.x + sw, body_y), ImVec2(wp.x + sw, body_y + body_h), rgba32(k_col_edge));
+    {
+        ImGui::SetCursorScreenPos(ImVec2(wp.x + ui(8), body_y + ui(10)));
+        ImGui::BeginChild("##categories", ImVec2(sw - ui(16), body_h - ui(16)));
+        for (int i = 0; i < CategoryCount; ++i)
+            nav_item(k_categories[i], i, ImGui::GetContentRegionAvail().x, ui(32));
+        ImGui::EndChild();
+    }
+    f32 pad_x = ui(16.0f);
+    f32 cx = wp.x + sw + pad_x;
+    f32 cy = body_y + ui(12.0f);
+    f32 cw = w - sw - pad_x * 2.0f;
+    f32 ch = body_h - ui(16.0f);
+    ImGui::SetCursorScreenPos(ImVec2(cx, cy));
+    ImGui::BeginChild("##page", ImVec2(cw, ch), ImGuiChildFlags_AlwaysUseWindowPadding,
+                      ImGuiWindowFlags_None);
+    if (g->category != g->last_category) {
+        ImGui::SetScrollY(0.0f);
+        g->last_category = g->category;
+    }
+    build_page(g->category);
+    ImGui::EndChild();
+
+    // Footer: save state on the left, active hotkeys on the right.
+    f32 fy = wp.y + h - footer_h;
+    dl->AddLine(ImVec2(wp.x, fy), ImVec2(wp.x + w, fy), rgba32(k_col_edge));
+    f32 ty = fy + (footer_h - ImGui::GetTextLineHeight()) * 0.5f;
+    ImGui::SetCursorScreenPos(ImVec2(wp.x + pad, ty));
+    if (g->save_failed)
+        ImGui::TextColored(rgba(k_col_amber), "Could not save settings");
+    else if (io.DisplaySize.x > 0.0f && ImGui::GetTime() - g->saved_at < 2.0)
+        ImGui::TextColored(rgba(k_col_mint), "Saved");
+    else
+        ImGui::TextDisabled("Settings save automatically");
+    {
+        char hint[128];
+        snprintf(hint, sizeof(hint), "%s HUD  ·  %s settings", window_overlay_key_name(),
+                 window_settings_key_name());
+        f32 tw = ImGui::CalcTextSize(hint).x;
+        f32 hx = wp.x + w - pad - tw;
+        if (hx > wp.x + pad + ui(180.0f)) {
+            ImGui::SetCursorScreenPos(ImVec2(hx, ty));
+            ImGui::TextDisabled("%s", hint);
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(3);
+
+    // Commit slider edits on release, not every frame of the drag.
+    if (!ImGui::IsAnyItemActive())
+        save_edits();
+}
+
+static void build_ui() {
+    OverlayState* g = &g_overlay;
+    if (g->active)
+        build_hud();
+    if (g->panel)
+        build_panel();
+}
+
+bool overlay_active() {
+    return (g_overlay.active != 0 || g_overlay.panel != 0) && g_overlay.failed == 0;
+}
+
+void overlay_presented(u64 now_us) {
+    if (g_overlay.active)
+        overlay_frames_record(&g_overlay.frames, now_us);
+}
+
+bool overlay_panel_open() {
+    return g_overlay.panel != 0 && g_overlay.initialized != 0 && g_overlay.failed == 0;
 }
 
 void overlay_second_queue_seen() {
@@ -607,31 +1066,28 @@ void overlay_poll_toggles() {
         g->env_checked = 1;
         const char* env = getenv("SLUDGE_OVERLAY");
         if (env && env[0] && env[0] != '0') {
-            overlay_show();
+            hud_show();
             LOG_I("overlay", "SLUDGE_OVERLAY enabled");
         }
     }
+    // Each hotkey toggles its own surface only: hiding the HUD never closes the panel and
+    // closing the panel never hides the HUD.
     if (window_take_overlay_toggle()) {
         if (g->active) {
-            flag_set(&g->panel, 0);
-            flag_set(&g->active, 0);
-            g->release_buttons = true;
-            LOG_I("overlay", "hidden");
+            hud_hide();
+            LOG_I("overlay", "HUD hidden");
         } else {
-            overlay_show();
-            LOG_I("overlay", "shown");
+            hud_show();
+            LOG_I("overlay", "HUD shown");
         }
     }
     if (window_take_overlay_panel_toggle()) {
         if (g->panel) {
-            flag_set(&g->panel, 0);
-            g->release_buttons = true;
-            LOG_I("overlay", "panel closed");
+            panel_close();
+            LOG_I("overlay", "settings closed");
         } else {
-            if (!g->active)
-                overlay_show();
             flag_set(&g->panel, 1);
-            LOG_I("overlay", "panel open");
+            LOG_I("overlay", "settings open");
         }
     }
 }
@@ -676,8 +1132,6 @@ bool overlay_draw(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, DX
     if (g->failed)
         return false;
     if (!g->initialized) {
-        if (g->failed)
-            return false;
         if (!overlay_init(queue, rtv_format)) {
             flag_set(&g->failed, 1);
             flag_set(&g->active, 0);
@@ -690,16 +1144,15 @@ bool overlay_draw(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, DX
         LOG_W_ONCE("overlay", "present on a second queue; overlay draw skipped for it");
         return false;
     }
-    // Stamp successful presents only (the caller submits this list), and keep DeltaTime here:
-    // nothing timestamp-shaped runs while the overlay is hidden.
-    overlay_frames_record(&g->frames, now_us);
+    // ImGui time advances for either surface. Only completed presents feed the HUD.
     if (g->last_draw_us && now_us > g->last_draw_us) {
         f32 dt = (f32)(now_us - g->last_draw_us) / 1000000.0f;
         g->delta_time = dt < 0.001f ? 0.001f : dt > 0.25f ? 0.25f : dt;
     }
     g->last_draw_us = now_us;
     overlay_poll(now_us);
-    drain_events();
+    if (g->panel || g->release_buttons)
+        drain_events();
     if (g->panel) {
         // Release-outside: without capture, an up outside the window is never delivered.
         // While the panel (interactive mode) is open, reconcile ImGui's tracked buttons
@@ -715,9 +1168,18 @@ bool overlay_draw(ID3D12GraphicsCommandList* list, ID3D12CommandQueue* queue, DX
     io.DisplaySize = {(f32)width, (f32)height};
     io.DisplayFramebufferScale = {1.0f, 1.0f};
     io.DeltaTime = g->delta_time;
+    // Scale metrics from their original values, never from a previous rounded size.
     f32 dpi_scale = g->dpi ? (f32)g->dpi / 96.0f : 1.0f;
-    ImGui::GetStyle().FontScaleMain = OVERLAY_FONT_BASE_PX * dpi_scale * g->settings.scale /
-                                      OVERLAY_FONT_PIXELS;
+    // Keep both columns usable even in a small window at high Windows DPI.
+    f32 scale = fminf(dpi_scale * g->settings.scale, fminf(width / 480.0f, height / 240.0f));
+    // Moving the slider under the pointer during a scale drag changes the value again.
+    if (g->ui_scale != scale && (!g->settings_dirty || !g->ui_scale)) {
+        g->ui_scale = scale;
+        ImGuiStyle& style = ImGui::GetStyle();
+        style = g->base_style;
+        style.ScaleAllSizes(g->ui_scale);
+        style.FontScaleMain = OVERLAY_FONT_BASE_PX * g->ui_scale / OVERLAY_FONT_PIXELS;
+    }
     // The prebuilt atlas uploads during the first RenderDrawData, on the isolated upload queue
     // (see the file header); steady-state draws add no submission of their own.
     ImGui_ImplDX12_NewFrame();

@@ -1,9 +1,9 @@
-# In-game overlay
+# In-game settings and performance overlay
 
-An optional HUD drawn over the game by the emulator itself. It is off by default and does
-nothing until you turn it on.
+The settings menu and the performance HUD open independently. Closing either leaves the
+other as it was. Both start hidden unless the HUD is enabled at launch.
 
-## Turning it on
+## Shortcuts
 
 | Input | Effect |
 |---|---|
@@ -13,21 +13,32 @@ nothing until you turn it on.
 | `F11` / `Alt+Enter` | fullscreen (existing window behaviour) |
 | `F12` | debugger frame capture (existing behaviour) |
 
-In HUD mode the mouse stays entirely the game's. With the panel open, mouse clicks go to the
-panel instead of the game; keyboard input still goes to the game.
+Change the two menu and HUD shortcuts in launcher Settings. For direct launches, set
+`SLUDGE_OVERLAY_KEY` and `SLUDGE_SETTINGS_KEY` to different keys from `Insert`, `Home`
+and `F2` through `F8`. Invalid or conflicting bindings restore the default pair.
+
+The HUD never takes the mouse. With settings open, mouse clicks go to the menu instead
+of the game; other keyboard input still goes to the game.
 
 ## What's on it
 
-- The sludgemu icon, FPS and average frame time, from the game's presents
+- Native FPS and average frame time from the game's presents
 - A frametime graph
 - RAM (this process) and VRAM usage/budget
 - Streaming rate (DirectStorage requests and data per second)
 
-Frame generation is shown as not available: the emulator's upscalers (FSR/DLSS) do not
-generate frames, so there is no generated-FPS number to display.
+Super Resolution does not generate frames. There is no generated FPS counter.
 
-The panel (`Home`) also has: opacity, UI scale, which sections to show, and buttons for
-fullscreen and hiding the overlay. Settings apply immediately and are not saved between runs.
+## Saved preferences
+
+Settings are saved in `%LOCALAPPDATA%\sludgemu\settings.ini`, shared across titles.
+Fullscreen, HUD appearance and visibility of individual metrics change immediately.
+With [Streamline](USAGE.md#dlss) available, you can switch between DLSS Super Resolution
+and FidelityFX without restarting. An explicit `--upscaler=fsr` launch skips Streamline,
+so switch the launcher profile back to automatic to enable DLSS.
+
+Pipeline warm-up, GPU diagnostics and frame logging take effect at the next launch.
+Explicit launch flags take precedence without rewriting the saved preferences.
 
 ## Files it needs
 
