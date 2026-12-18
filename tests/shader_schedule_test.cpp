@@ -12,15 +12,23 @@ static void test_schedule_for_machine() {
     // Three quarters of the logical processors, 2 to SHADER_MAX_WORKERS.
     ShaderSchedule s = shader_schedule_for(20, GiB(32));
     CHECK(s.workers == 15);
+    CHECK(s.background == 4); // the 20 processors less 15 workers less one for the title
     CHECK(s.compile_budget == GiB(2));
     CHECK(shader_schedule_for(8, GiB(16)).workers == 6);
+    CHECK(shader_schedule_for(8, GiB(16)).background == 1);
     CHECK(shader_schedule_for(64, GiB(16)).workers == SHADER_MAX_WORKERS);
+    CHECK(shader_schedule_for(64, GiB(16)).background == SHADER_MAX_WORKERS - 2);
+    CHECK(shader_schedule_for(2, GiB(8)).background == 1);
     // Few or unknown processors: still two workers (unknown counts as four).
     for (u32 n = 0; n <= 3; n++)
         CHECK(shader_schedule_for(n, GiB(8)).workers == (n == 0 ? 3u : 2u));
     for (u32 n = 0; n <= 128; n++) {
         s = shader_schedule_for(n, GiB(16));
         CHECK(s.workers >= 2 && s.workers <= SHADER_MAX_WORKERS);
+        CHECK(s.background >= 1);
+        CHECK(s.background + 2 <= (s.workers < 4 ? 4 : s.workers));
+        if (n > s.workers + 1)
+            CHECK(s.background + s.workers < n);
     }
     // The budget has a floor (memory unknown or a small machine) and a ceiling.
     CHECK(shader_schedule_for(8, 0).compile_budget == MiB(512));

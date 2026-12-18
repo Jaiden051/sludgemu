@@ -116,14 +116,12 @@ struct PipelineVariant {
     u32 builder;        // the background job building it ahead (gpu_job_worker), or 0
     ID3D12PipelineState* desktop;
     ID3D12RootSignature* signature; // the desktop signature it was made with (owned by the signature)
-    // A wait for it reached its deadline: draws skip it until it's made.
-    volatile bool wait_ran_out;
     // Deferred dispatches wait for it (counted once in shader_hold_begin): its end wakes the queues.
     volatile long held;
     u64 hold_rank; // when the hold began (a running count from 1, set after `held`): older holds go first
     // A job took on building it (the first of those queued for it; see variant_job).
     volatile long build_claimed;
-    // A deferred dispatch at the front of a queue, or a screen pass's draw, waits for it
+    // A deferred dispatch at the front of a queue, or a draw past its budget, waits for it
     // (console_pipeline_front).
     volatile long front;
     // Counted once in shader_urgent_pso_begin() while compiling for a held/front queue stall.

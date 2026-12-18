@@ -5,17 +5,14 @@
 // pipelines also depend on the formats drawn to, which console pipelines leave to the bound
 // targets: they are made on a worker thread when a draw first uses a set of formats, and the draw
 // waits for them (and for the programs). A console never skips a draw, and one pass of a multi-pass
-// effect left out looks broken where a late frame only looks late. Waits for draws are bounded, though
-// (by the budget in gpu/shader_schedule.h: titles take a long stall for a hang); a draw whose pipeline
-// isn't made by the end of its wait is skipped, and the pipeline made urgently, for the next frames.
-// Dispatches wait until their pipeline is made: GPU work reading what a skipped one didn't write hangs
-// or faults the GPU.
+// effect left out looks broken where a late frame only looks late. The draw budget determines when a
+// delayed variant gets queue-front priority, not whether the draw is recorded.
 //
 // So that draws seldom wait, the formats each pipeline was drawn with are remembered, in memory and in
 // the shader cache's record log, by the pipeline's identity (its programs and fixed-function state).
 // A pipeline created with an identity drawn with before, in this run or an earlier one, gets those
 // desktop pipelines made in the background once its programs are built; compute pipelines, which have
-// one desktop pipeline, always get it made then. A pipeline equal to one still alive (created again, or
+// one desktop pipeline, can also be built ahead. A pipeline equal to one still alive (created again, or
 // derived without changes) uses that one's desktop pipelines.
 //
 // (The formats aren't predicted from the console pipeline itself: its packet holds them only in
@@ -23,10 +20,7 @@
 // formats), and titles create tens of thousands of pipelines they never draw with; desktop pipelines
 // for all of them would cost minutes of driver compilation and gigabytes of memory.)
 //
-// Desktop pipelines themselves aren't kept on disk here: drivers keep compiled pipelines in disk
-// caches of their own, keyed by the same inputs, so remaking one drawn in an earlier run is quick. A
-// pipeline library (ID3D12PipelineLibrary) would duplicate that as one blob, written whole and thrown
-// away whenever the driver changes. What it takes to make each desktop pipeline again without the title
+// The pipeline store keeps driver blobs. What it takes to remake them without the title
 // (a compute pipeline's program and desktop root signature; a graphics pipeline's recipe: programs,
 // fixed-function state, formats drawn to, desktop root signature) goes to the pipeline book, with the
 // time the driver took over it: with a cold driver cache they are made before the title starts
@@ -47,7 +41,6 @@
 #include "gpu/pipeline_admission.h"
 #include "gpu/pipeline_book.h"
 #include "gpu/pipeline_store.h"
-#include "gpu/presenter.h"
 #include "gpu/shader_cache.h"
 #include "gpu/shader_programs.h"
 #include "gpu/shader_schedule.h"
@@ -1520,7 +1513,7 @@ static bool compile_compute_isolated(ConsolePipelineState* pso, u64 key, ID3DBlo
 
 // Makes the desktop pipeline of an added variant with `signature`, admitted by memory
 // (gpu/pipeline_admission.h). The driver's refusals for want of memory are tried again a few times, the
-// variant still building meanwhile (draws waiting on it keep their budget); a lost device is final.
+// variant still building meanwhile; a lost device is final.
 static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineVariant* v,
                                             ID3D12RootSignature* signature, ID3DBlob* serialized,
                                             bool urgent) {
@@ -1872,13 +1865,10 @@ static DWORD WINAPI cold_worker_main(void*) {
 static void cold_compile_init() {
     if (g_cold.started)
         return;
-    // As many as the shader workers, for the same reasons (gpu/shader_schedule.cpp), all but two of them
-    // for background builds too: a title creates hundreds of pipelines while it loads, and what isn't made
-    // by the time it draws with them stalls it. Memory limits how many compile at once (admission).
-    u32 threads = shader_programs_schedule().workers;
-    if (threads < 4)
-        threads = 4;
-    g_cold.max_ahead = threads - 2;
+    // Limit only the speculative lane; memory admission still applies independently.
+    ShaderSchedule schedule = shader_programs_schedule();
+    u32 threads = schedule.workers < 4 ? 4 : schedule.workers;
+    g_cold.max_ahead = schedule.background;
     u32 made = 0;
     for (u32 i = 0; i < threads; i++) {
         DWORD tid = 0;
@@ -2045,8 +2035,7 @@ static void variant_job(void* context) {
 // urgent lane behind the longest compiles, with every worker busy compiling or waiting for memory to start
 // a compile, for longer than that. So the variant at a queue's front gets a compile of its own on a thread
 // pool thread, unless a job took it on already, and goes before every other compile (rank 0 in
-// gpu/pipeline_admission.h). So does a screen pass's, which a recording thread stands still for
-// (wait_screen_pass).
+// gpu/pipeline_admission.h). So does a draw still waiting after its ordinary priority budget runs out.
 
 static void CALLBACK front_build(PTP_CALLBACK_INSTANCE, void* context) {
     VariantJob* job = (VariantJob*)context;
@@ -2077,17 +2066,18 @@ void console_pipeline_front(ConsolePipelineState* pso, PipelineVariant* v) {
     }
 }
 
-// Waits until the variant is made or `deadline_us` passes; false if it isn't made by then.
-static bool wait_variant(PipelineVariant* v, u64 deadline_us) {
+// Promote once after the ordinary wait budget. A racing completion is safe: console_pipeline_front
+// rechecks the state and the build claim, and WaitOnAddress checks the observed state before sleeping.
+static void wait_variant(ConsolePipelineState* pso, PipelineVariant* v, u64 deadline_us) {
     for (;;) {
         u32 state = v->state;
         if (state != VARIANT_BUILDING)
-            return true;
+            return;
         u32 ms = shader_wait_ms_left(deadline_us);
         if (!ms) {
-            if (deadline_us)
-                v->wait_ran_out = true;
-            return false;
+            console_pipeline_front(pso, v);
+            deadline_us = SHADER_WAIT_NO_DEADLINE;
+            continue;
         }
         WaitOnAddress(&v->state, &state, sizeof(state), ms);
     }
@@ -2135,41 +2125,24 @@ static void report_wait(const ConsolePipelineState* pso, u64 waited_us) {
     }
 }
 
-// Draws skipped while their pipeline is made are logged once per pipeline, apart from failures.
-static void report_late(ConsolePipelineState* pso, u64 waited_us) {
-    if (pso->late_reported || InterlockedExchange(&pso->late_reported, 1))
-        return;
-    const ShaderProgram* a = pso->programs[0];
-    const ShaderProgram* b = pso->programs[1];
-    LOG_I("d3d12",
-          "%s with pipeline %p (programs %016llx %016llx) skipped while it is made (waited %llu ms; "
-          "waits for shaders are budgeted)",
-          pso->compute ? "dispatches" : "draws", (void*)pso, a ? (unsigned long long)a->key : 0ull,
-          b ? (unsigned long long)b->key : 0ull, (unsigned long long)(waited_us / 1000));
-}
-
-// One wait per draw, for its programs and variant together, begun only when something must be waited
-// for: what failed, or is known to take long (a wait for it ran out before), draws no budget.
+// Start accounting only when the recording thread actually has to wait.
 static void begin_wait(ShaderWait* wait, bool* begun, bool dispatch) {
     if (!*begun)
         shader_wait_begin(wait, dispatch);
     *begun = true;
 }
 
-// Waits for the programs, within the wait. Both are asked for before waiting for either: they build at
-// once, on two workers.
+// Both stages are requested before waiting for either. The variant cannot be made before they finish.
 static ShaderWaitResult wait_program(const ConsolePipelineState* pso, ShaderProgram* p, ShaderWait* wait,
                                      bool* begun) {
     if (!p || p->state == PROGRAM_READY)
         return SHADER_WAIT_READY;
     if (p->state == PROGRAM_FAILED)
         return SHADER_WAIT_FAILED;
-    if (p->wait_ran_out && !pso->compute) // dispatches wait for good (see shader_schedule.h)
-        return SHADER_WAIT_LATE;
     begin_wait(wait, begun, pso->compute);
     ProfActivityGuard act("wait_program", p->key);
     u64 wt0 = prof_now_qpc();
-    ShaderWaitResult r = shader_program_wait(p, wait->deadline_us);
+    ShaderWaitResult r = shader_program_wait(p, SHADER_WAIT_NO_DEADLINE);
     prof_record(PROF_WAIT_PROGRAM, prof_qpc_to_us(prof_now_qpc() - wt0), p->key, "wait", "wait_program");
     return r;
 }
@@ -2216,77 +2189,8 @@ bool console_pipeline_quad_mask_usable(ConsolePipelineState* pso) {
     return false;
 }
 
-// Screen passes: full-screen draws (no vertex input, no depth test, render targets, triangles), which titles
-// use for lighting, post-processing and the one-time passes building a scene's lookup textures. A frame
-// drawn without one isn't just late: what a one-time pass makes is never made again, and the scene stays
-// dark or wrong for good. So their draws wait past the budget, until SCREEN_PASS_WAIT_US has passed or the
-// title has gone SCREEN_PASS_STALL_US without a present (title watchdogs measure frame progress), once per
-// pipeline: one not made by then waits only within the budget, as other draws.
-#define SCREEN_PASS_WAIT_US  5000000ull
-#define SCREEN_PASS_STALL_US 12000000ull
-
-static bool is_screen_pass(const ConsolePipelineState* pso, const PipelineOutputs* outputs) {
-    if (!pso->fixed)
-        return false;
-    const PipelineFixedState& f = *pso->fixed;
-    return !pso->compute && !pso->mesh && f.element_count == 0 && !f.depth_stencil.DepthEnable &&
-           f.topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE && outputs && outputs->render_target_count;
-}
-
-// The deadline a screen pass's draw waits until, 0 for none (the title hasn't presented yet, or has stalled
-// too long already).
-static u64 screen_pass_deadline(u64 now) {
-    u64 last = presenter_last_present_us();
-    if (!last || now >= last + SCREEN_PASS_STALL_US)
-        return 0;
-    u64 deadline = now + SCREEN_PASS_WAIT_US;
-    return deadline < last + SCREEN_PASS_STALL_US ? deadline : last + SCREEN_PASS_STALL_US;
-}
-
-// A screen pass's draw past the budget: waits for its programs and its variant until the deadline. Returns
-// the variant if it was made.
-static PipelineVariant* wait_screen_pass(ConsolePipelineState* pso, const PipelineOutputs* outputs) {
-    if (pso->screen_wait_spent || InterlockedExchange(&pso->screen_wait_spent, 1))
-        return nullptr;
-    u64 start = shader_wait_now_us();
-    u64 deadline = screen_pass_deadline(start);
-    if (!deadline)
-        return nullptr;
-    for (u32 i = 0; i < 2; i++) {
-        ShaderProgram* p = pso->programs[i];
-        if (!p)
-            continue;
-        shader_program_hurry(p);
-        if (p->state != PROGRAM_READY && shader_program_wait(p, deadline) != SHADER_WAIT_READY)
-            return nullptr;
-    }
-    if (outputs && outputs->quad_mask && pso->programs[1]) {
-        ShaderProgram* q = quad_program(pso);
-        if (!q)
-            return nullptr;
-        shader_program_hurry(q);
-        if (q->state != PROGRAM_READY && shader_program_wait(q, deadline) != SHADER_WAIT_READY)
-            return nullptr;
-    }
-    PipelineOutputs key = variant_key(pso, outputs);
-    PipelineVariant* v = find_variant(pso, key);
-    if (!v)
-        v = request_variant(pso, key);
-    if (!v)
-        return nullptr;
-    console_pipeline_front(pso, v);
-    bool made = wait_variant(v, deadline) && v->state == VARIANT_READY;
-    LOG_I("d3d12", "a screen pass draw waited %llu ms past the budget for pipeline %p (programs %016llx %016llx): %s",
-          (unsigned long long)((shader_wait_now_us() - start) / 1000), (void*)pso,
-          pso->programs[0] ? (unsigned long long)pso->programs[0]->key : 0ull,
-          pso->programs[1] ? (unsigned long long)pso->programs[1]->key : 0ull, made ? "drawn" : "still not made, dropped");
-    return made ? v : nullptr;
-}
-
-// What isn't made yet is waited for, within the budget: the draw is late rather than left out, unless
-// the title would be stalled for too long.
 static ID3D12PipelineState* wait_for_pipeline(ConsolePipelineState* pso, const PipelineOutputs* outputs,
-                                              ID3D12RootSignature** signature, bool* building) {
+                                              ID3D12RootSignature** signature) {
     ShaderWait wait = {};
     bool begun = false;
     ShaderWaitResult r = wait_programs(pso, &wait, &begun);
@@ -2314,39 +2218,18 @@ static ID3D12PipelineState* wait_for_pipeline(ConsolePipelineState* pso, const P
             // One built ahead may be waiting for memory behind those something waits for.
             v->wanted = true;
             cold_compile_promote(pso, v);
-            if (v->wait_ran_out && !pso->compute) {
-                r = SHADER_WAIT_LATE;
-            } else {
-                begin_wait(&wait, &begun, pso->compute);
-                u64 pkey = pso->programs[0] ? pso->programs[0]->key : 0;
-                ProfActivityGuard act("wait_pipeline", pkey);
-                u64 wt0 = prof_now_qpc();
-                bool ok = wait_variant(v, wait.deadline_us);
-                prof_record(PROF_WAIT_PIPELINE, prof_qpc_to_us(prof_now_qpc() - wt0), pkey, "wait", "wait_pipeline");
-                if (!ok)
-                    r = SHADER_WAIT_LATE;
-            }
+            begin_wait(&wait, &begun, pso->compute);
+            u64 pkey = pso->programs[0] ? pso->programs[0]->key : 0;
+            ProfActivityGuard act("wait_pipeline", pkey);
+            u64 wt0 = prof_now_qpc();
+            wait_variant(pso, v, wait.deadline_us);
+            prof_record(PROF_WAIT_PIPELINE, prof_qpc_to_us(prof_now_qpc() - wt0), pkey, "wait", "wait_pipeline");
         }
     }
-    u64 waited_us = 0;
     if (begun) {
         shader_wait_end(&wait);
-        waited_us = shader_wait_now_us() - wait.start_us;
+        report_wait(pso, shader_wait_now_us() - wait.start_us);
     }
-    if (r == SHADER_WAIT_LATE && is_screen_pass(pso, outputs)) {
-        PipelineVariant* made = wait_screen_pass(pso, outputs);
-        if (made) {
-            *signature = made->signature;
-            return made->desktop;
-        }
-    }
-    if (r == SHADER_WAIT_LATE) {
-        *building = true;
-        report_late(pso, waited_us);
-        return nullptr;
-    }
-    if (begun)
-        report_wait(pso, waited_us);
     if (r != SHADER_WAIT_READY || v->state != VARIANT_READY)
         return nullptr;
     *signature = v->signature;
@@ -2366,7 +2249,7 @@ static void remember_dispatched(ConsolePipelineState* pso, const PipelineVariant
 }
 
 ID3D12PipelineState* console_pipeline_desktop(ConsolePipelineState* pso, const PipelineOutputs* outputs,
-                                              ID3D12RootSignature** signature, bool* building) {
+                                              ID3D12RootSignature** signature) {
     if (pso && pso->twin)
         pso = pso->twin;
     if (!pso)
@@ -2403,7 +2286,7 @@ ID3D12PipelineState* console_pipeline_desktop(ConsolePipelineState* pso, const P
     }
     if (!desktop_signature_exists(pso))
         return nullptr;
-    ID3D12PipelineState* desktop = wait_for_pipeline(pso, outputs, signature, building);
+    ID3D12PipelineState* desktop = wait_for_pipeline(pso, outputs, signature);
     if (desktop)
         remember_dispatched(pso, find_variant(pso, variant_key(pso, outputs)));
     return desktop;

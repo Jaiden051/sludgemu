@@ -16,6 +16,12 @@ ShaderSchedule shader_schedule_for(u32 logical_processors, u64 physical_memory) 
         s.workers = 2;
     if (s.workers > SHADER_MAX_WORKERS)
         s.workers = SHADER_MAX_WORKERS;
+    // Leave room for title work alongside both pools, but always let speculation make progress.
+    // The driver pool has at least four threads; reserve two for urgent jobs.
+    u32 drivers = s.workers < 4 ? 4 : s.workers;
+    s.background = logical_processors > s.workers + 1 ? logical_processors - s.workers - 1 : 1;
+    if (s.background > drivers - 2)
+        s.background = drivers - 2;
     // A sixteenth of the memory: 1 GiB on a 16 GiB machine, enough for one of the largest programs
     // at a time, or for several ordinary ones next to it.
     s.compile_budget = physical_memory / 16;

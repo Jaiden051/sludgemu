@@ -6,10 +6,7 @@
 //
 // Programs are requested when pipelines are created and built in the background. A draw that needs a
 // program not built yet waits for it (shader_program_wait): a console never skips a draw, and a frame
-// missing one pass of a multi-pass effect looks broken, where a late frame only looks late. Waits are
-// bounded by a budget of wall time (gpu/shader_schedule.h), as a title stalled for long takes itself
-// for hung: past it, draws skip what isn't built, which is built urgently meanwhile. The workers also
-// run other GPU jobs (desktop pipeline creation).
+// missing one pass of a multi-pass effect looks broken. The workers also run desktop pipeline jobs.
 //
 // Workers never wait for threads outside the pool, so waiting for them can't deadlock. Background
 // work yields to the title and takes only part of the workers, so work a draw waits for always finds
@@ -56,10 +53,6 @@ struct ShaderProgram {
     // the warm-up created from the store, until a title creates them too.
     volatile long store_noted;
 
-    // A wait for it reached its deadline: later draws skip it until it's built rather than spend the
-    // budget again on a build known to be long (set by waiting threads).
-    volatile bool wait_ran_out;
-
     // Under the job lock (gpu/shader_programs.cpp):
     bool urgent;                   // a draw needs it: built first, at full speed
     bool urgent_queued;            // a job for it is in the urgent lane
@@ -99,7 +92,7 @@ void shader_programs_memory_usage(u32* count, u64* owned_dxil_bytes, u64* code_b
 // gpu/shader_schedule.h. Not for worker threads (jobs use shader_program_then).
 struct ShaderWait {
     u64 start_us;
-    u64 deadline_us; // what's waited for is waited for until then; 0: the budget is spent, no waiting
+    u64 deadline_us; // when to promote a draw's PSO to queue-front priority; 0: immediately
 };
 
 // Microseconds on a monotonic clock.
@@ -141,7 +134,7 @@ enum ShaderWaitResult : u32 {
 };
 
 // Something needs `program` now: it's requested, built ahead of the programs merely created.
-// Returns at once; cheap when asked again (draws skipping it ask on every frame).
+// Returns at once; cheap when asked again.
 void shader_program_hurry(ShaderProgram* program);
 // Hurries `program` and waits until it is built or `deadline_us` passes (0: doesn't wait). Returns at
 // once when it is final.

@@ -163,17 +163,15 @@ static bool prepare(ConsoleCommandList* self, bool graphics, bool mesh = false) 
         console_quad_sample_mask_per_pixel(s.quad_sample_mask_x, outputs.sample_count) &&
         console_pipeline_quad_mask_usable(s.pipeline))
         outputs.quad_mask = 1;
-    bool building = false;
     u64 pt0 = prof_enabled() ? prof_now_qpc() : 0;
     ID3D12PipelineState* desktop =
-        console_pipeline_desktop(s.pipeline, graphics ? &outputs : nullptr, &signature, &building);
+        console_pipeline_desktop(s.pipeline, graphics ? &outputs : nullptr, &signature);
     if (pt0) {
         self->prof_ticks[CL_PROF_PIPELINE] += prof_now_qpc() - pt0;
         self->prof_counts[CL_PROF_PIPELINE]++;
     }
     if (!desktop) {
-        if (!building)
-            console_pipeline_report_skip(s.pipeline, graphics);
+        console_pipeline_report_skip(s.pipeline, graphics);
         if (graphics)
             skip_draw(self);
         else

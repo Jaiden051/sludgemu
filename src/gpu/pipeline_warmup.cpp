@@ -457,10 +457,8 @@ static u32 provide_programs(Warmup* w, u32 count, bool* quit) {
                 break;
             }
             // Blocked on one, as a title thread would be: a compile put aside for want of commit is then
-            // admitted (one at a time). Briefly, to keep the window answering; a deadline passed here is
-            // no draw's budget (compute programs ignore it anyway).
-            if (shader_program_wait(next, shader_wait_now_us() + 100 * 1000) == SHADER_WAIT_LATE)
-                next->wait_ran_out = false;
+            // admitted (one at a time). Briefly, to keep the window answering.
+            shader_program_wait(next, shader_wait_now_us() + 100 * 1000);
         }
         w->translating = false;
     }

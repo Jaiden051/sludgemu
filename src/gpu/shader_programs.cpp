@@ -94,7 +94,6 @@ static bool g_ready;
 // The title's waits (gpu/shader_schedule.h has the budget) and GPU work held back for pipelines being
 // made (shader_hold_begin), counted for the reports. Under g_job_lock.
 static ShaderWaitBudget g_wait_budget;
-static u32 g_title_waits; // waits running
 static u32 g_gpu_holds;   // pipelines GPU work is held back for
 
 // Scoped stall tracking for watchdog mitigation: active only while a title wait, GPU queue hold, or
@@ -215,11 +214,8 @@ bool gpu_job_queue_background(void (*run)(void* context), void* context) {
 }
 
 // Something needs `p` now: it is requested, unless it is queued there already or being built. Its compile
-// starts whatever the memory only while a title thread is blocked on it (`blocked`): draws skip what isn't
-// built once their waits run out, and request every program they skip, so requests alone may mean many of
-// the largest programs at once (about a gigabyte of compiler memory each). One put aside for memory is
-// requested again only for a blocked thread, to be taken over; for draws that skip it, it stays put aside
-// until it fits. Under g_job_lock, like the worker's decision to put a translated program aside
+// starts whatever the memory only while a thread is blocked on it (`blocked`), not for a whole batch of
+// requested programs. Under g_job_lock, like the worker's decision to put a translated program aside
 // (build_program): one of the two sees the other's change.
 static void hurry(ShaderProgram* p) {
     AcquireSRWLockExclusive(&g_job_lock);
@@ -320,23 +316,15 @@ void shader_wait_begin(ShaderWait* wait, bool dispatch) {
     wait->start_us = shader_wait_now_us();
     AcquireSRWLockExclusive(&g_job_lock);
     wait->deadline_us = shader_wait_budget_begin(&g_wait_budget, wait->start_us, dispatch);
-    if (wait->deadline_us) {
-        g_title_waits++;
-        stall_counter_inc();
-    }
+    stall_counter_inc(); // even a draw promoted immediately is blocked on its dependencies
     ReleaseSRWLockExclusive(&g_job_lock);
 }
 
 void shader_wait_end(ShaderWait* wait) {
-    if (!wait->deadline_us)
-        return;
-    u64 now = shader_wait_now_us();
     AcquireSRWLockExclusive(&g_job_lock);
-    shader_wait_budget_end(&g_wait_budget, now);
-    if (g_title_waits) {
-        g_title_waits--;
-        stall_counter_dec();
-    }
+    if (wait->deadline_us)
+        shader_wait_budget_end(&g_wait_budget, shader_wait_now_us());
+    stall_counter_dec();
     ReleaseSRWLockExclusive(&g_job_lock);
 }
 
@@ -416,10 +404,8 @@ static ShaderWaitResult wait_blocked(ShaderProgram* p, u64 deadline_us) {
         if (is_final(state))
             return state == PROGRAM_READY ? SHADER_WAIT_READY : SHADER_WAIT_FAILED;
         u32 ms = shader_wait_ms_left(deadline_us);
-        if (!ms) {
-            p->wait_ran_out = true;
+        if (!ms)
             return SHADER_WAIT_LATE;
-        }
         // Builders wake every waiter when they put a program aside and when the state becomes final; the
         // timeout ends the wait at its deadline, and asks again where the requested queue was full.
         if (!WaitOnAddress(&p->state, &state, sizeof(state), ms < 1000 ? ms : 1000) &&
@@ -443,8 +429,6 @@ ShaderWaitResult shader_program_wait(ShaderProgram* p, u64 deadline_us) {
         return state == PROGRAM_READY ? SHADER_WAIT_READY : SHADER_WAIT_FAILED;
     if (!shader_wait_ms_left(deadline_us)) {
         shader_program_hurry(p);
-        if (deadline_us)
-            p->wait_ran_out = true;
         return SHADER_WAIT_LATE;
     }
     // Blocked before hurried: one put aside for memory is then taken over by an urgent job, and one
