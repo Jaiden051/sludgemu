@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "gpu/timestamps.h"
+#include "hle/d3d12/allocator_spill.h"
 #include "hle/d3d12/command_fixups.h"
 #include "test.h"
 
@@ -310,6 +311,60 @@ static void test_barrier_scopes() {
     }
 }
 
+static void test_ready_tail_pool() {
+    ReadyTailPoolState p = {};
+    void* retired[READY_TAIL_POOL_MAX + 16];
+    u32 ret_n = 0;
+
+    // LIFO pop order and empty behavior.
+    void* a = (void*)(uintptr_t)0x1001;
+    void* b = (void*)(uintptr_t)0x1002;
+    void* c = (void*)(uintptr_t)0x1003;
+    void* batch3[3] = {a, b, c};
+    CHECK(ready_tail_pool_push(&p, batch3, 3, 1000, retired, ARRAY_COUNT(retired)) == 0);
+    CHECK(p.count == 3);
+    CHECK(ready_tail_pool_pop(&p, 1000, retired, ARRAY_COUNT(retired), &ret_n) == c && ret_n == 0);
+    CHECK(ready_tail_pool_pop(&p, 1000, retired, ARRAY_COUNT(retired), &ret_n) == b && ret_n == 0);
+    CHECK(ready_tail_pool_pop(&p, 1000, retired, ARRAY_COUNT(retired), &ret_n) == a && ret_n == 0);
+    CHECK(ready_tail_pool_pop(&p, 1000, retired, ARRAY_COUNT(retired), &ret_n) == nullptr && ret_n == 0);
+
+    // Overflow beyond READY_TAIL_POOL_MAX returns excess items for lock-free retirement.
+    void* many[READY_TAIL_POOL_MAX + 8];
+    for (u32 i = 0; i < ARRAY_COUNT(many); i++)
+        many[i] = (void*)(uintptr_t)(0x2000 + i);
+    ret_n = ready_tail_pool_push(&p, many, ARRAY_COUNT(many), 2000, retired, ARRAY_COUNT(retired));
+    CHECK(p.count == READY_TAIL_POOL_MAX);
+    CHECK(ret_n == 8);
+    for (u32 i = 0; i < 8; i++)
+        CHECK(retired[i] == many[READY_TAIL_POOL_MAX + i]);
+
+    // Idle expiry after READY_TAIL_POOL_IDLE_MS + throttled trim step + LIFO order preservation.
+    p = {};
+    void* old1[2] = {a, b};
+    CHECK(ready_tail_pool_push(&p, old1, 2, 1000, retired, ARRAY_COUNT(retired)) == 0);
+    void* fresh1[1] = {c};
+    CHECK(ready_tail_pool_push(&p, fresh1, 1, 10000, retired, ARRAY_COUNT(retired)) == 0);
+    // Clock skew (now < parked_ms) never expires entries.
+    CHECK(ready_tail_pool_trim(&p, 500, retired, ARRAY_COUNT(retired)) == 0);
+    CHECK(p.count == 3);
+    // At t = 16000 (5000+ ms after last_trim_ms=10000, and 15000 ms after parked_ms=1000): a & b expire, c
+    // survives.
+    ret_n = ready_tail_pool_trim(&p, 16000, retired, ARRAY_COUNT(retired));
+    CHECK(ret_n == 2 && retired[0] == a && retired[1] == b);
+    CHECK(p.count == 1 && p.entries[0].list == c);
+    // Within READY_TAIL_POOL_TRIM_STEP_MS of last_trim_ms (16000): trim is skipped even if an entry is old.
+    void* d = (void*)(uintptr_t)0x1004;
+    void* d_arr[1] = {d};
+    CHECK(ready_tail_pool_push(&p, d_arr, 1, 16000, retired, ARRAY_COUNT(retired)) == 0);
+    p.entries[0].parked_ms = 1000; // simulate c aged past idle
+    CHECK(ready_tail_pool_trim(&p, 18000, retired, ARRAY_COUNT(retired)) == 0);
+    CHECK(p.count == 2);
+    // Once READY_TAIL_POOL_TRIM_STEP_MS elapses (16000 + 5000 = 21000), aged c is retired and fresh d stays.
+    ret_n = ready_tail_pool_trim(&p, 21000, retired, ARRAY_COUNT(retired));
+    CHECK(ret_n == 1 && retired[0] == c);
+    CHECK(p.count == 1 && ready_tail_pool_pop(&p, 21000, retired, ARRAY_COUNT(retired), &ret_n) == d);
+}
+
 void test_command_fixups() {
     test_syncs();
     test_barrier_scopes();
@@ -317,4 +372,5 @@ void test_command_fixups() {
     test_samplers();
     test_query_runs();
     test_timestamps();
+    test_ready_tail_pool();
 }

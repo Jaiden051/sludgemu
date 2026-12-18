@@ -63,3 +63,72 @@ inline u32 list_tail_trim_on_reset(ListTailTrimState* s, u32 prev_segments) {
     s->resets = 0;
     return keep;
 }
+
+// Bounded LIFO ready pool for tail desktop command lists (segments[1..]) detached on command-list
+// Reset(). Detaching tail lists into a small shared per-type pool prevents hundreds of rotating
+// ConsoleCommandList objects from each pinning high-water-mark split segments (~78 KiB NT heap each)
+// while keeping split recordings hot without CreateCommandList churn.
+#define READY_TAIL_POOL_MAX          32u
+#define READY_TAIL_POOL_IDLE_MS      15000ull
+#define READY_TAIL_POOL_TRIM_STEP_MS 5000ull
+
+struct ReadyTailPoolEntry {
+    void* list;
+    u64 parked_ms;
+};
+
+struct ReadyTailPoolState {
+    ReadyTailPoolEntry entries[READY_TAIL_POOL_MAX];
+    u32 count;
+    u64 last_trim_ms;
+};
+
+// Drops entries idle for at least READY_TAIL_POOL_IDLE_MS, throttled to at most once per
+// READY_TAIL_POOL_TRIM_STEP_MS. Preserves LIFO recency order among kept entries.
+inline u32 ready_tail_pool_trim(ReadyTailPoolState* p, u64 now_ms, void** retire_out, u32 retire_cap) {
+    if (!p->count)
+        return 0;
+    if (p->last_trim_ms && now_ms >= p->last_trim_ms &&
+        now_ms - p->last_trim_ms < READY_TAIL_POOL_TRIM_STEP_MS)
+        return 0;
+    p->last_trim_ms = now_ms;
+    u32 retire_n = 0;
+    u32 kept = 0;
+    for (u32 i = 0; i < p->count; i++) {
+        const ReadyTailPoolEntry& e = p->entries[i];
+        if (retire_n < retire_cap && now_ms >= e.parked_ms &&
+            now_ms - e.parked_ms >= READY_TAIL_POOL_IDLE_MS) {
+            retire_out[retire_n++] = e.list;
+        } else {
+            p->entries[kept++] = e;
+        }
+    }
+    p->count = kept;
+    return retire_n;
+}
+
+// Pops the most recently returned desktop list (LIFO), running a throttled idle trim on any remaining
+// entries. Returns nullptr when empty.
+inline void* ready_tail_pool_pop(ReadyTailPoolState* p, u64 now_ms, void** retire_out, u32 retire_cap,
+                                 u32* retire_count) {
+    void* picked = p->count ? p->entries[--p->count].list : nullptr;
+    *retire_count = ready_tail_pool_trim(p, now_ms, retire_out, retire_cap);
+    return picked;
+}
+
+// Pushes closed, executed tail desktop lists into the bounded LIFO pool after a throttled idle trim.
+// Any overflow entries (plus trimmed idle entries) are written to `retire_out` for lock-free retirement.
+inline u32 ready_tail_pool_push(ReadyTailPoolState* p, void* const* lists, u32 count, u64 now_ms,
+                                void** retire_out, u32 retire_cap) {
+    u32 retire_n = ready_tail_pool_trim(p, now_ms, retire_out, retire_cap);
+    for (u32 i = 0; i < count; i++) {
+        if (!lists[i])
+            continue;
+        if (p->count < READY_TAIL_POOL_MAX) {
+            p->entries[p->count++] = {lists[i], now_ms};
+        } else if (retire_n < retire_cap) {
+            retire_out[retire_n++] = lists[i];
+        }
+    }
+    return retire_n;
+}

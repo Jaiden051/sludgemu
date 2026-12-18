@@ -1135,6 +1135,75 @@ static ID3D12GraphicsCommandList8* held_list_pool_take(D3D12_COMMAND_LIST_TYPE t
     return picked;
 }
 
+// --- per-type ready tail desktop command-list pool ---------------------------------------------------
+//
+// Tail segments (segments[1..]) of non-held-back lists are already closed and executed when Reset()
+// arrives, so they can be detached into a small per-type LIFO pool and immediately Reset onto another
+// recording's allocator. Keeping only segment 0 private prevents hundreds of ConsoleCommandList objects
+// from each pinning their peak split count of desktop command lists.
+
+struct alignas(64) TailListBucket {
+    SRWLOCK lock;
+    volatile long count_approx;
+    ReadyTailPoolState state;
+};
+
+static TailListBucket g_tail_list_pools[4] = {
+    {SRWLOCK_INIT, 0, {}},
+    {SRWLOCK_INIT, 0, {}},
+    {SRWLOCK_INIT, 0, {}},
+    {SRWLOCK_INIT, 0, {}},
+};
+
+static TailListBucket* tail_list_pool_bucket(D3D12_COMMAND_LIST_TYPE type) {
+    if (type == D3D12_COMMAND_LIST_TYPE_BUNDLE || (u32)type >= ARRAY_COUNT(g_tail_list_pools))
+        return nullptr;
+    return &g_tail_list_pools[(u32)type];
+}
+
+static ID3D12GraphicsCommandList8* tail_list_pool_take(D3D12_COMMAND_LIST_TYPE type) {
+    TailListBucket* b = tail_list_pool_bucket(type);
+    if (!b || *(const volatile long*)&b->count_approx <= 0)
+        return nullptr;
+    void* to_retire[READY_TAIL_POOL_MAX];
+    u32 retire_n = 0;
+    AcquireSRWLockExclusive(&b->lock);
+    void* picked =
+        ready_tail_pool_pop(&b->state, GetTickCount64(), to_retire, ARRAY_COUNT(to_retire), &retire_n);
+    InterlockedExchange(&b->count_approx, (long)b->state.count);
+    ReleaseSRWLockExclusive(&b->lock);
+    if (retire_n)
+        gpu_retire_batch((IUnknown* const*)to_retire, retire_n);
+    return (ID3D12GraphicsCommandList8*)picked;
+}
+
+static void tail_list_pool_return(D3D12_COMMAND_LIST_TYPE type, ID3D12GraphicsCommandList8* const* lists,
+                                  u32 count) {
+    if (!count)
+        return;
+    TailListBucket* b = tail_list_pool_bucket(type);
+    if (!b) {
+        gpu_retire_batch((IUnknown* const*)lists, count);
+        return;
+    }
+    u64 now = GetTickCount64();
+    u32 off = 0;
+    while (off < count) {
+        u32 chunk = count - off > 16u ? 16u : count - off;
+        void* batch[16];
+        for (u32 i = 0; i < chunk; i++)
+            batch[i] = lists[off + i];
+        void* to_retire[READY_TAIL_POOL_MAX + 16];
+        AcquireSRWLockExclusive(&b->lock);
+        u32 retire_n = ready_tail_pool_push(&b->state, batch, chunk, now, to_retire, ARRAY_COUNT(to_retire));
+        InterlockedExchange(&b->count_approx, (long)b->state.count);
+        ReleaseSRWLockExclusive(&b->lock);
+        if (retire_n)
+            gpu_retire_batch((IUnknown* const*)to_retire, retire_n);
+        off += chunk;
+    }
+}
+
 // Clears only the live control/mask/count/pointer fields of ListState (leaving ~7 KiB of payload
 // arrays such as RootArgs::value/heap/constants, UserData::image/views, vertex_buffers, viewports,
 // scissors and sample_positions untouched until their guards are set).
@@ -1178,7 +1247,12 @@ static HRESULT begin_segment(ConsoleCommandList* self, u32 index) {
             self->live_tail_lists--;
     }
     if (!seg.list) {
-        seg.list = held_list_pool_take(self->type);
+        if (index > 0)
+            seg.list = tail_list_pool_take(self->type);
+        if (!seg.list)
+            seg.list = held_list_pool_take(self->type);
+        if (!seg.list && index == 0)
+            seg.list = tail_list_pool_take(self->type);
         if (seg.list) {
             gpu_set_name(seg.list, "title list %p part %u", (void*)self, index); // not its last owner's
             if (index > 0)
@@ -1425,28 +1499,60 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
         self->held_back_slot = GPU_NO_QUEUE;
     }
     if (self->live_tail_lists) {
-        u32 keep = list_tail_trim_on_reset(&self->tail_trim, self->segment_count);
-        if (keep && keep < self->segment_capacity) {
+        if (self->type != D3D12_COMMAND_LIST_TYPE_BUNDLE) {
+            ID3D12GraphicsCommandList8* to_pool[16];
             IUnknown* to_retire[16];
-            u32 n = 0;
-            for (u32 i = keep; i < self->segment_capacity; i++) {
+            u32 pn = 0, rn = 0;
+            for (u32 i = 1; i < self->segment_capacity; i++) {
                 if (self->segments[i].list) {
-                    to_retire[n++] = self->segments[i].list;
+                    if (self->segments[i].closed) {
+                        to_pool[pn++] = self->segments[i].list;
+                        if (pn == ARRAY_COUNT(to_pool)) {
+                            tail_list_pool_return(self->type, to_pool, pn);
+                            pn = 0;
+                        }
+                    } else {
+                        to_retire[rn++] = self->segments[i].list;
+                        if (rn == ARRAY_COUNT(to_retire)) {
+                            gpu_retire_batch(to_retire, rn);
+                            rn = 0;
+                        }
+                    }
                     self->segments[i].list = nullptr;
                     self->segments[i].captured = false;
-                    if (self->live_tail_lists)
-                        self->live_tail_lists--;
-                    if (n == ARRAY_COUNT(to_retire)) {
-                        gpu_retire_batch(to_retire, n);
-                        n = 0;
-                    }
+                    self->segments[i].closed = false;
                 }
             }
-            if (n)
-                gpu_retire_batch(to_retire, n);
-        }
-        if (!self->live_tail_lists)
+            if (pn)
+                tail_list_pool_return(self->type, to_pool, pn);
+            if (rn)
+                gpu_retire_batch(to_retire, rn);
+            self->live_tail_lists = 0;
             self->tail_trim = {};
+        } else {
+            u32 keep = list_tail_trim_on_reset(&self->tail_trim, self->segment_count);
+            if (keep && keep < self->segment_capacity) {
+                IUnknown* to_retire[16];
+                u32 n = 0;
+                for (u32 i = keep; i < self->segment_capacity; i++) {
+                    if (self->segments[i].list) {
+                        to_retire[n++] = self->segments[i].list;
+                        self->segments[i].list = nullptr;
+                        self->segments[i].captured = false;
+                        if (self->live_tail_lists)
+                            self->live_tail_lists--;
+                        if (n == ARRAY_COUNT(to_retire)) {
+                            gpu_retire_batch(to_retire, n);
+                            n = 0;
+                        }
+                    }
+                }
+                if (n)
+                    gpu_retire_batch(to_retire, n);
+            }
+            if (!self->live_tail_lists)
+                self->tail_trim = {};
+        }
     }
     // A new recording: desktop D3D12 lets it run while the last one still does.
     self->submitted_slot = GPU_NO_QUEUE;
