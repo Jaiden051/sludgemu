@@ -17,7 +17,7 @@ export const LIMITS = {
 
 export function validateProfile(p: Profile): string | null {
   if (!["auto", "series-x", "series-s"].includes(p.model)) return "Unknown console model.";
-  if (!["fsr", "dlss"].includes(p.upscaler)) return "Unknown upscaler.";
+  if (!["auto", "fsr", "dlss"].includes(p.upscaler)) return "Unknown upscaler.";
   if (!["trace", "debug", "info", "warn", "error"].includes(p.logLevel)) return "Unknown log level.";
   if (!["inherit", "on", "off"].includes(p.overlay)) return "Unknown overlay setting.";
   if (!["inherit", "on", "off"].includes(p.shaderCache)) return "Unknown shader cache setting.";

@@ -9,7 +9,7 @@
 //   --gpu-dred         enable device removal reports (DRED) without the D3D12 debug layer
 //   --gpu-serialize    wait for the GPU after every title submission (timing diagnostics)
 //   --gpu-warp         render with the software rasterizer (WARP) instead of the GPU
-//   --upscaler=MODE    fsr | dlss (default: fsr; dlss sends the title's upscale calls to DLSS where it can
+//   --upscaler=MODE    fsr | dlss (default: dlss; dlss sends the title's upscale calls to DLSS where it can
 //                      take them, FidelityFX does the rest; see gpu/streamline.h)
 //   --frame-stats      log presents per second and the longest frame interval, every second
 //   --frame-dump[=DIR] F9 dumps what every pass of the next frame wrote (default DIR: frame_dumps next to
@@ -42,6 +42,7 @@
 #include "gpu/gpu.h"
 #include "gpu/pipeline_warmup.h"
 #include "gpu/streamline.h"
+#include "gpu/user_settings.h"
 #include "gpu/warm_pool.h"
 #include "hle/hle.h"
 #include "hle/xmem/xmem.h"
@@ -57,7 +58,9 @@ struct Options {
     bool gpu_dred;
     bool gpu_serialize;
     bool gpu_warp;
-    bool dlss; // --upscaler=dlss
+    bool dlss;
+    bool force_fsr;
+    bool fullscreen;
     bool frame_stats;
     bool profile;
     wchar_t profile_path[MAX_PATH];
@@ -116,6 +119,14 @@ static bool open_launcher() {
 static bool parse_options(int argc, wchar_t** argv, Options* opt) {
     memset(opt, 0, sizeof(*opt));
     opt->log_level = LOG_LEVEL_INFO;
+    const UserSettings defaults = user_settings_load();
+    opt->dlss = defaults.dlss;
+    opt->fullscreen = defaults.fullscreen;
+    opt->gpu_debug = defaults.gpu_debug;
+    opt->gpu_dred = defaults.gpu_dred;
+    opt->gpu_serialize = defaults.gpu_serialize;
+    opt->frame_stats = defaults.frame_stats;
+    opt->no_warm_pipelines = defaults.no_warm_pipelines;
     int i = 1;
     for (; i < argc; i++) {
         const wchar_t* a = argv[i];
@@ -132,6 +143,7 @@ static bool parse_options(int argc, wchar_t** argv, Options* opt) {
                 return false;
             }
             opt->dlss = wcscmp(mode, L"dlss") == 0;
+            opt->force_fsr = !opt->dlss;
         } else if (wcsncmp(a, L"--model=", 8) == 0) {
             opt->model_given = true;
             if (!console_model_parse(a + 8, &opt->model)) {
@@ -342,6 +354,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
             frame_dump_schedule(opt.frame_dump_at);
     }
     window_init(title.display_name);
+    if (opt.fullscreen)
+        window_set_fullscreen(true);
 
     // Before the title is mapped, so this helper thread never runs title thread-attach code.
     crash_start_thread_dump_timer(opt.dump_threads_after);
@@ -367,8 +381,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     if (!opt.no_warm_pipelines)
         pipeline_warmup_run(title.display_name, self_path);
     // Before the title makes its queues and the presenter its swap chain: both go through Streamline's proxies.
-    if (opt.dlss && !streamline_start(gpu_device()))
-        LOG_W("main", "DLSS is unavailable; FidelityFX upscales");
+    // A saved FSR preference can be changed in-game. An explicit FSR launch skips
+    // the interposer entirely, including the proxy device and swap chain.
+    if (!opt.force_fsr && !opt.gpu_warp) {
+        if (streamline_start(gpu_device()))
+            streamline_set_dlss_enabled(opt.dlss);
+        else if (opt.dlss)
+            LOG_W("main", "DLSS is unavailable; FidelityFX upscales");
+    }
 
     g_loader.run_main();
 }

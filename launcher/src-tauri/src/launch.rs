@@ -10,15 +10,18 @@ use std::process::Command;
 /// Option order matters to the native parser in src/main.cpp: all
 /// sludgemu options first, the title path as first positional, then
 /// "--" and the title's own arguments. Defaults the native side already
-/// applies (auto model, fsr, info log level) are omitted, so a default
-/// profile invokes sludgemu with only the title path.
+/// applies (auto model, automatic upscaler, info log level) are omitted, so
+/// a default profile invokes sludgemu with only the title path.
 pub fn build_args(p: &Profile, title_path: &str) -> Vec<String> {
     let mut args: Vec<String> = Vec::new();
     if p.model != "auto" {
         args.push(format!("--model={}", p.model));
     }
-    if p.upscaler == "dlss" {
-        args.push("--upscaler=dlss".to_string());
+    // "auto" emits nothing: the native side prefers DLSS Quality where the
+    // GPU supports it and falls back to FidelityFX. An explicit choice is
+    // passed through, so it also overrides a saved in-game preference.
+    if p.upscaler != "auto" {
+        args.push(format!("--upscaler={}", p.upscaler));
     }
     if p.log_level != "info" {
         args.push(format!("--log-level={}", p.log_level));
@@ -250,6 +253,22 @@ mod tests {
     fn default_profile_passes_only_the_title() {
         let args = build_args(&Profile::default(), r"C:\games\title.exe");
         assert_eq!(args, vec![r"C:\games\title.exe".to_string()]);
+    }
+
+    #[test]
+    fn automatic_upscaler_emits_no_flag_but_explicit_choices_do() {
+        let mut p = Profile::default();
+        assert_eq!(p.upscaler, "auto");
+        p.upscaler = "fsr".to_string();
+        assert_eq!(
+            build_args(&p, r"C:\games\pkg"),
+            vec!["--upscaler=fsr".to_string(), r"C:\games\pkg".to_string()]
+        );
+        p.upscaler = "dlss".to_string();
+        assert_eq!(
+            build_args(&p, r"C:\games\pkg"),
+            vec!["--upscaler=dlss".to_string(), r"C:\games\pkg".to_string()]
+        );
     }
 
     #[test]

@@ -184,6 +184,8 @@ set(SLUDGE_RUNTIME_SOURCES
     gpu/agility.cpp
     gpu/streamline.h
     gpu/streamline.cpp
+    gpu/user_settings.h
+    gpu/user_settings.cpp
     gpu/presenter.h
     gpu/presenter.cpp
     gpu/overlay.h

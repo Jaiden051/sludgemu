@@ -65,7 +65,9 @@ impl Default for Profile {
     fn default() -> Self {
         Profile {
             model: "auto".to_string(),
-            upscaler: "fsr".to_string(),
+            // No --upscaler argument: the native runtime prefers DLSS Quality
+            // where the GPU supports it and falls back to FidelityFX.
+            upscaler: "auto".to_string(),
             log_level: "info".to_string(),
             console: false,
             gpu_debug: false,
@@ -106,7 +108,7 @@ fn has_control_except_tab(s: &str) -> bool {
 /// hand-edited config cannot smuggle values past the frontend checks.
 pub fn validate_profile(p: &Profile) -> Result<(), String> {
     one_of(&p.model, &["auto", "series-x", "series-s"], "console model")?;
-    one_of(&p.upscaler, &["fsr", "dlss"], "upscaler")?;
+    one_of(&p.upscaler, &["auto", "fsr", "dlss"], "upscaler")?;
     one_of(
         &p.log_level,
         &["trace", "debug", "info", "warn", "error"],

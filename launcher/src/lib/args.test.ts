@@ -12,6 +12,14 @@ describe("validateProfile", () => {
     expect(validateProfile(DEFAULT_PROFILE)).toBeNull();
   });
 
+  it("defaults to the automatic upscaler and accepts explicit choices", () => {
+    expect(DEFAULT_PROFILE.upscaler).toBe("auto");
+    expect(validateProfile(patched({ upscaler: "auto" }))).toBeNull();
+    expect(validateProfile(patched({ upscaler: "fsr" }))).toBeNull();
+    expect(validateProfile(patched({ upscaler: "dlss" }))).toBeNull();
+    expect(validateProfile(patched({ upscaler: "xess" as Profile["upscaler"] }))).not.toBeNull();
+  });
+
   it("rejects unknown enums, bad ranges and control characters", () => {
     expect(validateProfile(patched({ model: "series-z" as Profile["model"] }))).not.toBeNull();
     expect(validateProfile(patched({ overlay: "yes" as Profile["overlay"] }))).not.toBeNull();

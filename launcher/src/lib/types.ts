@@ -1,5 +1,5 @@
 export type ConsoleModel = "auto" | "series-x" | "series-s";
-export type Upscaler = "fsr" | "dlss";
+export type Upscaler = "auto" | "fsr" | "dlss";
 export type LogLevel = "trace" | "debug" | "info" | "warn" | "error";
 export type TriState = "inherit" | "on" | "off";
 export type ShaderBackend = "inherit" | "dxil" | "hlsl";
@@ -31,7 +31,9 @@ export interface Profile {
 
 export const DEFAULT_PROFILE: Profile = {
   model: "auto",
-  upscaler: "fsr",
+  // No --upscaler argument: the native runtime picks DLSS Quality where the GPU
+  // supports it and falls back to FidelityFX otherwise.
+  upscaler: "auto",
   logLevel: "info",
   console: false,
   gpuDebug: false,

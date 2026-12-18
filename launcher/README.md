@@ -30,7 +30,12 @@ native runtime: it only starts `sludgemu.exe` as a child process.
   offer the same single **Add game** picker (executable or folder).
 - Real Settings page for the global defaults, with plain-language rows
   and descriptions covering only console model, upscaling, shader
-  preparation, shader cache, and the in-game overlay. A game **without**
+  preparation, shader cache, and the in-game overlay. Upscaling defaults
+  to Automatic: the in-game preference applies, initially DLSS Quality
+  where supported and FidelityFX otherwise. Explicit
+  FSR and DLSS choices remain selectable and are emitted as
+  `--upscaler=fsr` / `--upscaler=dlss`; saved profiles keep their value.
+  A game **without**
   a saved per-game profile follows the global settings live (its settings
   page says so); saving an override creates a customized profile, and
   **Use global settings** removes that override and returns the game to
