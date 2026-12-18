@@ -93,8 +93,9 @@ static ffxReturnCode_t query_quality(const FfxHost* host, ffxContext* context, c
         q.qualityMode = modes[(int)g_quality_mode - 1];
     }
     ffxReturnCode_t code = host->fn.Query(context, &q.header);
-    if (code == FFX_API_RETURN_OK && valid)
-        InterlockedExchange(&g_quality_queried, 1);
+    if (code == FFX_API_RETURN_OK && valid && log_once_flag(&g_quality_queried))
+        LOG_I("ffx", "first FSR size query: requested mode %u, answered mode %u",
+              ((const Query*)desc)->qualityMode, q.qualityMode);
     return code;
 }
 
