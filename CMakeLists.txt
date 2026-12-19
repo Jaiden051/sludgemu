@@ -76,6 +76,11 @@ target_link_options(sludge_options INTERFACE /DEBUG:FULL)
 # Third-party libraries are fetched at configure time; nothing is vendored into the repo.
 include(FetchContent)
 
+FetchContent_Declare(nlohmann_json
+    URL https://github.com/nlohmann/json/releases/download/v3.12.0/json.tar.xz
+    URL_HASH SHA256=42f6e95cad6ec532fd372391373363b62a14af6d771056dbfc86160e6dfff7aa)
+FetchContent_MakeAvailable(nlohmann_json)
+
 # libdeflate: fast zlib/deflate decompression (console DirectStorage requests).
 set(LIBDEFLATE_BUILD_SHARED_LIB OFF CACHE BOOL "" FORCE)
 set(LIBDEFLATE_BUILD_GZIP OFF CACHE BOOL "" FORCE)

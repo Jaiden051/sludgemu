@@ -196,6 +196,8 @@ set(SLUDGE_RUNTIME_SOURCES
     gpu/presenter.cpp
     gpu/overlay.h
     gpu/overlay.cpp
+    gpu/achievement_ui.cpp
+    gpu/achievement_ui.h
     gpu/overlay_telemetry.h
     gpu/overlay_telemetry.cpp
     gpu/gpu.h
@@ -277,6 +279,12 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/xgameruntime/async.cpp
     hle/xgameruntime/system.cpp
     hle/xgameruntime/user.cpp
+    hle/xgameruntime/achievements.h
+    hle/xgameruntime/achievements.cpp
+    hle/xgameruntime/achievement_http.cpp
+    hle/xgameruntime/achievement_art.cpp
+    hle/xgameruntime/openxbl.cpp
+    hle/xgameruntime/openxbl_http.cpp
     hle/xgameruntime/game_save.cpp
     hle/xgameruntime/game_save_store.h
     hle/xgameruntime/game_save_store.cpp
@@ -374,7 +382,8 @@ add_custom_command(OUTPUT ${overlay_icon}
     DEPENDS ${overlay_png} ${PROJECT_SOURCE_DIR}/cmake/png_to_rgba_header.ps1
     COMMENT "Embedding sludgemu32.png as overlay icon pixels")
 target_sources(sludgemu PRIVATE ${overlay_icon})
-target_link_libraries(sludgemu PRIVATE sludge_shader agility sludge_options shell32 user32 hid cfgmgr32 winmm synchronization delayimp
+target_link_libraries(sludgemu PRIVATE sludge_shader agility sludge_options shell32 user32 hid cfgmgr32 winmm winhttp synchronization delayimp
+    nlohmann_json::nlohmann_json windowscodecs ole32 crypt32
     dstorage libdeflate::libdeflate_static opus addrlib xaudio2 d3d12 dxgi dxc fidelityfx streamline_headers imgui implot)
 
 # Loaded only when a title uses DirectStorage or XAudio2.
@@ -392,6 +401,7 @@ add_custom_command(TARGET sludgemu POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SLUDGE_INTER_FONTS} $<TARGET_FILE_DIR:sludgemu>/assets/fonts
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SLUDGE_INTER_LICENSE} $<TARGET_FILE_DIR:sludgemu>/assets/fonts/LICENSE.txt
     COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:sludgemu>/assets/licenses
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${nlohmann_json_SOURCE_DIR}/LICENSE.MIT $<TARGET_FILE_DIR:sludgemu>/assets/licenses/json-LICENSE.txt
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${imgui_SOURCE_DIR}/LICENSE.txt $<TARGET_FILE_DIR:sludgemu>/assets/licenses/imgui-LICENSE.txt
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${implot_SOURCE_DIR}/LICENSE $<TARGET_FILE_DIR:sludgemu>/assets/licenses/implot-LICENSE.txt
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SLUDGE_AGILITY_DLLS} $<TARGET_FILE_DIR:sludgemu>/D3D12)

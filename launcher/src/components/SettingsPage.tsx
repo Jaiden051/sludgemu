@@ -6,6 +6,7 @@ import { clearArtworkCache, openAppDataFolder } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { ProfileEditor } from "@/components/ProfileEditor";
 import { HotkeySettings } from "@/components/HotkeySettings";
+import { OpenXblSettings } from "@/components/OpenXblSettings";
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -74,6 +75,8 @@ export function SettingsPage({
         {validationError ? (
           <p className="mt-2 text-[11px] text-destructive">{validationError}</p>
         ) : null}
+
+        <OpenXblSettings />
 
         <HotkeySettings hotkeys={shortcuts} onChange={setShortcuts} />
 

@@ -37,6 +37,8 @@
 #include "common/str.h"
 #include "core/store_patch.h"
 #include "core/console_profile.h"
+#include "hle/xgameruntime/achievements.h"
+#include "hle/xgameruntime/openxbl.h"
 #include "core/cpu_compat.h"
 #include "core/title.h"
 #include "gpu/console_layout.h"
@@ -276,10 +278,31 @@ static bool title_image_of(u64 rip, StorePatchImage* out) {
     return out->function_count != 0;
 }
 
+// A launcher query shares the runtime's cache, progress and metadata rules. No title is loaded.
+static int launcher_achievements(const wchar_t* id) {
+    if (!*id || wcslen(id) > 8 || id[wcsspn(id, L"0123456789abcdefABCDEF")])
+        return 1;
+    u32 title_id = (u32)wcstoul(id, nullptr, 16);
+    str_to_narrow(g_title.title_id, sizeof(g_title.title_id), id);
+    wchar_t dir[MAX_PATH];
+    if (!title_id || !title_data_dir(L"achievements", dir, ARRAY_COUNT(dir)))
+        return 1;
+    bool requested = GetEnvironmentVariableW(L"OPENXBL_API_KEY", nullptr, 0) > 1;
+    openxbl_sync(dir, title_id);
+    if (!achievements_init(dir, title_id))
+        return 1;
+    auto response = achievements_launcher_json(requested);
+    DWORD written = 0;
+    return WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), response.data(), (DWORD)response.size(), &written, nullptr)
+           && written == response.size() ? 0 : 1;
+}
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     host_full_speed();
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argc == 3 && !wcscmp(argv[1], L"--launcher-achievements"))
+        return launcher_achievements(argv[2]);
 
     // A pipeline warm-up helper (gpu/warm_pool.h): its device as the title's process makes it, nothing else.
     if (argc >= 4 && argc <= 6 && wcscmp(argv[1], L"--warm-pipelines") == 0) {
@@ -351,6 +374,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     str_to_narrow(narrow, sizeof(narrow), title.display_name);
     LOG_I("main", "title: %s (title id %s)", narrow, title.title_id[0] ? title.title_id : "unknown");
 
+    wchar_t achievement_dir[MAX_PATH];
+    u32 achievement_title = (u32)strtoul(title.title_id, nullptr, 16);
+    if (achievement_title && title_data_dir(L"achievements", achievement_dir, ARRAY_COUNT(achievement_dir))) {
+        openxbl_sync(achievement_dir, achievement_title);
+        if (!achievements_init(achievement_dir, achievement_title))
+            LOG_W("xgr", "local achievements unavailable; check the title's achievement files");
+    } else {
+        SetEnvironmentVariableW(L"OPENXBL_API_KEY", nullptr);
+        if (achievement_title)
+            LOG_W("xgr", "local achievement directory unavailable");
+    }
     SetCurrentDirectoryW(title.dir);
     host_timer_init();
     crash_install(dump_path);

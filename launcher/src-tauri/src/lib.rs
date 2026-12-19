@@ -1,3 +1,4 @@
+mod achievements;
 mod artwork;
 mod config;
 mod diag;
@@ -200,6 +201,17 @@ async fn launch_title(app: tauri::AppHandle, id: String) -> Result<LaunchOut, St
 }
 
 #[tauri::command]
+async fn get_achievements(app: tauri::AppHandle, id: String) -> Result<serde_json::Value, String> {
+    validate_id(&id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let title_id = config::with_config(&app, false, |cfg| Ok(find_title(cfg, &id)?.title_id.clone()))?;
+        achievements::list(&title_id)
+    })
+    .await
+    .map_err(|_| "Achievement lookup failed.")?
+}
+
+#[tauri::command]
 async fn get_artwork(
     app: tauri::AppHandle,
     id: String,
@@ -277,6 +289,10 @@ pub fn run() {
             save_defaults,
             preview_launch,
             launch_title,
+            achievements::get_openxbl_status,
+            achievements::save_openxbl,
+            achievements::remove_openxbl,
+            get_achievements,
             get_artwork,
             check_title,
             get_diagnostics,

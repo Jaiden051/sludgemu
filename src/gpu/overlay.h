@@ -30,7 +30,7 @@
 struct ID3D12CommandQueue;
 struct ID3D12GraphicsCommandList;
 
-// True while either surface is up.
+// True while the HUD, panel or a non-interactive achievement notification needs drawing.
 bool overlay_active();
 // The presenter reports only successful native presents, under its lock.
 void overlay_presented(u64 now_us);

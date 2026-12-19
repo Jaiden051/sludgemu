@@ -31,6 +31,71 @@ game; other keyboard input still goes to the game.
 
 Super Resolution does not generate frames. There is no generated FPS counter.
 
+## Local achievements
+
+Open **Home → Achievements** to view progress. **Preview notification** plays the standard
+trophy and **Preview rare** plays the animated diamond. Neither changes progress.
+Unlock notifications work with the HUD and settings closed.
+
+Add `"rare": true` to a `definitions.json` entry for the diamond and rare sound. Rarity is
+independent of medal tier. Without a rarity flag, unlocks use the standard trophy.
+
+For custom sounds, place PCM WAV files named `achievement.wav` and `achievement-rare.wav`
+in `%LOCALAPPDATA%\sludgemu\`. Use short clips (under 5 and 8 seconds respectively).
+A missing file uses the built-in chime.
+
+Combine a medal filter with **Locked**, **In progress** or **Unlocked**. Locked includes
+partially completed achievements. The summary always covers all known achievements.
+
+Medals are local, not Xbox rarity. By default, 1–19 G is Bronze, 20–49 G Silver, 50–99 G Gold
+and 100 G or more Platinum. Missing or zero scores are Unranked. To override a medal, add
+`"tier": "gold"` to an entry in `definitions.json` (bronze, silver, gold or platinum).
+Changing a medal doesn't change Gamerscore or progress.
+
+Supported games report achievement IDs and percentages through the GDK HTTP client. Progress
+is local to this PC and title, not synced to Xbox. Server-evaluated events aren't supported.
+Without a catalog, direct updates appear by ID. Games that check a catalog before reporting
+progress need matching definitions.
+
+**Automatic metadata (optional).** In launcher **Settings → Xbox achievements**, paste
+your [OpenXBL](https://xbl.io/) key and choose **Save key**. Select a game and click
+**Achievements** to see its list without playing. For direct command-line launches,
+set `OPENXBL_API_KEY` in the launching environment instead. On the first lookup without a
+catalog, SludgeMu requests definitions from OpenXBL using the decimal title ID before
+starting the game. If the title response lacks full definitions, you can also set
+`OPENXBL_XUID` to your numeric Xbox user ID to allow a player lookup for that title.
+No local progress is sent and no remote unlocks are imported. Without a key, no lookup
+is made. An unavailable or incomplete response leaves local progress usable.
+
+Names, locked and unlocked descriptions, Gamerscore, secret flags and any supplied rarity
+are requested in English (`en-US`) and cached in `openxbl.en-US.json` next to `progress.json`.
+The launcher and unlock notifications share this cache. Older `openxbl.json` files are left
+untouched and are not used; reconnect once with a key to fetch English metadata.
+Rarity percentages are a snapshot, not a live player count. To refresh, remove only
+`openxbl.en-US.json` before the next online launch. A manual `definitions.json`
+takes priority and prevents requests.
+
+With a key configured, SludgeMu also downloads achievement thumbnails from Xbox's image
+server. A text-only English catalog upgrades automatically the next time you're online.
+The launcher and in-game list use the saved images offline, hide secret artwork until
+unlock, and show a medal or trophy if an image is unavailable. Unlock banners keep
+their trophy and rare diamond animations.
+
+To supply names and scores manually, put `definitions.json` in
+`%LOCALAPPDATA%\sludgemu\<title ID>\achievements\` before launch. Use the game's actual
+IDs and lowercase service configuration ID. Example format:
+
+```json
+{
+  "serviceConfigId": "12345678-1234-1234-1234-123456789abc",
+  "achievements": [
+    {"id": "1", "name": "First steps", "description": "Finish the tutorial", "score": 10, "secret": false}
+  ]
+}
+```
+
+The emulator maintains `progress.json` separately in that folder.
+
 ## Saved preferences
 
 Settings are saved in `%LOCALAPPDATA%\sludgemu\settings.ini`, shared across titles.

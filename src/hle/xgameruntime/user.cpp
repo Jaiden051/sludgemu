@@ -8,6 +8,7 @@
 
 #include "common/log.h"
 #include "hle/input/gameinput.h"
+#include "hle/xgameruntime/achievements.h"
 #include "hle/xgameruntime/async.h"
 #include "hle/xgameruntime/user.h"
 
@@ -132,6 +133,59 @@ typedef LocalUser* UserHandle;
 static UserHandle duplicate_user() {
     InterlockedIncrement(&g_local_user.refs);
     return &g_local_user;
+}
+
+bool local_user_handle(const void* user) {
+    return user == &g_local_user;
+}
+
+// XSAPI skips the Authorization and Signature headers when their lengths are zero.
+// This result is only available after the local response handler has been installed.
+struct TokenResult {
+    usize token_size, signature_size;
+    const char* token;
+    const char* signature;
+};
+static const char k_token_identity[] = "XUserGetTokenAndSignatureAsync";
+
+static HRESULT CALLBACK token_provider(XAsyncOp op, const XAsyncProviderData* data) {
+    switch (op) {
+    case XASYNC_OP_BEGIN:
+        return XAsyncSchedule(nullptr, data->async, 0);
+    case XASYNC_OP_DO_WORK:
+        XAsyncComplete(nullptr, data->async, S_OK, sizeof(TokenResult) + 1);
+        break;
+    case XASYNC_OP_GET_RESULT: {
+        auto* result = (TokenResult*)data->buffer;
+        char* empty = (char*)(result + 1);
+        *empty = 0;
+        *result = {0, 0, empty, empty};
+        break;
+    }
+    default:
+        break;
+    }
+    return S_OK;
+}
+
+static HRESULT WINAPI XUserGetTokenAndSignatureAsync(RuntimeSelf, UserHandle user, u32 options,
+                                                     const char* method, const char* url, usize header_count,
+                                                     const void* headers, usize size, const void* body,
+                                                     XAsyncBlock* async) {
+    if (!local_user_handle(user) || !method || !url || !async || (size && !body) || (header_count && !headers))
+        return E_INVALIDARG;
+    if (!achievement_intercept(method, url))
+        return E_NOTIMPL;
+    return XAsyncBegin(nullptr, async, nullptr, k_token_identity, k_token_identity, token_provider);
+}
+
+static HRESULT WINAPI XUserGetTokenAndSignatureResult(RuntimeSelf, XAsyncBlock* async, usize size,
+                                                      void* buffer, TokenResult** result, usize* used) {
+    if (!result || !buffer)
+        return E_INVALIDARG;
+    HRESULT hr = XAsyncGetResult(nullptr, async, k_token_identity, size, buffer, used);
+    *result = SUCCEEDED(hr) ? (TokenResult*)buffer : nullptr;
+    return hr;
 }
 
 static HRESULT WINAPI XUserDuplicateHandle(RuntimeSelf, UserHandle user, UserHandle* duplicated) {
@@ -389,9 +443,9 @@ static const RuntimeMethod k_XUser_methods[] = {
     {20, "XUserCheckPrivilege", (void*)&XUserCheckPrivilege},
     {21, "XUserResolvePrivilegeWithUiAsync", nullptr},
     {22, "XUserResolvePrivilegeWithUiResult", nullptr},
-    {23, "XUserGetTokenAndSignatureAsync", nullptr},
-    {24, "XUserGetTokenAndSignatureResultSize", nullptr},
-    {25, "XUserGetTokenAndSignatureResult", nullptr},
+    {23, "XUserGetTokenAndSignatureAsync", (void*)&XUserGetTokenAndSignatureAsync},
+    {24, "XUserGetTokenAndSignatureResultSize", (void*)&XAsyncGetResultSize},
+    {25, "XUserGetTokenAndSignatureResult", (void*)&XUserGetTokenAndSignatureResult},
     {26, "XUserGetTokenAndSignatureUtf16Async", nullptr},
     {27, "XUserGetTokenAndSignatureUtf16ResultSize", nullptr},
     {28, "XUserGetTokenAndSignatureUtf16Result", nullptr},

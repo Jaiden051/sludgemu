@@ -40,7 +40,10 @@ export function Titlebar() {
 
   const win = getCurrentWindow();
   return (
-    <header data-tauri-drag-region className="flex h-10 shrink-0 select-none items-center bg-[#101215] px-2">
+    <header
+      data-tauri-drag-region
+      className="flex h-10 shrink-0 select-none items-center border-b border-border/60 bg-[#0f1c1e]/35 px-2"
+    >
       <div className="flex-1" data-tauri-drag-region />
       <div className="flex items-center gap-1">
         <Button
