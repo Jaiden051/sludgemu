@@ -57,8 +57,10 @@ is local to this PC and title, not synced to Xbox. Server-evaluated events aren'
 Without a catalog, direct updates appear by ID. Games that check a catalog before reporting
 progress need matching definitions.
 
-**Automatic metadata (optional).** Set `OPENXBL_API_KEY` in the launching environment to
-your own [OpenXBL](https://xbl.io/) key. Keep it private. On the first launch without a
+**Automatic metadata (optional).** In launcher **Settings → Xbox achievements**, paste
+your [OpenXBL](https://xbl.io/) key and choose **Save key**. Select a game and click
+**Achievements** to see its list without playing. For direct command-line launches,
+set `OPENXBL_API_KEY` in the launching environment instead. On the first lookup without a
 catalog, SludgeMu requests definitions from OpenXBL using the decimal title ID before
 starting the game. If the title response lacks full definitions, you can also set
 `OPENXBL_XUID` to your numeric Xbox user ID to allow a player lookup for that title.

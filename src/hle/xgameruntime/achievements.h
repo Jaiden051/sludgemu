@@ -22,6 +22,8 @@ struct Achievement {
 // Initialize before starting the title. dir is its private data directory with a trailing backslash.
 bool achievements_init(const wchar_t* dir, u32 title_id);
 u32 achievements_title_id();
+// For the launcher's metadata-only child, before starting any title threads.
+std::string achievements_launcher_json(bool lookup_requested);
 void achievements_snapshot(std::vector<Achievement>& out, u64& version);
 bool achievements_take_toast(Achievement& out);
 bool achievements_pending();

@@ -27,6 +27,7 @@ std::atomic<u64> revision;
 std::wstring path;
 std::string scid;
 u32 title;
+const char* catalog_source;
 
 bool load(const std::wstring& file, Json& data) {
     FILE* f = _wfopen(file.c_str(), L"rb");
@@ -139,12 +140,16 @@ bool achievements_init(const wchar_t* dir, u32 title_id) {
     Json defs = Json::object(), state = Json::object();
     if (!title_id || !load(std::wstring(dir) + L"definitions.json", defs) || !load(path, state))
         return false;
+    catalog_source = "manual";
     if (defs.empty() && GetFileAttributesW((std::wstring(dir) + L"definitions.json").c_str()) == INVALID_FILE_ATTRIBUTES) {
+        catalog_source = nullptr;
         Json cache = Json::object();
         if (load(std::wstring(dir) + L"openxbl.json", cache) && cache["titleId"] == title_id &&
             cache["serviceConfigId"].is_string() && (!state.contains("serviceConfigId") ||
-            cache["serviceConfigId"] == state["serviceConfigId"]))
+            cache["serviceConfigId"] == state["serviceConfigId"])) {
             defs = std::move(cache);
+            catalog_source = "cache";
+        }
     }
     List list;
     std::string service;
@@ -218,6 +223,22 @@ bool achievements_init(const wchar_t* dir, u32 title_id) {
 }
 
 u32 achievements_title_id() { return title; }
+
+std::string achievements_launcher_json(bool lookup_requested) {
+    constexpr const char* medals[] = {"Unranked", "Bronze", "Silver", "Gold", "Platinum"};
+    Json rows = Json::array();
+    for (const auto& a : items) {
+        bool hidden = a.secret && !a.unlocked;
+        const char* description = hidden ? "Hidden until unlocked" :
+            !a.unlocked && !a.locked_description.empty() ? a.locked_description.c_str() : a.description.c_str();
+        rows.push_back({{"id", a.id}, {"name", hidden ? "Secret achievement" : a.name.c_str()},
+                        {"description", description}, {"score", a.score}, {"progress", a.progress},
+                        {"unlocked", a.unlocked}, {"rare", a.rare}, {"rarity", a.rarity_percent},
+                        {"medal", medals[(int)a.medal]}});
+    }
+    const char* source = catalog_source ? catalog_source : lookup_requested ? "failed" : "offline";
+    return Json{{"source", source}, {"items", std::move(rows)}}.dump();
+}
 
 void achievements_snapshot(std::vector<Achievement>& out, u64& version) {
     if (version == revision)

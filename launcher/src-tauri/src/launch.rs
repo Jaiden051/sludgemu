@@ -216,6 +216,10 @@ pub fn launch_blocking(
     let args = build_args(profile, &title_exe.display().to_string());
     let mut command = Command::new(&exe);
     command.args(&args);
+    // Keep credentials out of build_env, which is also used for the visible launch preview.
+    if let Err(error) = crate::achievements::configure(&mut command) {
+        eprintln!("Launching without stored OpenXBL settings: {error}");
+    }
     for (key, value) in build_env(profile).into_iter().chain(build_hotkey_env(hotkeys)) {
         command.env(key, value);
     }

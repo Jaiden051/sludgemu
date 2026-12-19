@@ -66,6 +66,9 @@ int main() {
     achievements_snapshot(list, revision);
     CHECK(list.size() == 2 && list[0].unlocked == toast.unlocked && list[1].secret && !list[1].progress);
     CHECK(list.size() == 2 && list[0].rare && !list[1].rare);
+    auto view = Json::parse(achievements_launcher_json(false));
+    CHECK(view["source"] == "manual" && view["items"][1]["name"] == "Secret achievement" &&
+          view["items"][1]["description"] == "Hidden until unlocked");
     CHECK(achievement_request("GET", (base + "?titleId=42&unlockedOnly=true").c_str(), nullptr, 0, response) == 200);
     data = Json::parse(response, nullptr, false);
     CHECK(data.is_object() && data["achievements"].size() == 1 && data["achievements"][0]["progressState"] == "Achieved");
@@ -124,6 +127,10 @@ int main() {
     achievements_snapshot(list, revision);
     CHECK(list.size() == 2 && list[1].unlocked == toast.unlocked && !list[1].rare && list[1].score == 15);
     CHECK(list.size() == 2 && !list[0].progress && list[0].locked_description == "Do it");
+    view = Json::parse(achievements_launcher_json(false));
+    CHECK(view["source"] == "cache" && view["items"][0]["description"] == "Do it" &&
+          view["items"][0]["score"] == 35 && view["items"][0]["rarity"] == 1.25 &&
+          view["items"][1]["unlocked"] == toast.unlocked);
     CHECK(!achievements_pending());
     CHECK(achievement_request("GET", (base + "/abc/2").c_str(), nullptr, 0, response) == 200);
     data = Json::parse(response, nullptr, false);

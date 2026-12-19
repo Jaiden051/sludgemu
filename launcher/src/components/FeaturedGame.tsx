@@ -1,8 +1,10 @@
+import { useState } from "react";
 import { motion } from "motion/react";
-import { LoaderCircle, MoreHorizontal, Play, Settings as SettingsIcon } from "lucide-react";
+import { LoaderCircle, MoreHorizontal, Play, Settings as SettingsIcon, Trophy } from "lucide-react";
 import type { TitleEntry } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { ArtworkImage } from "@/components/ArtworkImage";
+import { AchievementsDialog } from "@/components/Achievements";
 
 interface GameActionsProps {
   title: TitleEntry;
@@ -18,6 +20,8 @@ interface GameActionsProps {
  * window size), then compact Play + gear + manage actions.
  */
 export function FeaturedGame({ title, launching, onPlay, onGear, onManage }: GameActionsProps) {
+  const [achievementsOpen, setAchievementsOpen] = useState(false);
+
   return (
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto w-full max-w-[980px] px-6 pb-6 pt-5">
@@ -39,6 +43,10 @@ export function FeaturedGame({ title, launching, onPlay, onGear, onManage }: Gam
               {launching ? "Launching…" : "Play"}
             </Button>
           </motion.div>
+          <Button size="lg" variant="secondary" className="px-4" onClick={() => setAchievementsOpen(true)}>
+            <Trophy />
+            Achievements
+          </Button>
           <Button
             size="lg"
             variant="secondary"
@@ -64,6 +72,10 @@ export function FeaturedGame({ title, launching, onPlay, onGear, onManage }: Gam
           <p className="mt-4 max-w-2xl text-xs leading-relaxed text-muted-foreground">{title.description}</p>
         ) : null}
       </div>
+      <AchievementsDialog
+        title={achievementsOpen ? title : null}
+        onClose={() => setAchievementsOpen(false)}
+      />
     </div>
   );
 }
