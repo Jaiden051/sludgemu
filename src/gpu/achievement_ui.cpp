@@ -1,8 +1,12 @@
 #include "gpu/achievement_ui.h"
 
+#include <windows.h>
+#include <mmsystem.h>
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 
+#include "common/log.h"
 #include "hle/xgameruntime/achievements.h"
 #include "imgui.h"
 
@@ -10,6 +14,43 @@ namespace {
 Achievement toast;
 double started;
 constexpr float duration = 5.0f;
+
+void start_toast(double now) {
+    started = now;
+    // Mono PCM, synthesized once on the presenter thread. WinMM borrows the buffer asynchronously.
+    constexpr u32 rate = 22050, bytes = rate * sizeof(s16);
+    struct Wave {
+        char riff[4] = {'R', 'I', 'F', 'F'};
+        u32 length = 36 + bytes;
+        char format[8] = {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '};
+        u32 format_size = 16;
+        u16 encoding = WAVE_FORMAT_PCM, channels = 1;
+        u32 sample_rate = rate, byte_rate = bytes;
+        u16 alignment = sizeof(s16), bits = 16;
+        char data[4] = {'d', 'a', 't', 'a'};
+        u32 data_size = bytes;
+        s16 samples[rate];
+    };
+    static const Wave chime = [] {
+        Wave wave;
+        static_assert(sizeof(Wave) == 44 + bytes);
+        for (u32 i = 0; i < rate; ++i) {
+            float sample = 0, t = (float)i / rate;
+            for (float hz : {523.25f, 784.f, 1046.5f}) {
+                if (t <= 0)
+                    break;
+                float phase = 6.2831853f * hz * t;
+                float envelope = std::min(t * 160, 1.f) * std::exp(-7.f * t);
+                sample += envelope * (std::sin(phase) + .18f * std::sin(2.01f * phase));
+                t -= .095f;
+            }
+            wave.samples[i] = (s16)(7000 * sample * std::min(1.f, (rate - i - 1) / 440.f));
+        }
+        return wave;
+    }();
+    if (!PlaySoundA((const char*)&chime, nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT | SND_NOSTOP))
+        LOG_W_ONCE("overlay", "could not play achievement chime");
+}
 
 float ease(float x) {
     x = std::clamp(x, 0.0f, 1.0f);
@@ -42,7 +83,7 @@ void achievement_toast(ImFont* heading) {
     if (toast.name.empty()) {
         if (!achievements_take_toast(toast))
             return;
-        started = now;
+        start_toast(now);
     }
     // Expand the trophy medallion into a capsule, then reverse the motion on dismissal.
     float t = (float)(now - started);
@@ -127,7 +168,7 @@ void achievement_page(ImFont* heading) {
     ImGui::BeginDisabled(achievement_toast_active());
     if (ImGui::Button("Preview notification")) {
         toast = {"", "First steps", "", 10};
-        started = ImGui::GetTime();
+        start_toast(ImGui::GetTime());
     }
     ImGui::EndDisabled();
     ImGui::Spacing();
