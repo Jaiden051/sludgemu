@@ -100,14 +100,14 @@ bool download(u32 title_id, const wchar_t* header, Json& catalog) {
 } // namespace
 
 void openxbl_sync(const wchar_t* dir, u32 title_id) {
-    wchar_t header[512] = L"X-Authorization: ";
+    wchar_t header[544] = L"Accept-Language: en-US\r\nX-Authorization: ";
     wchar_t* key = header + wcslen(header);
     DWORD capacity = (DWORD)(ARRAY_COUNT(header) - (key - header));
     DWORD n = GetEnvironmentVariableW(L"OPENXBL_API_KEY", key, capacity);
     if (!n)
         return;
     SetEnvironmentVariableW(L"OPENXBL_API_KEY", nullptr);
-    std::wstring cache = std::wstring(dir) + L"openxbl.json";
+    std::wstring cache = std::wstring(dir) + openxbl_cache_name;
     if (GetFileAttributesW((std::wstring(dir) + L"definitions.json").c_str()) == INVALID_FILE_ATTRIBUTES &&
         GetFileAttributesW(cache.c_str()) == INVALID_FILE_ATTRIBUTES) {
         Json catalog;

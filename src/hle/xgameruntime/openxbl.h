@@ -4,6 +4,9 @@
 #include <nlohmann/json_fwd.hpp>
 #include <string>
 
+// Unqualified legacy caches may contain the account's default language.
+inline constexpr wchar_t openxbl_cache_name[] = L"openxbl.en-US.json";
+
 // Before guest startup only. Never sends local player state or progress.
 void openxbl_sync(const wchar_t* dir, u32 title_id);
 

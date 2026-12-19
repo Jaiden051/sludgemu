@@ -68,9 +68,12 @@ No local progress is sent and no remote unlocks are imported. Without a key, no 
 is made. An unavailable or incomplete response leaves local progress usable.
 
 Names, locked and unlocked descriptions, Gamerscore, secret flags and any supplied rarity
-are cached in `openxbl.json` next to `progress.json`. Rarity percentages are a snapshot,
-not a live player count. To refresh, remove only `openxbl.json` before the next online
-launch. A manual `definitions.json` takes priority and prevents requests.
+are requested in English (`en-US`) and cached in `openxbl.en-US.json` next to `progress.json`.
+The launcher and unlock notifications share this cache. Older `openxbl.json` files are left
+untouched and are not used; reconnect once with a key to fetch English metadata.
+Rarity percentages are a snapshot, not a live player count. To refresh, remove only
+`openxbl.en-US.json` before the next online launch. A manual `definitions.json`
+takes priority and prevents requests.
 
 To supply names and scores manually, put `definitions.json` in
 `%LOCALAPPDATA%\sludgemu\<title ID>\achievements\` before launch. Use the game's actual

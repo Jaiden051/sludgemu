@@ -8,6 +8,7 @@
 #include <mutex>
 #include <nlohmann/json.hpp>
 
+#include "hle/xgameruntime/openxbl.h"
 #include "hle/xgameruntime/user.h"
 
 namespace {
@@ -144,7 +145,7 @@ bool achievements_init(const wchar_t* dir, u32 title_id) {
     if (defs.empty() && GetFileAttributesW((std::wstring(dir) + L"definitions.json").c_str()) == INVALID_FILE_ATTRIBUTES) {
         catalog_source = nullptr;
         Json cache = Json::object();
-        if (load(std::wstring(dir) + L"openxbl.json", cache) && cache["titleId"] == title_id &&
+        if (load(std::wstring(dir) + openxbl_cache_name, cache) && cache["titleId"] == title_id &&
             cache["serviceConfigId"].is_string() && (!state.contains("serviceConfigId") ||
             cache["serviceConfigId"] == state["serviceConfigId"])) {
             defs = std::move(cache);

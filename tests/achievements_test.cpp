@@ -129,16 +129,30 @@ int main() {
     Json imported;
     CHECK(openxbl_catalog(42, rows, metadata, imported));
     CHECK(!imported["achievements"][0].contains("progressState"));
-    auto cache = dir + L"openxbl.json";
+    // The old unqualified cache may hold another language; only the en-US file is read.
+    auto legacy = dir + L"openxbl.json";
+    f = _wfopen(legacy.c_str(), L"wb");
+    if (!f)
+        return 1;
+    fputs(R"({"titleId":42,"serviceConfigId":"abc","achievements":[)"
+          R"({"id":"1","name":"Первый шаг","description":"Начало","score":15}]})", f);
+    CHECK(fclose(f) == 0);
+    CHECK(DeleteFileW(catalog.c_str()));
+    CHECK(achievements_init(dir.c_str(), 42));
+    achievements_snapshot(list, revision);
+    CHECK(list.size() == 1 && list[0].name == "Achievement #1" && list[0].progress == 100 && list[0].unlocked != 0);
+    view = Json::parse(achievements_launcher_json(false));
+    CHECK(view["source"] == "offline" && view["items"][0]["name"] == "Achievement #1");
+    auto cache = dir + L"openxbl.en-US.json";
     f = _wfopen(cache.c_str(), L"wb");
     if (!f)
         return 1;
     fputs(imported.dump().c_str(), f);
     CHECK(fclose(f) == 0);
-    CHECK(DeleteFileW(catalog.c_str()));
     CHECK(achievements_init(dir.c_str(), 42));
     achievements_snapshot(list, revision);
-    CHECK(list.size() == 2 && list[1].unlocked == toast.unlocked && !list[1].rare && list[1].score == 15);
+    CHECK(list.size() == 2 && list[1].name == "First" && list[1].unlocked == toast.unlocked &&
+          !list[1].rare && list[1].score == 15);
     CHECK(list.size() == 2 && !list[0].progress && list[0].locked_description == "Do it");
     view = Json::parse(achievements_launcher_json(false));
     CHECK(view["source"] == "cache" && view["items"][0]["description"] == "Do it" &&
@@ -167,6 +181,7 @@ int main() {
     rows[0]["rewards"][1]["value"] = "35g";
     CHECK(!openxbl_catalog(42, rows, Json::array(), imported));
     DeleteFileW(cache.c_str());
+    DeleteFileW(legacy.c_str());
     DeleteFileW(state.c_str());
     RemoveDirectoryW(folder);
     printf("Local achievements: %d failures\n", g_failures);
