@@ -673,8 +673,8 @@ static LivePso* g_live;
 static u32 g_live_count;
 static u32 g_live_cursor;
 
-static ID3D12PipelineState* live_pso_find(const u64* parts) {
-    AcquireSRWLockShared(&g_live_lock);
+// Both the live lookup and the claim on a missing description happen under g_live_lock.
+static ID3D12PipelineState* live_pso_find_locked(const u64* parts) {
     ID3D12PipelineState* found = nullptr;
     for (u32 i = 0; i != g_live_count; i++) {
         if (memcmp(g_live[i].parts, parts, sizeof(u64[PIPELINE_DIGEST_PARTS])) == 0) {
@@ -684,24 +684,15 @@ static ID3D12PipelineState* live_pso_find(const u64* parts) {
     }
     if (found)
         found->AddRef();
-    ReleaseSRWLockShared(&g_live_lock);
     return found;
 }
 
-static void live_pso_insert(const u64* parts, ID3D12PipelineState* pso) {
-    AcquireSRWLockExclusive(&g_live_lock);
-    for (u32 i = 0; i != g_live_count; i++) {
-        if (memcmp(g_live[i].parts, parts, sizeof(u64[PIPELINE_DIGEST_PARTS])) == 0) {
-            ReleaseSRWLockExclusive(&g_live_lock);
-            return;
-        }
-    }
+// Only the owner of the missing description can publish it.
+static void live_pso_insert_locked(const u64* parts, ID3D12PipelineState* pso) {
     if (!g_live)
         g_live = (LivePso*)malloc(LIVE_PSO_MAX * sizeof(LivePso));
-    if (!g_live) {
-        ReleaseSRWLockExclusive(&g_live_lock);
+    if (!g_live)
         return;
-    }
     // References come only through the cache while it is held exclusively, so a count of one (ours)
     // can't grow meanwhile.
     u32 kept = 0;
@@ -729,7 +720,57 @@ static void live_pso_insert(const u64* parts, ID3D12PipelineState* pso) {
     memcpy(g_live[slot].parts, parts, sizeof(u64[PIPELINE_DIGEST_PARTS]));
     pso->AddRef();
     g_live[slot].pso = pso;
+}
+
+// Distinct console keys can reach the same desktop description on different workers. Only
+// link active creators; the caller owns the digest until this scope leaves. Never hold the
+// lock across disk or driver calls. A failed creator leaves the next caller free to retry.
+struct PipelineBuild {
+    const u64* parts = nullptr;
+    PipelineBuild* next = nullptr;
+    ID3D12PipelineState* result = nullptr;
+    bool contended = false;
+
+    ID3D12PipelineState* claim(const u64* description, bool cacheable);
+    ~PipelineBuild();
+};
+
+static PipelineBuild* g_builds;
+static CONDITION_VARIABLE g_build_done = CONDITION_VARIABLE_INIT;
+
+ID3D12PipelineState* PipelineBuild::claim(const u64* description, bool cacheable) {
+    AcquireSRWLockExclusive(&g_live_lock);
+    ID3D12PipelineState* live;
+    while (!(live = live_pso_find_locked(description)) && cacheable) {
+        PipelineBuild* owner = g_builds;
+        while (owner && memcmp(owner->parts, description, sizeof(PipelineDigest::parts)) != 0)
+            owner = owner->next;
+        if (!owner) {
+            parts = description;
+            next = g_builds;
+            g_builds = this;
+            break;
+        }
+        owner->contended = true;
+        SleepConditionVariableSRW(&g_build_done, &g_live_lock, INFINITE, 0);
+    }
     ReleaseSRWLockExclusive(&g_live_lock);
+    return live;
+}
+
+PipelineBuild::~PipelineBuild() {
+    if (!parts)
+        return;
+    AcquireSRWLockExclusive(&g_live_lock);
+    PipelineBuild** link = &g_builds;
+    while (*link != this)
+        link = &(*link)->next;
+    *link = next;
+    if (result)
+        live_pso_insert_locked(parts, result);
+    ReleaseSRWLockExclusive(&g_live_lock);
+    if (contended)
+        WakeAllConditionVariable(&g_build_done);
 }
 
 static void live_pso_reset() {
@@ -747,7 +788,8 @@ HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
                             HRESULT (*create)(void* context, const D3D12_CACHED_PIPELINE_STATE& cached,
                                               ID3D12PipelineState** out),
                             void* context, ID3D12PipelineState** out, PipelineOrigin* origin) {
-    if (ID3D12PipelineState* live = live_pso_find(digest.parts)) {
+    PipelineBuild build;
+    if (ID3D12PipelineState* live = build.claim(digest.parts, key != 0)) {
         *out = live;
         *origin = PIPELINE_FROM_STORE;
         return S_OK;
@@ -782,7 +824,7 @@ HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
             free(blob);
             if (SUCCEEDED(hr)) {
                 *origin = PIPELINE_FROM_STORE;
-                live_pso_insert(digest.parts, *out);
+                build.result = *out;
                 return hr;
             }
             // Out of memory or a lost/reset device says nothing about the blob: never delete valid cached
@@ -817,8 +859,7 @@ HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
                 HRESULT hr2 = make(cached, PROF_PSO_DRIVER_ALIAS);
                 free(blob2);
                 if (SUCCEEDED(hr2)) {
-                    if (key)
-                        live_pso_insert(digest.parts, *out);
+                    build.result = *out;
                     *origin = PIPELINE_FROM_STORE;
                     return hr2;
                 }
@@ -838,8 +879,8 @@ HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
     HRESULT hr = make(none, PROF_PSO_DRIVER_COLD);
     if (SUCCEEDED(hr) && key && g_store.open)
         keep(key, digest, *out);
-    if (SUCCEEDED(hr) && key)
-        live_pso_insert(digest.parts, *out);
+    if (SUCCEEDED(hr))
+        build.result = *out;
     return hr;
 }
 

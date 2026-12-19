@@ -1,7 +1,9 @@
 // The pipeline store on the machine's GPU: a compute pipeline is compiled and kept, then made from its
 // kept blob; a blob kept under the key of another pipeline (made from another description) isn't handed to
 // the driver: deleted, and the pipeline compiled again; a damaged file is never handed to the driver; stores
-// of other drivers are removed when the store opens. Skipped without a D3D12 device.
+// of other drivers are removed when the store opens. Concurrent makers of one description under different
+// keys share a single driver creation, each holding a reference it releases on its own, and a creation that
+// fails is retried. Skipped without a D3D12 device.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -92,6 +94,93 @@ static bool make(ID3D12Device* device, D3D12_COMPUTE_PIPELINE_STATE_DESC& d, u64
     if (pso)
         pso->Release();
     return SUCCEEDED(hr) && pso;
+}
+
+// Exercise the live cache without disk hits. All makers retain their references until the join.
+struct ConcurrentMake {
+    ID3D12Device* device;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC desc;
+    PipelineDigest digest;
+    HANDLE start;
+    volatile LONG calls;
+    bool fail_first;
+};
+
+static HRESULT create_counted(void* context, const D3D12_CACHED_PIPELINE_STATE& cached,
+                              ID3D12PipelineState** out) {
+    auto* m = (ConcurrentMake*)context;
+    if (InterlockedIncrement(&m->calls) == 1 && m->fail_first)
+        return E_FAIL;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC d = m->desc;
+    d.CachedPSO = cached;
+    return m->device->CreateComputePipelineState(&d, IID_PPV_ARGS(out));
+}
+
+struct ConcurrentWorker {
+    ConcurrentMake* make;
+    u64 key;
+    ID3D12PipelineState* pso;
+    PipelineOrigin origin;
+    HRESULT hr;
+};
+
+static DWORD WINAPI concurrent_make_worker(void* p) {
+    auto* w = (ConcurrentWorker*)p;
+    WaitForSingleObject(w->make->start, INFINITE);
+    w->hr = pipeline_store_make(w->key, w->make->digest, create_counted, w->make, &w->pso, &w->origin);
+    return 0;
+}
+
+static void concurrent_make_round(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
+                                  bool fail_first) {
+    ConcurrentMake m = {device, desc, {}, CreateEventW(nullptr, TRUE, FALSE, nullptr), 0, fail_first};
+    CHECK(m.start);
+    if (!m.start)
+        return;
+    m.digest.parts[0] = pipeline_digest_hash(desc.CS.pShaderBytecode, desc.CS.BytecodeLength);
+    m.digest.parts[PIPELINE_DIGEST_SIGNATURE] = pipeline_digest_signature(desc.pRootSignature);
+    ConcurrentWorker workers[8] = {};
+    HANDLE threads[ARRAY_COUNT(workers)];
+    for (u32 i = 0; i < ARRAY_COUNT(workers); i++) {
+        workers[i].make = &m;
+        workers[i].key = 1 + i;
+        threads[i] = CreateThread(nullptr, 0, concurrent_make_worker, &workers[i], 0, nullptr);
+        CHECK(threads[i]);
+    }
+    SetEvent(m.start);
+    for (HANDLE thread : threads) {
+        if (!thread)
+            continue;
+        // Never tear down the device or borrowed DXIL underneath a stuck worker.
+        if (WaitForSingleObject(thread, 30000) != WAIT_OBJECT_0)
+            abort();
+        CloseHandle(thread);
+    }
+    CloseHandle(m.start);
+    CHECK(m.calls == 1 + fail_first);
+    ID3D12PipelineState* shared = nullptr;
+    u32 failed = 0, compiled = 0;
+    for (const auto& w : workers) {
+        if (FAILED(w.hr)) {
+            CHECK(w.hr == E_FAIL && !w.pso);
+            failed++;
+        } else {
+            CHECK(w.pso && (!shared || shared == w.pso));
+            compiled += w.origin == PIPELINE_COMPILED;
+            if (!shared)
+                shared = w.pso;
+            else if (w.pso)
+                w.pso->Release();
+        }
+    }
+    CHECK(failed == (u32)fail_first && compiled == 1);
+    if (shared) {
+        ID3DBlob* blob = nullptr;
+        CHECK(SUCCEEDED(shared->GetCachedBlob(&blob)) && blob);
+        if (blob)
+            blob->Release();
+        shared->Release();
+    }
 }
 
 void test_pipeline_store() {
@@ -352,6 +441,10 @@ void test_pipeline_store() {
     pipeline_store_close();
     CHECK(!pipeline_store_has(key_a));
     CHECK(make(g.device, da, key_a, &origin) && origin == PIPELINE_COMPILED); // closed: compiled
+    pipeline_store_close();
+    concurrent_make_round(g.device, da, false);
+    concurrent_make_round(g.device, db, true);
+    pipeline_store_close();
     shader_cache_close();
     remove_tree(root);
     signature->Release();
