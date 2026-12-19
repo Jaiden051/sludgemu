@@ -14,10 +14,22 @@
 namespace {
 Achievement toast;
 double started;
-constexpr float duration = 5.0f;
+float toast_duration() {
+    return toast.rare ? 8.f : 5.f;
+}
 
 void start_toast(double now) {
     started = now;
+    wchar_t base[MAX_PATH], file[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH);
+    // Async PlaySound can report success before it discovers a missing file.
+    if (n && n < MAX_PATH &&
+        _snwprintf_s(file, MAX_PATH, _TRUNCATE, L"%s\\sludgemu\\%s", base,
+                     toast.rare ? L"achievement-rare.wav" : L"achievement.wav") >= 0 &&
+        GetFileAttributesW(file) != INVALID_FILE_ATTRIBUTES &&
+        PlaySoundW(file, nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT | SND_NOSTOP))
+        return;
+
     // Mono PCM, synthesized once on the presenter thread. WinMM borrows the buffer asynchronously.
     constexpr u32 rate = 22050, bytes = rate * sizeof(s16);
     struct Wave {
@@ -57,6 +69,34 @@ float ease(float x) {
     x = std::clamp(x, 0.0f, 1.0f);
     return x * x * (3 - 2 * x);
 }
+
+// A cut gem: offset its table and facets as the light moves across the face.
+void diamond(ImDrawList* dl, ImVec2 c, float r, float t, float alpha) {
+    float turn = std::sin(t * 3.5f);
+    auto point = [&](float x, float y) { return ImVec2(c.x + x * r, c.y + y * r); };
+    auto white = IM_COL32(255, 255, 255, (int)(255 * alpha));
+    auto left = point(-1, -.28f), right = point(1, -.28f), tip = point(0, .96f);
+    auto top_l = point(-.57f, -.8f), top_r = point(.57f, -.8f);
+    auto l = point(-.44f + turn * .22f, -.28f), m = point(turn * .25f, -.8f);
+    auto b = point(.44f + turn * .22f, -.28f);
+    dl->AddTriangleFilled(left, right, tip, IM_COL32(140, 255, 235, (int)(100 * alpha)));
+    dl->AddTriangleFilled(l, b, tip, IM_COL32(240, 255, 255, (int)((120 + 70 * turn) * alpha)));
+    dl->AddQuadFilled(left, top_l, top_r, right, IM_COL32(255, 255, 255, (int)(175 * alpha)));
+    ImVec2 outline[] = {left, top_l, top_r, right, tip};
+    dl->AddPolyline(outline, 5, white, r * .09f, ImDrawFlags_Closed);
+    dl->AddLine(left, right, white, r * .07f);
+    for (auto v : {l, b}) {
+        dl->AddLine(m, v, white, r * .065f);
+        dl->AddLine(v, tip, white, r * .065f);
+    }
+    float flash = std::max(0.f, std::cos(t * 4.f)) * .34f;
+    if (flash > 0) {
+        ImVec2 s = point(.76f, -.62f);
+        float d = flash * r;
+        dl->AddLine(ImVec2(s.x - d, s.y), ImVec2(s.x + d, s.y), white, r * .08f);
+        dl->AddLine(ImVec2(s.x, s.y - d), ImVec2(s.x, s.y + d), white, r * .08f);
+    }
+}
 } // namespace
 
 void achievement_trophy(ImDrawList* dl, ImVec2 center, float radius, u32 color) {
@@ -79,7 +119,7 @@ bool achievement_toast_active() {
 
 void achievement_toast(ImFont* heading) {
     double now = ImGui::GetTime();
-    if (!toast.name.empty() && now - started >= duration)
+    if (!toast.name.empty() && now - started >= toast_duration())
         toast = {};
     if (toast.name.empty()) {
         if (!achievements_take_toast(toast))
@@ -88,9 +128,9 @@ void achievement_toast(ImFont* heading) {
     }
     // Expand the trophy medallion into a capsule, then reverse the motion on dismissal.
     float t = (float)(now - started);
-    float phase = std::min(t, duration - t);
+    float phase = std::min(t, toast_duration() - t);
     float alpha = ease(phase / .18f);
-    float open = ease((phase - .18f) / .34f);
+    float open = ease((phase - (toast.rare ? .65f : .18f)) / .34f);
     if (!alpha)
         return;
     ImDrawList* dl = ImGui::GetForegroundDrawList();
@@ -109,7 +149,9 @@ void achievement_toast(ImFont* heading) {
     const char* text = toast.name.c_str();
     const char* end = nullptr;
     float length = heading->CalcTextSizeA(size, 390 * scale - prefix, 0, text, nullptr, &end).x;
-    float full = std::max(340 * scale, 125 * scale + length + prefix + (*end ? 20 * scale : 0));
+    const char* label = toast.rare ? "Rare achievement unlocked" : "Achievement unlocked";
+    float label_width = regular->CalcTextSizeA(18 * scale, FLT_MAX, 0, label).x;
+    float full = std::max(340 * scale, 125 * scale + std::max(label_width, length + prefix + (*end ? 20 * scale : 0)));
     float w = 2 * r + open * (full - 2 * r);
     u32 pos = achievements_position();
     float margin = 30 * scale;
@@ -122,14 +164,21 @@ void achievement_toast(ImFont* heading) {
                       IM_COL32(0, 0, 0, (int)(65 * alpha)), r + 2 * scale);
     dl->AddRectFilled(a, b, IM_COL32(16, 124, 16, (int)(255 * alpha)), r);
     dl->AddCircleFilled(ImVec2(x + r, y), r * .8f, IM_COL32(0, 0, 0, (int)(38 * alpha)));
-    achievement_trophy(dl, ImVec2(x + r, y), 19 * scale, white);
+    if (toast.rare) {
+        float pulse = std::fmod(t * .75f, 1.f);
+        dl->AddCircle(ImVec2(x + r, y), r * (.65f + .34f * pulse),
+                      IM_COL32(205, 255, 248, (int)(180 * alpha * (1 - pulse))), 0, 2 * scale);
+        diamond(dl, ImVec2(x + r, y), 22 * scale * ease(t / .36f), t, alpha);
+    } else {
+        achievement_trophy(dl, ImVec2(x + r, y), 19 * scale, white);
+    }
     if (open <= .62f)
         return;
     float reveal = ease((open - .62f) / .38f);
     white = IM_COL32(255, 255, 255, (int)(255 * reveal));
     float tx = x + (76 + 12 * reveal) * scale;
     dl->PushClipRect(ImVec2(tx, a.y), ImVec2(b.x - 24 * scale, b.y), true);
-    dl->AddText(regular, 18 * scale, ImVec2(tx, y - 23 * scale), white, "Achievement unlocked");
+    dl->AddText(regular, 18 * scale, ImVec2(tx, y - 23 * scale), white, label);
     if (toast.score) {
         dl->AddText(heading, size, ImVec2(tx, y + scale), white, score);
         ImVec2 g(tx + points + 15 * scale, y + 12 * scale);
@@ -208,7 +257,10 @@ void achievement_card(const Achievement& a, ImFont* heading) {
     ImVec2 icon(p.x + 2.1f * h, p.y + height / 2);
     dl->AddCircleFilled(icon, h * 1.48f, IM_COL32(25, 27, 30, 255));
     dl->AddCircle(icon, h * 1.45f, color, 0, h * .09f);
-    achievement_trophy(dl, icon, h * .83f, color);
+    if (a.rare)
+        diamond(dl, icon, h * .94f, 0, 1);
+    else
+        achievement_trophy(dl, icon, h * .83f, color);
     dl->AddText(heading, h, ImVec2(x, p.y + pad), IM_COL32_WHITE, name, nullptr, title_width);
     dl->AddText(heading, h, ImVec2(right - sw, p.y + pad), IM_COL32_WHITE, score);
     if (*description)
@@ -246,12 +298,19 @@ void achievement_page(ImFont* heading) {
     ImGui::PushFont(heading, 0);
     ImGui::TextUnformatted("Achievements");
     ImGui::PopFont();
-    float preview_x = width - ImGui::CalcTextSize("Preview notification").x - ImGui::GetStyle().FramePadding.x * 2;
+    float preview_x = width - ImGui::CalcTextSize("Preview notification").x - ImGui::CalcTextSize("Preview rare").x
+                      - ImGui::GetStyle().FramePadding.x * 4 - ImGui::GetStyle().ItemSpacing.x;
     if (preview_x > ImGui::GetItemRectSize().x + h)
         ImGui::SameLine(preview_x);
     ImGui::BeginDisabled(achievement_toast_active());
     if (ImGui::Button("Preview notification")) {
         toast = {"", "First steps", "", 10};
+        start_toast(ImGui::GetTime());
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Preview rare")) {
+        toast = {"", "Against the odds", "", 50};
+        toast.rare = true;
         start_toast(ImGui::GetTime());
     }
     ImGui::EndDisabled();

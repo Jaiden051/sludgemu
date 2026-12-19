@@ -14,6 +14,7 @@ struct Achievement {
     bool secret = false;
     u64 unlocked = 0; // UTC Unix seconds, zero while locked
     Medal medal = Medal::Unranked;
+    bool rare = false;
 };
 
 // Initialize before starting the title. dir is its private data directory with a trailing backslash.

@@ -152,7 +152,8 @@ bool achievements_init(const wchar_t* dir, u32 title_id) {
         if (!d.is_object() || !d["id"].is_string() || !d["name"].is_string() ||
             (d.contains("description") && !d["description"].is_string()) ||
             (d.contains("score") && (!d["score"].is_number_unsigned() || d["score"] > UINT32_MAX)) ||
-            (d.contains("secret") && !d["secret"].is_boolean()))
+            (d.contains("secret") && !d["secret"].is_boolean()) ||
+            (d.contains("rare") && !d["rare"].is_boolean()))
             return false;
         auto id = d["id"].get<std::string>();
         if (!valid_id(id) || !valid_id(d["name"].get_ref<const std::string&>()) ||
@@ -161,6 +162,7 @@ bool achievements_init(const wchar_t* dir, u32 title_id) {
         list.push_back({id, d["name"].get<std::string>(), d.value("description", ""), d.value("score", 0u),
                         0, d.value("secret", false)});
         Achievement& a = list.back();
+        a.rare = d.value("rare", false);
         if (!d.contains("tier")) {
             a.medal = a.score >= 100 ? Medal::Platinum : a.score >= 50 ? Medal::Gold :
                       a.score >= 20 ? Medal::Silver : a.score ? Medal::Bronze : Medal::Unranked;

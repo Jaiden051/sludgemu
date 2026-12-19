@@ -43,7 +43,7 @@ int main() {
     FILE* f = _wfopen(catalog.c_str(), L"wb");
     if (!f)
         return 1;
-    fputs(R"({"serviceConfigId":"abc","achievements":[{"id":"1","name":"First steps","score":10},)"
+    fputs(R"({"serviceConfigId":"abc","achievements":[{"id":"1","name":"First steps","score":10,"rare":true},)"
           R"({"id":"2","name":"Hidden","secret":true}]})", f);
     fclose(f);
     CHECK(achievements_init(dir.c_str(), 42));
@@ -57,12 +57,14 @@ int main() {
     CHECK(post(unlock) == 200);
     CHECK(post(unlock) == 200);
     CHECK(achievements_take_toast(toast) && toast.name == "First steps" && toast.score == 10 && toast.unlocked);
+    CHECK(toast.rare && toast.medal == Medal::Bronze);
     CHECK(!achievements_take_toast(toast));
     CHECK(achievements_init(dir.c_str(), 42));
     CHECK(post(unlock) == 200);
     CHECK(!achievements_pending());
     achievements_snapshot(list, revision);
     CHECK(list.size() == 2 && list[0].unlocked == toast.unlocked && list[1].secret && !list[1].progress);
+    CHECK(list.size() == 2 && list[0].rare && !list[1].rare);
     CHECK(achievement_request("GET", (base + "?titleId=42&unlockedOnly=true").c_str(), nullptr, 0, response) == 200);
     data = Json::parse(response, nullptr, false);
     CHECK(data.is_object() && data["achievements"].size() == 1 && data["achievements"][0]["progressState"] == "Achieved");
@@ -90,6 +92,10 @@ int main() {
     for (usize i = 0; i < std::min(list.size(), ARRAY_COUNT(expected)); ++i)
         CHECK(list[i].medal == expected[i]);
     CHECK(list.size() > 8 && list[8].score == 10 && list[1].unlocked == toast.unlocked);
+    CHECK(list.size() > 7 && !list[7].rare);
+    tiers[0]["rare"] = "true";
+    CHECK(!load_tiers());
+    tiers[0].erase("rare");
     tiers[0]["tier"] = "invalid";
     CHECK(!load_tiers());
 
