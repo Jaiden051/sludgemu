@@ -107,13 +107,14 @@ static ID3D12CommandList* record_deferred(ConsoleCommandQueue* self, const Defer
 // threads go on, so a retire point they take meanwhile includes the uploads. Queue lock held, nothing
 // held back before it.
 static void run_uploads(ConsoleCommandQueue* self, u64 number) {
-    u64 tu0 = (prof_enabled() && (texture_sync_pending() || number)) ? prof_now_qpc() : 0;
+    bool pending = texture_sync_pending();
+    u64 tu0 = (prof_enabled() && (pending || number)) ? prof_now_qpc() : 0;
     TextureUploadSources sources;
     sources.count = 0;
     u32 entry = 0;
     ID3D12GraphicsCommandList8* list = nullptr;
     bool recorded = false;
-    if (texture_sync_pending())
+    if (pending)
         list = gpu_list_pool_begin(&self->uploaders, gpu_queue_completed(self->slot), &entry);
     if (list) {
         self->scratch.slot = self->staging.slot = self->slot;
@@ -183,8 +184,9 @@ static volatile LONG64 g_uploads_trim_ms = 0;
 // its own queue then). When `ran` is non-null, `*ran` is true if uploads were drained (or nothing was
 // pending). When `all_drained_out` is non-null, `*all_drained_out` is true only if all pending uploads were
 // completely drained (not waiting for device writes and not skipped due to `try_only` lock contention).
+// A caller that just polled can skip the initial probe, never the recheck under the lock.
 static bool run_uploads_on_tile_queue(bool try_only = false, bool* ran = nullptr,
-                                      bool* all_drained_out = nullptr) {
+                                      bool* all_drained_out = nullptr, bool pending = false) {
     if (ran)
         *ran = false;
     if (all_drained_out)
@@ -193,7 +195,7 @@ static bool run_uploads_on_tile_queue(bool try_only = false, bool* ran = nullptr
     u32 slot = gpu_tile_queue_slot();
     if (!queue || slot == GPU_NO_QUEUE)
         return false;
-    if (!texture_sync_pending()) {
+    if (!pending && !texture_sync_pending()) {
         // Opportunistic idle trim on this existing submit cadence (the trims after uploads only
         // run when uploads ran): due-gated by the shared throttle above (and each ring's own
         // look_at inside trim) and a non-blocking lock try, so a no-upload submission never
@@ -353,7 +355,7 @@ static void drain_wake_uploads(PassFn pass) {
 // Queue lock held.
 static void follow_fills(ID3D12CommandQueue* desktop) {
     if (console_descriptor_fills_waiting() && texture_sync_pending())
-        run_uploads_on_tile_queue(); // textures other threads made since this submission's uploads
+        run_uploads_on_tile_queue(false, nullptr, nullptr, true);
     console_descriptor_follow_fills(desktop);
 }
 
@@ -616,7 +618,7 @@ static void CALLBACK backlog_wakeup(void* context, BOOLEAN) {
     ConsoleCommandQueue* self = (ConsoleCommandQueue*)context;
     bool ran = false;
     if (backlog_needs_uploads_shared(self) && texture_sync_pending())
-        run_uploads_on_tile_queue(true, &ran);
+        run_uploads_on_tile_queue(true, &ran, nullptr, true);
     AcquireSRWLockExclusive(&self->lock);
     disarm_if_fired(self->backlog);
     backlog_run(self, ran);
@@ -838,7 +840,7 @@ static void upload_textures(ConsoleCommandQueue* self) {
     if (self->type == D3D12_COMMAND_LIST_TYPE_COPY || !texture_sync_pending())
         return;
     // Not held back with the queue's work: the tile queue waits for none of it.
-    if (run_uploads_on_tile_queue())
+    if (run_uploads_on_tile_queue(false, nullptr, nullptr, true))
         return;
     if (self->backlog.count) {
         if (backlog_back(&self->backlog)->kind == BACKLOG_UPLOAD)

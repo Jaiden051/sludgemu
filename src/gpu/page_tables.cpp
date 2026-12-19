@@ -2433,8 +2433,8 @@ static Array<u64> s_deferred;   // units listed again for the next flush
 static Array<PageRun> s_runs;   // of changed-dword and partial-subpage uploads
 static Array<WorkCandidate> s_candidates;
 static Array<MemWatchTakeOp> s_mem_ops;
-static Array<bool> s_taken_out;
-static Array<bool> s_watched_out; // whether a unit's watch was still armed when the batch took its page
+static bool* s_batch_results;
+static u32 s_batch_capacity;
 static Array<u16> s_take_masks;   // 4 KiB sub-page mask per entry of s_mem_ops
 static PageRun s_page_runs[PT_PAGE_MAX_RUNS];
 
@@ -2453,8 +2453,6 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
     s_deferred.count = 0;
     s_candidates.count = 0;
     s_mem_ops.count = 0;
-    s_taken_out.count = 0;
-    s_watched_out.count = 0;
     s_take_masks.count = 0;
     u32 take = 0; // this flush's take point, once a unit is taken
     const bool dev_out = mem_device_writes_outstanding();
@@ -2497,8 +2495,6 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
             op_take_first = op_watch;
             op_take_count = 1;
             s_mem_ops.push({(const void*)u->va, MEM_PAGE_SIZE, true, true});
-            s_taken_out.push(false);
-            s_watched_out.push(false);
             s_take_masks.push(0xFFFFu);
         } else {
             if (need_watch || to_take) {
@@ -2506,8 +2502,6 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
                 // non-zero this also reports whether an unreported CPU write ended the watch.
                 op_watch = s_mem_ops.count;
                 s_mem_ops.push({(const void*)u->va, MEM_PAGE_SIZE, true, false});
-                s_taken_out.push(false);
-                s_watched_out.push(false);
                 s_take_masks.push(0);
             }
             if (to_take) {
@@ -2524,8 +2518,6 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
                     u32 bits = hp - start;
                     u16 run_mask = bits >= 16 ? 0xFFFFu : (u16)(((1u << bits) - 1u) << start);
                     s_mem_ops.push({(const void*)(u->va + (u64)start * 4096), (u64)bits * 4096, false, true});
-                    s_taken_out.push(false);
-                    s_watched_out.push(false);
                     s_take_masks.push(run_mask);
                     op_take_count++;
                 }
@@ -2533,9 +2525,18 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
         }
         s_candidates.push({u, key, op_watch, op_take_first, op_take_count, to_take, fresh, need_watch});
     }
+    // The batch initializes both result spans, including invalid ops. Match the input's
+    // geometric growth without pushing and clearing two booleans per operation.
+    if (s_mem_ops.count > s_batch_capacity) {
+        s_batch_capacity = s_mem_ops.capacity;
+        s_batch_results = (bool*)realloc(s_batch_results, 2 * sizeof(bool) * s_batch_capacity);
+        if (!s_batch_results)
+            FATAL("out of memory for GPU page tables");
+    }
+    bool* taken = s_batch_results;
+    bool* watched = taken ? taken + s_mem_ops.count : nullptr;
     if (s_mem_ops.count)
-        mem_watch_and_take_batch(s_mem_ops.items, s_mem_ops.count, WATCH_CLIENT, s_taken_out.items,
-                                 s_watched_out.items);
+        mem_watch_and_take_batch(s_mem_ops.items, s_mem_ops.count, WATCH_CLIENT, taken, watched);
     for (u32 i = 0; i < s_candidates.count; i++) {
         const WorkCandidate& c = s_candidates.items[i];
         Unit* u = c.u;
@@ -2544,7 +2545,7 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
         // write in title memory only. It goes up with this flush (title memory is read after the take),
         // or a later copy back would put the tile's older contents over the write. The batch armed the
         // watch again.
-        if (c.to_take && !c.need_watch && !s_watched_out.items[c.op_watch]) {
+        if (c.to_take && !c.need_watch && !watched[c.op_watch]) {
             u->flags |= UNIT_DIRTY;
             g_pt.counters.unreported_writes++;
         }
@@ -2578,7 +2579,7 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
             u16 newly_taken = 0;
             bool any_failed = false;
             for (u32 k = 0; k < c.op_take_count; k++) {
-                if (s_taken_out.items[c.op_take_first + k])
+                if (taken[c.op_take_first + k])
                     newly_taken |= s_take_masks.items[c.op_take_first + k];
                 else
                     any_failed = true;
@@ -3195,6 +3196,7 @@ static void flush_locked() {
     // fit the final list.
     bool premap = g_pt.premap;
     u32 upload_pos = 0;
+    u64 rem_bytes = total_bytes;
     u32 unviewed[GPU_TILE_MAX_HEAPS];
     u32 unviewed_count = 0;
     if (total_bytes > PT_STAGING_CHUNK || premap) {
@@ -3243,12 +3245,10 @@ static void flush_locked() {
                 g_pt.next_list = (g_pt.next_list + 1) % COPY_LISTS;
                 g_pt.last_submission = number;
             }
+            rem_bytes -= slice_bytes;
             upload_pos = end;
         }
     }
-    u64 rem_bytes = 0;
-    for (u32 i = upload_pos; i < s_uploads.count; i++)
-        rem_bytes += s_uploads.items[i].staged_bytes;
     CopyList& l = g_pt.lists[g_pt.next_list];
     bool has_list_work = (upload_pos < s_uploads.count) || gpu_directory_pending() || returning || gpu_eager_pending();
     bool recording = false;
