@@ -327,6 +327,44 @@ inline u16 pt_mask_run_bits(u32 start, u32 count) {
     return count >= 16 ? 0xFFFFu : (u16)(((1u << count) - 1u) << start);
 }
 
+// How many sub-pages a mask holds.
+inline u32 pt_mask_parts(u16 mask) {
+    u32 v = mask;
+    v = v - ((v >> 1) & 0x5555u);
+    v = (v & 0x3333u) + ((v >> 2) & 0x3333u);
+    v = (v + (v >> 4)) & 0x0F0Fu;
+    return (v + (v >> 8)) & 0x1Fu;
+}
+
+// Write watches laid out over a mask of sub-pages: coarse, a watch per run of the mask; fine, a watch per
+// sub-page. A unit found with PT_FINE_MANY_PARTS sub-pages written at once is watched coarse for its next
+// PT_FINE_COARSE_ARMS arms (see Watch layouts in gpu/page_tables.cpp).
+#define PT_FINE_MANY_PARTS  8
+#define PT_FINE_COARSE_ARMS 32
+
+// The next watch at or after sub-page `*at` as a run (`*count` 1 when fine), as pt_mask_next_run.
+inline bool pt_watch_next(u16 layout, bool fine, u32* at, u32* start, u32* count) {
+    if (!pt_mask_next_run(layout, at, start, count))
+        return false;
+    if (fine) {
+        *at = *start + 1;
+        *count = 1;
+    }
+    return true;
+}
+
+// Whether the run of `count` sub-pages from `start` is one watch of a layout (see pt_watch_next).
+inline bool pt_watch_in_layout(u16 layout, bool fine, u32 start, u32 count) {
+    u16 bits = pt_mask_run_bits(start, count);
+    if ((layout & bits) != bits)
+        return false;
+    if (fine)
+        return count == 1;
+    bool before = start > 0 && (layout & (1u << (start - 1)));
+    bool after = start + count < 16 && (layout & (1u << (start + count)));
+    return !before && !after;
+}
+
 // Stack-local per-pass pin batch for descriptor mirroring: defers and coalesces view_refs unpins,
 // transfers pending unpins directly to matching acquires with zero atomics, and pre-acquires a small
 // credit batch on repeat hits to the same single-page span. Entries always match exact page-aligned

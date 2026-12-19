@@ -584,12 +584,17 @@ void mem_give_pages(const void* base, u64 size);
 // `watched_out[i]` tells whether `watch_client` already watched exactly that op's range when the batch
 // ran (watching ops only): one that watched it before and doesn't any more had its watch ended by a
 // write, whose report may not have arrived yet. Watches and takes happen under one lock, so no write
-// slips in between that answer and the pages being taken.
+// slips in between that answer and the pages being taken. An `unwatch` op (neither watching nor taking)
+// ends `watch_client`'s watch over exactly its range, unreported, as mem_unwatch_writes does, before any
+// watch of the batch is armed: a caller laying its watches out anew over the same pages ends the old ones
+// and arms the new ones with no moment between in which a write goes unseen. Its `watched_out` tells
+// whether the watch was still there to end (one gone was ended by a write, as above).
 struct MemWatchTakeOp {
     const void* base;
     u64 size;
     bool watch;
     bool take;
+    bool unwatch;
 };
 void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_client, bool* taken_out,
                               bool* watched_out = nullptr);

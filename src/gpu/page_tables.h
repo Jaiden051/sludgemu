@@ -268,6 +268,8 @@ u32 gpu_page_tables_test_entry(u64 address);
 // Ends the page tables' write watch over exactly [address, address + size) without a report, as a CPU
 // write does in the moment before its report arrives.
 void gpu_page_tables_test_end_watch(u64 address, u64 size);
+// Whether the page tables' write watch over exactly [address, address + size) is armed.
+bool gpu_page_tables_test_watch_armed(u64 address, u64 size);
 #endif
 
 // Non-blocking diagnostic dump of GPU page-table submission and fence state (for fatal crash logs).

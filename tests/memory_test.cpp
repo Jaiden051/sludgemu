@@ -2028,6 +2028,35 @@ static void test_watch_and_take_batch() {
     CHECK(watched[0] && !watched[1]);
     CHECK(page_readonly(a) && page_readonly(a + 2 * PAGE));
 
+    // A new layout in one batch: page 0's watch ends and sixteen 4 KiB watches over it are armed, the page
+    // read-only all along. A write then ends only its own 4 KiB watch.
+    const u32 parts = PAGE / 4096;
+    MemWatchTakeOp relay[1 + parts];
+    bool relay_watched[1 + parts];
+    relay[0] = {a, PAGE, false, false, true};
+    for (u32 i = 0; i < parts; i++)
+        relay[1 + i] = {a + i * 4096, 4096, true, false};
+    mem_watch_and_take_batch(relay, 1 + parts, 1, nullptr, relay_watched);
+    CHECK(relay_watched[0]); // there to end
+    CHECK(!mem_write_watch_armed(a, PAGE, 1));
+    for (u32 i = 0; i < parts; i++)
+        CHECK(!relay_watched[1 + i] && mem_write_watch_armed(a + i * 4096, 4096, 1));
+    CHECK(page_readonly(a) && page_readonly(a + PAGE - 4096));
+    u32 reports = g_write_reports;
+    pa[3 * 4096 + 8] = 0x3C;
+    CHECK(g_write_reports == reports + 1 && g_write_base == (u64)(a + 3 * 4096) && g_write_size == 4096);
+    CHECK(page_writable(a + 3 * 4096) && page_readonly(a + 2 * 4096) && page_readonly(a + 4 * 4096));
+    // Ending a watch already gone says so; ending the rest leaves the page writable.
+    MemWatchTakeOp gone = {a + 3 * 4096, 4096, false, false, true};
+    bool gone_watched = true;
+    mem_watch_and_take_batch(&gone, 1, 1, nullptr, &gone_watched);
+    CHECK(!gone_watched);
+    for (u32 i = 0; i < parts; i++)
+        relay[i] = {a + i * 4096, 4096, false, false, true};
+    mem_watch_and_take_batch(relay, parts, 1, nullptr, relay_watched);
+    CHECK(!relay_watched[3] && relay_watched[0] && relay_watched[parts - 1]);
+    CHECK(page_writable(a) && page_writable(a + PAGE - 4096));
+
     CHECK(mem_release(a));
     mem_physical_free(n, frames);
     mem_remove_write_listener(on_write);

@@ -43,8 +43,9 @@ struct Segment {
 #define FRAME_KEY (1ull << 63)
 
 enum UnitFlags {
-    UNIT_DIRTY = 1 << 0,     // title memory is newer than the tile: uploaded at the next submission
-    UNIT_WATCHED = 1 << 1,   // write watches at `va` report CPU writes (armed_4k: the runs armed)
+    UNIT_DIRTY = 1 << 0,     // title memory is newer than the tile over all of its reach: uploaded at the
+                             // next submission (dirty_4k: the sub-pages known newer, see Watch layouts)
+    UNIT_WATCHED = 1 << 1,   // noted at `va` for watch reports (armed_4k: which of its watches are armed)
     UNIT_WRITABLE = 1 << 2,  // GPU work may write it
     UNIT_TAKEN = 1 << 3,     // taken from the CPU: GPU work may have written the tile since title memory was
                              // current, so the tile is the newer copy
@@ -58,6 +59,9 @@ enum UnitFlags {
     UNIT_ROUTE_MASK = 7u << 10,
     UNIT_HOST_CURRENT = 1u << 13, // confirmed by copyback or a device overwrite since the last take
     UNIT_HOST_READY = 1u << 14,   // MEM_RANGE_SECTION page confirmed committed at SectionUnits::host_base
+    UNIT_WATCH_FINE = 1u << 15,   // its watches are laid out fine, a watch per sub-page (see Watch layouts)
+    UNIT_COARSE_SHIFT = 16,       // arms of its watches left in the coarse layout before fine is tried again
+    UNIT_COARSE_MASK = 0x3Fu << 16,
 };
 
 enum PtRouteReason : u32 {
@@ -84,12 +88,37 @@ struct Unit {
     u16 taken_4k;  // subset of write_4k currently taken (PAGE_NOACCESS) from the CPU
     u16 reach_4k;  // sub-pages the tile is kept current for (see Reach); write_4k lies within it
     u16 fill_4k;   // sub-pages reach_4k gained since the last flush: stale in the tile until it uploads them
-    u16 watch_4k;  // the sub-pages the unit's watches were laid out for, a watch per run (see Reach)
-    u16 armed_4k;  // of those, the runs whose watch is armed
-    u16 eager;     // its eager slot + 1 (gpu/eager_units.h), 0 while lazy
-    u16 copybacks; // copies back since `copybacks_since`
+    u16 watch_4k;  // the sub-pages the unit's watches were laid out for (see Watch layouts)
+    u16 armed_4k;  // of those, the ones whose watch is armed
+    u16 dirty_4k;  // sub-pages whose watch a CPU write ended since the last flush took them
+    u16 eager : 11;     // its eager slot + 1 (gpu/eager_units.h), 0 while lazy
+    u16 copybacks : 5;  // copies back since `copybacks_since` (counted up to EAGER_COPYBACKS)
     u32 copybacks_since; // GetTickCount64 (low 32 bits) when that count started
 };
+static_assert(GPU_EAGER_SLOTS < (1u << 11), "Unit::eager holds a slot + 1");
+static_assert(sizeof(Unit) == 48, "a Unit per 64 KiB of graphics memory: kept small");
+static_assert(PT_FINE_COARSE_ARMS <= (UNIT_COARSE_MASK >> UNIT_COARSE_SHIFT), "coarse arms fit the flags");
+
+static u32 coarse_arms(const Unit* u) {
+    return (u->flags & UNIT_COARSE_MASK) >> UNIT_COARSE_SHIFT;
+}
+
+static void set_coarse_arms(Unit* u, u32 arms) {
+    u->flags = (u->flags & ~UNIT_COARSE_MASK) | (arms << UNIT_COARSE_SHIFT);
+}
+
+// Watch layouts: a unit's watches cover its reach (see Reach), and say which sub-pages the CPU wrote: a
+// write ends the watch over it, and the flush uploads (or eager units merge) the sub-pages of the watches
+// that ended, dirty_4k, and arms those again. Laid out fine, a watch per sub-page, that is exactly what
+// the CPU wrote. Laid out coarse, a watch per run of the reach (one of the page for a whole reach), it is
+// cheaper to hold: a new tile's unit starts coarse and goes fine once the CPU writes it. A title rewriting
+// most of a page would fault once per sub-page when fine; a flush that finds PT_FINE_MANY_PARTS or more of
+// a unit's sub-pages dirty lays its watches out coarse for the next PT_FINE_COARSE_ARMS writes, then fine
+// again (the count is of arms that follow a write, in the flags).
+// A new layout's watches are armed in the same batch that ends the old layout's (mem_watch_and_take_batch),
+// so no write goes unseen between. UNIT_DIRTY sends the whole reach instead, for the causes that don't say
+// which sub-pages changed: a watch armed where none was (what the CPU wrote meanwhile is unknown), device
+// writes, and the like.
 
 // Reach: a tile is kept current only for the 4 KiB sub-pages GPU accesses of it reach. Small GPU buffers
 // often share a 64 KiB page with title data the GPU never reads; keeping the whole tile current would
@@ -104,10 +133,10 @@ struct Unit {
 // (fill_4k); entries naming a partial tile carry PT_ENTRY_PARTIAL_READ, which sends every unbounded
 // access, and bounded ones the reach doesn't cover yet, to the locked path that widens it (caches handing
 // out addresses without translating hold whole pages only, gpu_page_tables_kept_whole). A unit is watched
-// over its reach only, a write watch per run of sub-pages (eager and taken units included: a taken unit's
-// runs cover its taken sub-pages, which lie within the reach, so they are read-only again when given
-// back). GPU writes stay within the reach: every write translation, bounded or not, joins the parts it
-// writes to the write mask and the reach before the work runs.
+// over its reach only (see Watch layouts; eager and taken units included: a taken unit's watches cover its
+// taken sub-pages, which lie within the reach, so they are read-only again when given back). GPU writes
+// stay within the reach: every write translation, bounded or not, joins the parts it writes to the write
+// mask and the reach before the work runs.
 // The invariant: nothing writes a tile outside its unit's reach, and nothing reads a tile outside it into
 // title memory or into a decision. Takes, copies back, returns and eager merges and flushes all stay
 // within it (taken_4k lies within write_4k); the tile's bytes outside it are left over and never looked
@@ -692,6 +721,10 @@ u32 gpu_page_tables_test_entry(u64 address) {
 void gpu_page_tables_test_end_watch(u64 address, u64 size) {
     mem_unwatch_writes((const void*)address, size, WATCH_CLIENT);
 }
+
+bool gpu_page_tables_test_watch_armed(u64 address, u64 size) {
+    return mem_write_watch_armed((const void*)address, size, WATCH_CLIENT);
+}
 #endif
 
 #define PT_EAGER_SLOTS GPU_EAGER_SLOTS
@@ -728,6 +761,8 @@ static void free_unit_tile(Unit* u) {
     u->fill_4k = 0;
     u->watch_4k = 0;
     u->armed_4k = 0;
+    u->dirty_4k = 0;
+    u->flags &= ~(UNIT_WATCH_FINE | UNIT_COARSE_MASK);
     if (u->tile == GPU_NO_TILE)
         return;
     // A tile handed to another unit must not stay mapped where this one was: those pages would show the
@@ -1000,6 +1035,7 @@ static bool resolve_page(u32 index, u32 page, bool writable, u32 route_reason = 
         u->fill_4k = 0;
         u->watch_4k = 0;
         u->armed_4k = 0;
+        set_coarse_arms(u, 1); // watched coarse until the CPU writes it (see Watch layouts)
         g_pt.tile_reach_4k[u->tile] = u->reach_4k;
         _WriteBarrier(); // before any entry names the tile
         list_unit(u, key);
@@ -2189,8 +2225,8 @@ static void drain_pt_watch_inbox_locked() {
     for (u32 i = 0; i < n; i++) {
         u64 base = batch[i].base;
         u64 size = batch[i].size;
-        // A report covers whole watches: a unit's (a whole page), or runs of the sub-pages of one watched
-        // over its reach (see Reach), several of them perhaps merged.
+        // A report covers whole watches of a unit's layout (see Watch layouts): a sub-page, a run of them or
+        // the whole page.
         for (u64 va = ALIGN_DOWN(base, MEM_PAGE_SIZE); va < base + size; va += MEM_PAGE_SIZE) {
             u64 key = pt_watch_map_get(&g_pt.watched, va);
             if (!key)
@@ -2200,14 +2236,14 @@ static void drain_pt_watch_inbox_locked() {
                 watched_take(va); // noted for a unit watched elsewhere since
                 continue;
             }
-            u->armed_4k &= (u16)~subpage_mask_4k(va, base, size);
-            u->flags |= UNIT_DIRTY;
+            // The sub-pages of the watch that ended go up (see Watch layouts). The unit stays noted at its
+            // address with none of its watches armed: a report of one that ended before its layout changed
+            // may still come, and must find it.
+            u16 ended = (u16)(subpage_mask_4k(va, base, size) & u->watch_4k);
+            u->armed_4k &= (u16)~ended;
+            u->dirty_4k |= ended;
             list_unit(u, key);
             g_pt.counters.watch_faults++;
-            if (!u->armed_4k) {
-                watched_take(va);
-                u->flags &= ~UNIT_WATCHED;
-            }
         }
     }
     grow_watch_drain_locked(n * 2 > PT_WATCH_INBOX_MIN ? n * 2 : PT_WATCH_INBOX_MIN);
@@ -2308,8 +2344,8 @@ static void on_written(u64 base, u64 size, MemWriteKind kind) {
         // Other memory mapped where a unit's watch was: it is armed again where the unit shows now, and
         // what the CPU wrote meanwhile goes up with it. Found by the watch's address (what is mapped
         // there now is another unit).
-        // A watch over runs of a unit's sub-pages (see Reach) stands for all of them: other memory is
-        // mapped over the whole page.
+        // Any watch of a unit's layout (see Watch layouts) stands for all of them: other memory is mapped
+        // over the whole page. The first report resets the unit; the others find it gone.
         u64 page = ALIGN_DOWN(base, MEM_PAGE_SIZE);
         if (size && size <= MEM_PAGE_SIZE && ALIGN_DOWN(base + size - 1, MEM_PAGE_SIZE) == page) {
             u64 key = watched_take(page);
@@ -2567,11 +2603,15 @@ struct Upload {
 struct WorkCandidate {
     Unit* u;
     u64 key;
-    u32 op_watch; // the unit's watch ops (a run of watch_4k each) when taking, to find unreported writes
+    u32 op_unwatch; // the ops ending watches of its old layout (see lay_out_watches)
+    u32 op_unwatch_count;
+    u32 op_watch; // the unit's watch ops (a watch of its layout each, mask in s_op_masks)
     u32 op_watch_count;
     u32 op_take_first;
     u32 op_take_count;
     u16 to_take;
+    u16 armed;  // the unit's watches armed before the batch
+    u16 relaid; // sub-pages whose watch the batch ends and arms anew (a new layout): nothing went unseen
     bool fresh;
     bool need_watch;
 };
@@ -2587,7 +2627,7 @@ static Array<WorkCandidate> s_candidates;
 static Array<MemWatchTakeOp> s_mem_ops;
 static Array<bool> s_taken_out;
 static Array<bool> s_watched_out; // whether a unit's watch was still armed when the batch took its page
-static Array<u16> s_take_masks;   // 4 KiB sub-page mask per entry of s_mem_ops
+static Array<u16> s_op_masks;     // 4 KiB sub-pages each entry of s_mem_ops takes or watches
 static PageRun s_page_runs[PT_PAGE_MAX_RUNS];
 
 // A take point for units taken by this flush: the work handed to the queues so far (see take points).
@@ -2599,13 +2639,55 @@ static u32 new_take_point() {
     return g_pt.take_serial;
 }
 
-// Ends the unit's armed watches (a run of watch_4k each, see Reach), unreported. Page tables lock held.
+static void push_mem_op(const MemWatchTakeOp& op, u16 mask) {
+    s_mem_ops.push(op);
+    s_taken_out.push(false);
+    s_watched_out.push(false);
+    s_op_masks.push(mask);
+}
+
+// Ends the unit's armed watches (see Watch layouts), unreported, in one batch. Page tables lock held.
 static void end_armed_watches(Unit* u) {
-    for (u32 at = 0, start, count; pt_mask_next_run(u->watch_4k, &at, &start, &count);) {
-        if ((u->armed_4k & pt_mask_run_bits(start, count)) == pt_mask_run_bits(start, count))
-            mem_unwatch_writes((const void*)(u->va + (u64)start * 4096), (u64)count * 4096, WATCH_CLIENT);
+    MemWatchTakeOp ops[16];
+    u32 n = 0;
+    bool fine = (u->flags & UNIT_WATCH_FINE) != 0;
+    for (u32 at = 0, start, count; pt_watch_next(u->watch_4k, fine, &at, &start, &count);) {
+        u16 bits = pt_mask_run_bits(start, count);
+        if ((u->armed_4k & bits) == bits)
+            ops[n++] = {(const void*)(u->va + (u64)start * 4096), (u64)count * 4096, false, false, true};
     }
+    if (n)
+        mem_watch_and_take_batch(ops, n, WATCH_CLIENT, nullptr);
     u->armed_4k = 0;
+}
+
+// Lays the unit's watches out for its reach as it is now, fine or coarse (see Watch layouts). The old
+// layout's armed watches the new one doesn't have end in this flush's batch, before it arms the new ones.
+// Returns the sub-pages whose watch ends so (armed again by the batch, with nothing unseen between). Page
+// tables lock held.
+static u16 lay_out_watches(Unit* u) {
+    bool was_fine = (u->flags & UNIT_WATCH_FINE) != 0;
+    u32 arms = coarse_arms(u);
+    if (was_fine && pt_mask_parts(u->dirty_4k) >= PT_FINE_MANY_PARTS)
+        set_coarse_arms(u, PT_FINE_COARSE_ARMS); // rewritten wholesale: one fault per sub-page is too many
+    else if (!was_fine && arms && u->dirty_4k)
+        set_coarse_arms(u, arms - 1); // a coarse watch a write ended: one of its coarse arms is done
+    bool fine = coarse_arms(u) == 0;
+    u16 layout = u->reach_4k;
+    if (u->watch_4k == layout && was_fine == fine)
+        return 0;
+    u16 ended = 0;
+    for (u32 at = 0, start, count; pt_watch_next(u->watch_4k, was_fine, &at, &start, &count);) {
+        u16 bits = pt_mask_run_bits(start, count);
+        if ((u->armed_4k & bits) != bits || pt_watch_in_layout(layout, fine, start, count))
+            continue; // not armed (its end was reported), or a watch of the new layout as well
+        push_mem_op({(const void*)(u->va + (u64)start * 4096), (u64)count * 4096, false, false, true}, bits);
+        ended |= bits;
+    }
+    u->armed_4k &= (u16)~ended;
+    u->watch_4k = layout;
+    u->flags = fine ? (u->flags | UNIT_WATCH_FINE) : (u->flags & ~UNIT_WATCH_FINE);
+    return ended;
 }
 
 static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
@@ -2616,7 +2698,7 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
     s_mem_ops.count = 0;
     s_taken_out.count = 0;
     s_watched_out.count = 0;
-    s_take_masks.count = 0;
+    s_op_masks.count = 0;
     u32 take = 0; // this flush's take point, once a unit is taken
     const bool dev_out = mem_device_writes_outstanding();
     SectionUnits* last_sec = nullptr;
@@ -2646,51 +2728,37 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
             continue;
         }
         bool can_take = cpu && (u->flags & (UNIT_WRITABLE | UNIT_HOST)) == (UNIT_WRITABLE | UNIT_HOST) && !u->eager;
-        // Watched over its reach only, a watch per run of sub-pages (see Reach); a whole reach is one watch
-        // of the page. A taken unit's runs cover its taken sub-pages too (they lie within the reach): the
-        // watch stays armed over them, so given back they are read-only again with nothing to re-arm.
-        u16 layout = u->reach_4k;
-        if (cpu && u->watch_4k != layout) {
-            // The reach grew: the old runs' watches end and the new ones are armed below. A CPU write in
-            // between is in title memory only, so all the reach goes up with this flush.
-            if (u->armed_4k) {
-                end_armed_watches(u);
-                u->flags |= UNIT_DIRTY;
-            }
-            u->watch_4k = layout;
-        }
+        // Watched over its reach only (see Watch layouts). A taken unit's watches cover its taken sub-pages
+        // too (they lie within the reach): they stay armed over them, so given back they are read-only again
+        // with nothing to re-arm.
+        u32 op_unwatch = s_mem_ops.count;
+        u16 relaid = cpu ? lay_out_watches(u) : 0;
+        u32 op_unwatch_count = s_mem_ops.count - op_unwatch;
+        bool fine = (u->flags & UNIT_WATCH_FINE) != 0;
         bool need_watch = cpu && u->armed_4k != u->watch_4k;
         u16 want_take = can_take ? (u->write_4k ? u->write_4k : 0xFFFFu) : 0;
         u16 to_take = (u16)(want_take & ~u->taken_4k);
-        u32 op_watch = 0xFFFFFFFFu;
+        u32 op_watch = s_mem_ops.count;
         u32 op_watch_count = 0;
         u32 op_take_first = 0xFFFFFFFFu;
         u32 op_take_count = 0;
-        if (to_take == 0xFFFFu && u->watch_4k == 0xFFFFu) {
+        if (to_take == 0xFFFFu && u->watch_4k == 0xFFFFu && !fine) {
             // Full 64 KiB take of a page watched whole: one combined watch+take op.
-            op_watch = s_mem_ops.count;
             op_watch_count = 1;
             op_take_first = op_watch;
             op_take_count = 1;
-            s_mem_ops.push({(const void*)u->va, MEM_PAGE_SIZE, true, true});
-            s_taken_out.push(false);
-            s_watched_out.push(false);
-            s_take_masks.push(0xFFFFu);
+            push_mem_op({(const void*)u->va, MEM_PAGE_SIZE, true, true}, 0xFFFFu);
         } else {
             if (to_take || need_watch) {
-                // Taking, every run's watch is named: arming one armed already does nothing, and the batch
-                // tells whether an unreported CPU write ended it. Otherwise the runs whose watch a write
-                // ended (or that were never armed) are armed again.
-                op_watch = s_mem_ops.count;
-                for (u32 at = 0, start, count; pt_mask_next_run(u->watch_4k, &at, &start, &count);) {
-                    u16 run = pt_mask_run_bits(start, count);
-                    if (!to_take && (u->armed_4k & run) == run)
+                // Taking, every watch is named: arming one armed already does nothing, and the batch tells
+                // whether an unreported CPU write ended it. Otherwise the watches a write ended (or that
+                // were never armed) are armed again.
+                for (u32 at = 0, start, count; pt_watch_next(u->watch_4k, fine, &at, &start, &count);) {
+                    u16 bits = pt_mask_run_bits(start, count);
+                    if (!to_take && (u->armed_4k & bits) == bits)
                         continue;
-                    s_mem_ops.push(
-                        {(const void*)(u->va + (u64)start * 4096), (u64)count * 4096, true, false});
-                    s_taken_out.push(false);
-                    s_watched_out.push(false);
-                    s_take_masks.push(0);
+                    push_mem_op({(const void*)(u->va + (u64)start * 4096), (u64)count * 4096, true, false},
+                                bits);
                     op_watch_count++;
                 }
             }
@@ -2706,17 +2774,14 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
                     while (hp < 16 && (to_take & (1u << hp)))
                         hp++;
                     u32 bits = hp - start;
-                    u16 run_mask = bits >= 16 ? 0xFFFFu : (u16)(((1u << bits) - 1u) << start);
-                    s_mem_ops.push({(const void*)(u->va + (u64)start * 4096), (u64)bits * 4096, false, true});
-                    s_taken_out.push(false);
-                    s_watched_out.push(false);
-                    s_take_masks.push(run_mask);
+                    push_mem_op({(const void*)(u->va + (u64)start * 4096), (u64)bits * 4096, false, true},
+                                pt_mask_run_bits(start, bits));
                     op_take_count++;
                 }
             }
         }
-        s_candidates.push(
-            {u, key, op_watch, op_watch_count, op_take_first, op_take_count, to_take, fresh, need_watch});
+        s_candidates.push({u, key, op_unwatch, op_unwatch_count, op_watch, op_watch_count, op_take_first,
+                           op_take_count, to_take, u->armed_4k, relaid, fresh, need_watch});
     }
     if (s_mem_ops.count)
         mem_watch_and_take_batch(s_mem_ops.items, s_mem_ops.count, WATCH_CLIENT, s_taken_out.items,
@@ -2728,30 +2793,44 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
         // whose watch is gone though no report said so was written meanwhile, and is taken now with that
         // write in title memory only. It goes up with this flush (title memory is read after the take),
         // or a later copy back would put the tile's older contents over the write. The batch armed the
-        // watch again. A unit watched by runs was written so when any of its runs' watches is gone.
-        if (c.to_take && !c.need_watch) {
-            bool ended = false;
-            for (u32 k = 0; k < c.op_watch_count; k++)
-                ended = ended || !s_watched_out.items[c.op_watch + k];
-            if (ended) {
-                u->flags |= UNIT_DIRTY;
-                g_pt.counters.unreported_writes++;
+        // watch again. Each watch found gone so has its sub-pages go up, as do those of an old layout's watch
+        // the batch found gone when it came to end it.
+        u16 ended = 0;
+        for (u32 k = 0; k < c.op_unwatch_count; k++) {
+            if (!s_watched_out.items[c.op_unwatch + k])
+                ended |= s_op_masks.items[c.op_unwatch + k];
+        }
+        if (c.to_take) {
+            for (u32 k = 0; k < c.op_watch_count; k++) {
+                u16 bits = s_op_masks.items[c.op_watch + k];
+                if ((c.armed & bits) == bits && !s_watched_out.items[c.op_watch + k])
+                    ended |= bits;
             }
         }
+        if (ended) {
+            u->dirty_4k |= ended;
+            g_pt.counters.unreported_writes++;
+        }
         if (c.need_watch) {
-            // Armed before title memory is read: what the CPU wrote while nothing watched goes up with it.
+            // Armed before title memory is read. What the CPU wrote while nothing watched goes up with it:
+            // sub-pages whose watch a write ended are dirty, those joining the reach are filled, and the
+            // batch moved those of a new layout over with nothing unseen. Of any other watch armed now
+            // nothing is known, so all the reach goes up.
+            u16 unknown = (u16)(u->watch_4k & ~c.armed & ~(u->dirty_4k | u->fill_4k | c.relaid));
             watched_put(u->va, c.key);
             u->armed_4k = u->watch_4k;
-            u->flags |= UNIT_WATCHED | UNIT_DIRTY;
+            u->flags |= UNIT_WATCHED | (unknown ? UNIT_DIRTY : 0);
         }
         // Only untaken 4 KiB sub-pages may be uploaded from title memory; already-taken sub-pages belong to
         // GPU writes until copied back via on_taken. Only the reach goes up (the rest of the tile is never
-        // read, see Reach), and sub-pages that just joined it go up whether the CPU wrote them or not.
+        // read, see Reach), and sub-pages that just joined it go up whether the CPU wrote them or not; of
+        // the rest, those the CPU wrote (all the reach when that isn't known).
         u16 prev_taken = u->taken_4k;
         u16 fill = u->fill_4k;
-        u16 parts = (u->flags & UNIT_DIRTY) ? u->reach_4k : fill;
+        u16 parts = (u->flags & UNIT_DIRTY) ? u->reach_4k : (u16)((fill | u->dirty_4k) & u->reach_4k);
         u16 upload_mask = (u16)(parts & ~prev_taken);
         u->fill_4k = 0;
+        u->dirty_4k = 0;
         if (parts && u->eager) {
             // The tile takes title memory on the GPU's timeline, leaving out what GPU work wrote that no
             // flush carried yet (gpu/eager_units.h).
@@ -2775,7 +2854,7 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
             bool any_failed = false;
             for (u32 k = 0; k < c.op_take_count; k++) {
                 if (s_taken_out.items[c.op_take_first + k])
-                    newly_taken |= s_take_masks.items[c.op_take_first + k];
+                    newly_taken |= s_op_masks.items[c.op_take_first + k];
                 else
                     any_failed = true;
             }
@@ -3031,8 +3110,8 @@ static bool record_upload_slice(ID3D12GraphicsCommandList* list, u32 start, u32 
                     give_subpages(u->va, give_mask);
                 }
             }
-            u->flags |= UNIT_DIRTY;
-            u->fill_4k |= up.whole_mask; // still unknown to its snapshot
+            u->dirty_4k |= (u16)(up.upload_mask & ~up.whole_mask); // what was to go up, at the next flush
+            u->fill_4k |= up.whole_mask;                          // still unknown to its snapshot
             list_unit(u, up.key);
         }
     }
@@ -4398,7 +4477,9 @@ static void on_taken(const void* addr) {
         }
         // Work still running may write the tile after the copy: the slot syncs the page once it is done.
         u16 writable = u->write_4k ? u->write_4k : 0xFFFFu;
-        if (++u->copybacks >= EAGER_COPYBACKS && cur_host && (taken_mask & writable) == writable)
+        if (u->copybacks < EAGER_COPYBACKS)
+            u->copybacks++;
+        if (u->copybacks >= EAGER_COPYBACKS && cur_host && (taken_mask & writable) == writable)
             make_eager(u, key, va, cur_host, g_pt.readback_mapped);
     }
     if (!u || !(u->flags & UNIT_TAKEN))

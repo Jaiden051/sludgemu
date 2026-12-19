@@ -112,6 +112,43 @@ static void test_mask_runs() {
     // Starting past a run skips it.
     u32 at = 5, start = 0, count = 0;
     CHECK(pt_mask_next_run(0x0F0Fu, &at, &start, &count) && start == 8 && count == 4 && at == 12);
+
+    // Sub-page counts.
+    CHECK(pt_mask_parts(0) == 0 && pt_mask_parts(0xFFFFu) == 16 && pt_mask_parts(0x8001u) == 2);
+    CHECK(pt_mask_parts(0x5555u) == 8 && pt_mask_parts(0x0F0Fu) == 8 && pt_mask_parts(0x0100u) == 1);
+
+    // Watch layouts: coarse watches are the runs, fine ones the sub-pages; both rebuild the layout.
+    for (u32 c = 0; c < ARRAY_COUNT(cases); c++) {
+        const Case& k = cases[c];
+        u32 n = 0;
+        u16 rebuilt = 0;
+        for (u32 w = 0, s, len; pt_watch_next(k.mask, false, &w, &s, &len); n++) {
+            CHECK(s == k.start[n] && len == k.count[n]);
+            CHECK(pt_watch_in_layout(k.mask, false, s, len));
+            CHECK(pt_watch_in_layout(k.mask, true, s, len) == (len == 1));
+            rebuilt |= pt_mask_run_bits(s, len);
+        }
+        CHECK(n == k.runs && rebuilt == k.mask);
+        n = 0;
+        rebuilt = 0;
+        u32 last = 0;
+        for (u32 w = 0, s, len; pt_watch_next(k.mask, true, &w, &s, &len); n++) {
+            CHECK(len == 1 && (n == 0 || s > last));
+            CHECK(pt_watch_in_layout(k.mask, true, s, 1));
+            last = s;
+            rebuilt |= (u16)(1u << s);
+        }
+        CHECK(n == pt_mask_parts(k.mask) && rebuilt == k.mask);
+    }
+    // A run is a coarse watch only when nothing of the layout adjoins it.
+    CHECK(pt_watch_in_layout(0x00F0u, false, 4, 4));
+    CHECK(!pt_watch_in_layout(0x00F0u, false, 4, 3)); // the run goes on
+    CHECK(!pt_watch_in_layout(0x01F0u, false, 4, 4));
+    CHECK(!pt_watch_in_layout(0x00F8u, false, 4, 4));
+    CHECK(!pt_watch_in_layout(0x00F0u, false, 3, 4)); // not all in the layout
+    CHECK(pt_watch_in_layout(0xFFFFu, false, 0, 16) && !pt_watch_in_layout(0xFFFFu, true, 0, 16));
+    CHECK(pt_watch_in_layout(0x00F0u, true, 5, 1) && !pt_watch_in_layout(0x00F0u, true, 3, 1));
+    CHECK(pt_watch_in_layout(0x0010u, false, 4, 1) && pt_watch_in_layout(0x0010u, true, 4, 1)); // both
     CHECK(!pt_mask_next_run(0x0F0Fu, &at, &start, &count) && at == 16);
     CHECK(pt_mask_run_bits(0, 16) == 0xFFFFu && pt_mask_run_bits(3, 2) == 0x0018u);
 }

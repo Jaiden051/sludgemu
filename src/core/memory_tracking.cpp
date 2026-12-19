@@ -1486,7 +1486,11 @@ static void end_watches_reporting_in(u64 start, u64 end, bool traps, VaRunList* 
                 if (w.base < end && w.base + w.size > start && (traps || !w.trap)) {
                     note_dropped(w);
                     end_watch(id, nullptr, runs);
-                    n = g_track.va_buckets[va_hash(b)]; // the chain changed: look again
+                    // Only the watch's own nodes left the chain: go on from the next one unless that was one
+                    // of them (buckets of one watch can share a chain). Starting over each time would make
+                    // ending a bucket's many small watches quadratic.
+                    if (n != NO_NODE && g_track.va_nodes[n].watch == NO_NODE)
+                        n = g_track.va_buckets[va_hash(b)];
                 }
             }
         }
@@ -1706,11 +1710,16 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
     const RangeSlot* last_range = nullptr;
     bool any_take = false;
     bool any_watch = false;
+    bool any_unwatch = false;
 
     for (u32 i = 0; i < count; i++) {
         const MemWatchTakeOp& op = ops[i];
         u64 start = (u64)op.base;
         prep[i] = {start, op.size, spans.count, 0, false, op.watch, op.take};
+        if (op.unwatch && !op.watch && !op.take) {
+            any_unwatch = true; // found by its reported range under the tracking lock (find_watch)
+            continue;
+        }
         if (!op.watch && !op.take)
             continue;
         if (!op.size) {
@@ -1763,11 +1772,25 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
     u64 apply_ticks = 0;
     u32 live_count = 0;
 
-    if (any_take || any_watch) {
+    if (any_take || any_watch || any_unwatch) {
         VaRunList runs;
         StripeTrack stripe_track;
         AcquireSRWLockExclusive(&g_track.lock);
         t3 = prof ? prof_now_qpc() : 0;
+        if (any_unwatch) {
+            // Sub-pass B0: watches ending go first, so pages watched again by this batch keep a count all
+            // along (protection settles at the end, from the counts).
+            for (u32 i = 0; i < count; i++) {
+                const MemWatchTakeOp& op = ops[i];
+                if (!op.unwatch || op.watch || op.take)
+                    continue;
+                u32 id = find_watch((u64)op.base, op.size, false, watch_client);
+                if (watched_out)
+                    watched_out[i] = id != NO_NODE;
+                if (id != NO_NODE)
+                    end_watch(id, nullptr, &runs);
+            }
+        }
         if (any_take) {
             // Sub-pass B1: take first so watched+taken pages transition straight to PAGE_NOACCESS once.
             for (u32 i = 0; i < count; i++) {
@@ -1803,7 +1826,9 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
                                  watch_client, &runs);
             }
         }
-        mark_runs_in_flight(runs, &stripe_track, IN_FLIGHT_TIGHTEN);
+        // Ended watches may leave pages writable: both directions are in flight then.
+        mark_runs_in_flight(runs, &stripe_track, any_unwatch ? IN_FLIGHT_BOTH : IN_FLIGHT_TIGHTEN);
+        publish_live_empty();
         live_count = g_track.live_count;
         t4 = prof ? prof_now_qpc() : 0;
         ReleaseSRWLockExclusive(&g_track.lock);
