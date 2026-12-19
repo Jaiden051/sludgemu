@@ -15,6 +15,8 @@ struct Achievement {
     u64 unlocked = 0; // UTC Unix seconds, zero while locked
     Medal medal = Medal::Unranked;
     bool rare = false;
+    double rarity_percent = -1; // Unknown is distinct from 0% of players.
+    std::string locked_description;
 };
 
 // Initialize before starting the title. dir is its private data directory with a trailing backslash.

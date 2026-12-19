@@ -149,7 +149,12 @@ void achievement_toast(ImFont* heading) {
     const char* text = toast.name.c_str();
     const char* end = nullptr;
     float length = heading->CalcTextSizeA(size, 390 * scale - prefix, 0, text, nullptr, &end).x;
+    char rarity[64];
     const char* label = toast.rare ? "Rare achievement unlocked" : "Achievement unlocked";
+    if (toast.rare && toast.rarity_percent >= 0) {
+        snprintf(rarity, sizeof(rarity), "Rare achievement unlocked  (%.2f%%)", toast.rarity_percent);
+        label = rarity;
+    }
     float label_width = regular->CalcTextSizeA(18 * scale, FLT_MAX, 0, label).x;
     float full = std::max(340 * scale, 125 * scale + std::max(label_width, length + prefix + (*end ? 20 * scale : 0)));
     float w = 2 * r + open * (full - 2 * r);
@@ -232,7 +237,8 @@ void progress_line(ImVec2 p, float width, float height, float fraction) {
 void achievement_card(const Achievement& a, ImFont* heading) {
     const bool hidden = a.secret && !a.unlocked;
     const char* name = hidden ? "Secret achievement" : a.name.c_str();
-    const char* description = hidden ? "Hidden until unlocked" : a.description.c_str();
+    const char* description = hidden ? "Hidden until unlocked" :
+        !a.unlocked && !a.locked_description.empty() ? a.locked_description.c_str() : a.description.c_str();
     const float h = ImGui::GetFontSize(), detail_size = h * .9f, pad = h * .7f;
     const float width = ImGui::GetContentRegionAvail().x;
     ImFont* regular = ImGui::GetFont();
@@ -245,6 +251,8 @@ void achievement_card(const Achievement& a, ImFont* heading) {
     float title_h = heading->CalcTextSizeA(h, FLT_MAX, title_width, name).y;
     float desc_h = *description ? regular->CalcTextSizeA(detail_size, FLT_MAX, body, description).y + h * .3f : 0;
     float height = pad * 2 + title_h + desc_h + h * 1.65f;
+    if (a.rarity_percent >= 0)
+        height += h * 1.2f;
     ImVec2 p = ImGui::GetCursorScreenPos();
     ImGui::Dummy(ImVec2(width, height));
     if (!ImGui::IsItemVisible())
@@ -267,6 +275,11 @@ void achievement_card(const Achievement& a, ImFont* heading) {
         dl->AddText(regular, detail_size, ImVec2(x, p.y + pad + title_h + h * .3f), muted, description, nullptr, body);
 
     float y = bottom - pad - detail_size;
+    if (a.rarity_percent >= 0) {
+        char rarity[64];
+        snprintf(rarity, sizeof(rarity), "%s%.2f%% of players unlocked", a.rare ? "Rare  " : "", a.rarity_percent);
+        dl->AddText(regular, detail_size, ImVec2(x, y - h * 1.2f), muted, rarity);
+    }
     dl->AddText(heading, detail_size, ImVec2(x, y), color, tiers[(int)a.medal + 1]);
     char state[48];
     if (a.unlocked) {

@@ -282,6 +282,8 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/xgameruntime/achievements.h
     hle/xgameruntime/achievements.cpp
     hle/xgameruntime/achievement_http.cpp
+    hle/xgameruntime/openxbl.cpp
+    hle/xgameruntime/openxbl_http.cpp
     hle/xgameruntime/game_save.cpp
     hle/xgameruntime/game_save_store.h
     hle/xgameruntime/game_save_store.cpp
@@ -379,7 +381,7 @@ add_custom_command(OUTPUT ${overlay_icon}
     DEPENDS ${overlay_png} ${PROJECT_SOURCE_DIR}/cmake/png_to_rgba_header.ps1
     COMMENT "Embedding sludgemu32.png as overlay icon pixels")
 target_sources(sludgemu PRIVATE ${overlay_icon})
-target_link_libraries(sludgemu PRIVATE sludge_shader agility sludge_options shell32 user32 hid cfgmgr32 winmm synchronization delayimp
+target_link_libraries(sludgemu PRIVATE sludge_shader agility sludge_options shell32 user32 hid cfgmgr32 winmm winhttp synchronization delayimp
     nlohmann_json::nlohmann_json
     dstorage libdeflate::libdeflate_static opus addrlib xaudio2 d3d12 dxgi dxc fidelityfx streamline_headers imgui implot)
 

@@ -117,15 +117,19 @@ Json serialize(const Achievement& a, const std::string& service) {
         rewards.push_back({{"name", "Gamerscore"}, {"description", ""}, {"value", std::to_string(a.score)},
                            {"type", "Gamerscore"}, {"valueType", "Integer"}, {"mediaAsset", nullptr}});
     Json requirement = {{"id", "1"}, {"current", std::to_string(a.progress)}, {"target", "100"}};
-    return {{"id", a.id}, {"serviceConfigId", service}, {"name", a.name},
+    Json result = {{"id", a.id}, {"serviceConfigId", service}, {"name", a.name},
             {"titleAssociations", Json::array({{{"id", title}, {"name", ""}}})},
             {"progressState", a.unlocked ? "Achieved" : a.progress ? "InProgress" : "NotStarted"},
             {"mediaAssets", Json::array()}, {"platforms", Json::array()}, {"isSecret", a.secret},
-            {"description", a.description}, {"lockedDescription", a.secret ? "" : a.description},
+            {"description", a.description}, {"lockedDescription", a.secret ? "" :
+                a.locked_description.empty() ? a.description : a.locked_description},
             {"productId", ""}, {"achievementType", "Persistent"}, {"participationType", "Individual"},
             {"timeWindow", nullptr}, {"rewards", std::move(rewards)}, {"estimatedTime", "00:00:00"},
             {"deeplink", ""}, {"isRevoked", false},
             {"progression", {{"requirements", Json::array({requirement})}, {"timeUnlocked", timestamp(a.unlocked)}}}};
+    if (a.rarity_percent >= 0)
+        result["rarity"] = {{"currentCategory", a.rare ? "Rare" : "Common"}, {"currentPercentage", a.rarity_percent}};
+    return result;
 }
 } // namespace
 
@@ -135,6 +139,13 @@ bool achievements_init(const wchar_t* dir, u32 title_id) {
     Json defs = Json::object(), state = Json::object();
     if (!title_id || !load(std::wstring(dir) + L"definitions.json", defs) || !load(path, state))
         return false;
+    if (defs.empty() && GetFileAttributesW((std::wstring(dir) + L"definitions.json").c_str()) == INVALID_FILE_ATTRIBUTES) {
+        Json cache = Json::object();
+        if (load(std::wstring(dir) + L"openxbl.json", cache) && cache["titleId"] == title_id &&
+            cache["serviceConfigId"].is_string() && (!state.contains("serviceConfigId") ||
+            cache["serviceConfigId"] == state["serviceConfigId"]))
+            defs = std::move(cache);
+    }
     List list;
     std::string service;
     for (Json* doc : {&defs, &state}) {
@@ -151,6 +162,9 @@ bool achievements_init(const wchar_t* dir, u32 title_id) {
     for (auto& d : catalog) {
         if (!d.is_object() || !d["id"].is_string() || !d["name"].is_string() ||
             (d.contains("description") && !d["description"].is_string()) ||
+            (d.contains("lockedDescription") && !d["lockedDescription"].is_string()) ||
+            (d.contains("rarityPercent") && (!d["rarityPercent"].is_number() ||
+             d["rarityPercent"] < 0 || d["rarityPercent"] > 100)) ||
             (d.contains("score") && (!d["score"].is_number_unsigned() || d["score"] > UINT32_MAX)) ||
             (d.contains("secret") && !d["secret"].is_boolean()) ||
             (d.contains("rare") && !d["rare"].is_boolean()))
@@ -163,6 +177,8 @@ bool achievements_init(const wchar_t* dir, u32 title_id) {
                         0, d.value("secret", false)});
         Achievement& a = list.back();
         a.rare = d.value("rare", false);
+        a.rarity_percent = d.value("rarityPercent", -1.0);
+        a.locked_description = d.value("lockedDescription", "");
         if (!d.contains("tier")) {
             a.medal = a.score >= 100 ? Medal::Platinum : a.score >= 50 ? Medal::Gold :
                       a.score >= 20 ? Medal::Silver : a.score ? Medal::Bronze : Medal::Unranked;

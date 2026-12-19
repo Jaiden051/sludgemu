@@ -57,7 +57,20 @@ is local to this PC and title, not synced to Xbox. Server-evaluated events aren'
 Without a catalog, direct updates appear by ID. Games that check a catalog before reporting
 progress need matching definitions.
 
-To supply names and scores, put `definitions.json` in
+**Automatic metadata (optional).** Set `OPENXBL_API_KEY` in the launching environment to
+your own [OpenXBL](https://xbl.io/) key. Keep it private. On the first launch without a
+catalog, SludgeMu requests definitions from OpenXBL using the decimal title ID before
+starting the game. If the title response lacks full definitions, you can also set
+`OPENXBL_XUID` to your numeric Xbox user ID to allow a player lookup for that title.
+No local progress is sent and no remote unlocks are imported. Without a key, no lookup
+is made. An unavailable or incomplete response leaves local progress usable.
+
+Names, locked and unlocked descriptions, Gamerscore, secret flags and any supplied rarity
+are cached in `openxbl.json` next to `progress.json`. Rarity percentages are a snapshot,
+not a live player count. To refresh, remove only `openxbl.json` before the next online
+launch. A manual `definitions.json` takes priority and prevents requests.
+
+To supply names and scores manually, put `definitions.json` in
 `%LOCALAPPDATA%\sludgemu\<title ID>\achievements\` before launch. Use the game's actual
 IDs and lowercase service configuration ID. Example format:
 

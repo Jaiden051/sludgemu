@@ -38,6 +38,7 @@
 #include "core/store_patch.h"
 #include "core/console_profile.h"
 #include "hle/xgameruntime/achievements.h"
+#include "hle/xgameruntime/openxbl.h"
 #include "core/cpu_compat.h"
 #include "core/title.h"
 #include "gpu/console_layout.h"
@@ -353,9 +354,16 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     LOG_I("main", "title: %s (title id %s)", narrow, title.title_id[0] ? title.title_id : "unknown");
 
     wchar_t achievement_dir[MAX_PATH];
-    if (title.title_id[0] && (!title_data_dir(L"achievements", achievement_dir, ARRAY_COUNT(achievement_dir)) ||
-                             !achievements_init(achievement_dir, (u32)strtoul(title.title_id, nullptr, 16))))
-        LOG_W("xgr", "local achievements unavailable; check the title's achievement files");
+    u32 achievement_title = (u32)strtoul(title.title_id, nullptr, 16);
+    if (achievement_title && title_data_dir(L"achievements", achievement_dir, ARRAY_COUNT(achievement_dir))) {
+        openxbl_sync(achievement_dir, achievement_title);
+        if (!achievements_init(achievement_dir, achievement_title))
+            LOG_W("xgr", "local achievements unavailable; check the title's achievement files");
+    } else {
+        SetEnvironmentVariableW(L"OPENXBL_API_KEY", nullptr);
+        if (achievement_title)
+            LOG_W("xgr", "local achievement directory unavailable");
+    }
     SetCurrentDirectoryW(title.dir);
     host_timer_init();
     crash_install(dump_path);

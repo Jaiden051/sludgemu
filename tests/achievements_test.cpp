@@ -4,6 +4,7 @@
 #include <nlohmann/json.hpp>
 
 #include "hle/xgameruntime/achievements.h"
+#include "hle/xgameruntime/openxbl.h"
 #include "hle/xgameruntime/user.h"
 
 int g_failures;
@@ -99,8 +100,54 @@ int main() {
     tiers[0]["tier"] = "invalid";
     CHECK(!load_tiers());
 
+    // A provider's unlocked state must never award points to the local player.
+    Json rows = Json::parse(R"([
+        {"id":"2","serviceConfigId":"ABC","titleAssociations":[{"id":42}],"name":"Second",
+         "description":"You did it","lockedDescription":"Do it","isSecret":false,"progressState":"Achieved",
+         "rewards":[{"type":"InApp","value":"1"},{"type":"Gamerscore","value":"35"}]},
+        {"id":"1","serviceConfigId":"ABC","name":"First","description":"Done","isSecret":true,
+         "rewards":[{"type":"Gamerscore","value":"15"}]}])");
+    Json metadata = Json::parse(R"([
+        {"id":"1","rarity":{"currentCategory":"Common","currentPercentage":75.2}},
+        {"id":"2","rarity":{"currentCategory":"Rare","currentPercentage":1.25}}])");
+    Json imported;
+    CHECK(openxbl_catalog(42, rows, metadata, imported));
+    CHECK(!imported["achievements"][0].contains("progressState"));
+    auto cache = dir + L"openxbl.json";
+    f = _wfopen(cache.c_str(), L"wb");
+    if (!f)
+        return 1;
+    fputs(imported.dump().c_str(), f);
+    CHECK(fclose(f) == 0);
+    CHECK(DeleteFileW(catalog.c_str()));
+    CHECK(achievements_init(dir.c_str(), 42));
+    achievements_snapshot(list, revision);
+    CHECK(list.size() == 2 && list[1].unlocked == toast.unlocked && !list[1].rare && list[1].score == 15);
+    CHECK(list.size() == 2 && !list[0].progress && list[0].locked_description == "Do it");
+    CHECK(!achievements_pending());
+    CHECK(achievement_request("GET", (base + "/abc/2").c_str(), nullptr, 0, response) == 200);
+    data = Json::parse(response, nullptr, false);
+    CHECK(data.is_object() && data["achievements"][0]["rarity"]["currentPercentage"] == 1.25 &&
+          data["achievements"][0]["rewards"][0]["value"] == "35");
+    CHECK(post(R"({"id":"2","percentComplete":100})") == 200);
+    CHECK(achievements_take_toast(toast) && toast.name == "Second" && toast.description == "You did it" &&
+          toast.rare && toast.rarity_percent == 1.25 && toast.score == 35);
+    CHECK(!openxbl_catalog(43, rows, metadata, imported));
+    metadata[0]["id"] = "2";
+    CHECK(!openxbl_catalog(42, rows, metadata, imported));
+    rows[0]["rarity"] = metadata[1]["rarity"];
+    CHECK(openxbl_catalog(42, rows, Json::array(), imported));
+    CHECK(imported["achievements"][0]["rare"] == true && !imported["achievements"][1].contains("rarityPercent"));
+    rows[0]["rarity"]["currentPercentage"] = 101;
+    CHECK(!openxbl_catalog(42, rows, Json::array(), imported));
+    rows[0].erase("rarity");
+    rows[1]["serviceConfigId"] = "other";
+    CHECK(!openxbl_catalog(42, rows, Json::array(), imported));
+    rows[1]["serviceConfigId"] = "ABC";
+    rows[0]["rewards"][1]["value"] = "35g";
+    CHECK(!openxbl_catalog(42, rows, Json::array(), imported));
+    DeleteFileW(cache.c_str());
     DeleteFileW(state.c_str());
-    DeleteFileW(catalog.c_str());
     RemoveDirectoryW(folder);
     printf("Local achievements: %d failures\n", g_failures);
     return g_failures;
