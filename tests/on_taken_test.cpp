@@ -21,6 +21,8 @@
 //   3. Zero snapshots: a page copied back as zeros takes no buffer (units share one zero page), gets a
 //      private zero-filled one only when dwords go up into it, and gives it back when the page is zeros
 //      again.
+//   4. Twelve independent page uploads can be submitted while the page-table queue is gated. Each
+//      page comes back with its own contents once the gate opens.
 //
 // --tile-reclaim measures the completed-slot reclaim path: one heap of each class (1024 tiles = 64 MiB
 // each) and a 4 KiB slot are taken, then freed while a reserved number is outstanding, held pending,
@@ -230,6 +232,30 @@ static DWORD WINAPI access_thread(void* context) {
     Access* access = (Access*)context;
     mem_flush_taken_pages(access->address, PAGE_BYTES);
     SetEvent(access->done);
+    return 0;
+}
+
+extern ID3D12CommandQueue* on_taken_test_pt_queue();
+
+static constexpr u32 BURST_PAGES = 12; // more than the old eight-list ring
+
+struct PtBurst {
+    ID3D12CommandQueue* queue;
+    u8* base;
+};
+
+static DWORD WINAPI pt_burst_thread(void* context) {
+    auto* burst = (PtBurst*)context;
+    for (u32 i = 0; i < BURST_PAGES; i++) {
+        GpuAddress a = {};
+        bool pt = false;
+        if (!gpu_translate((u64)(burst->base + i * PAGE_BYTES), PAGE_BYTES, GPU_WRITE, &a, &pt) || !pt) {
+            if (a.buffer && !a.permanent)
+                a.buffer->Release();
+            return 1;
+        }
+        gpu_page_tables_submit(burst->queue);
+    }
     return 0;
 }
 
@@ -2390,6 +2416,52 @@ int main(int argc, char** argv) {
     CHECK(handoff.live[GPU_TILE_DOMAIN_SLOT] == 0);
     CHECK(handoff.live[GPU_TILE_DOMAIN_TEXTURE] == 0);
     CHECK(tile_domains_conserve(&handoff));
+
+    // --- a gated page-table upload burst -------------------------------------------------------------
+
+    // Initialize every page before the gate: touching an already taken page would wait for copy-back.
+    PtBurst burst = {queue, (u8*)mem_reserve_placeholder(BURST_PAGES * PAGE_BYTES, limits,
+                         MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS | MEM_RANGE_GPU_LOCAL, PAGE_READWRITE, 0)};
+    u64 burst_frames[BURST_PAGES] = {};
+    if (!burst.base || !mem_physical_alloc(BURST_PAGES, burst_frames) ||
+        !mem_map_physical(burst.base, BURST_PAGES, burst_frames))
+        return 1;
+    for (u32 i = 0; i < BURST_PAGES; i++)
+        memset(burst.base + i * PAGE_BYTES, 0x40 + i, PAGE_BYTES);
+    PageTableUsage before_burst = {};
+    gpu_page_tables_usage(&before_burst);
+    ID3D12Fence* gate = nullptr;
+    if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))))
+        return 1;
+    CHECK(SUCCEEDED(on_taken_test_pt_queue()->Wait(gate, 1)));
+    HANDLE worker = CreateThread(nullptr, 0, pt_burst_thread, &burst, 0, nullptr);
+    bool finished = worker && WaitForSingleObject(worker, WAIT_MS) == WAIT_OBJECT_0;
+    CHECK(finished);
+    GpuRetirePoint gated = {};
+    if (finished) {
+        gpu_handed_point(&gated);
+        CHECK(gpu_retire_point_wait(gated, 0) == GpuWaitResult::Timeout);
+    }
+    // Even on regression, unblock the submitting thread before joining it.
+    CHECK(SUCCEEDED(gate->Signal(1)));
+    if (!worker || WaitForSingleObject(worker, CUT_WAIT_MS) != WAIT_OBJECT_0)
+        return 1;
+    DWORD result = 0;
+    CHECK(GetExitCodeThread(worker, &result) && result == 0);
+    CloseHandle(worker);
+    gate->Release();
+    CHECK(gpu_retire_point_wait(gated, GetTickCount64() + CUT_WAIT_MS) == GpuWaitResult::Complete);
+    for (u32 i = 0; i < BURST_PAGES; i++) {
+        const volatile u32* p = (const volatile u32*)(burst.base + i * PAGE_BYTES);
+        CHECK(p[0] == (0x40u + i) * 0x01010101u);
+        CHECK(p[PAGE_BYTES / sizeof(u32) - 1] == (0x40u + i) * 0x01010101u);
+    }
+    PageTableUsage after_burst = {};
+    gpu_page_tables_usage(&after_burst);
+    CHECK(after_burst.downloads == before_burst.downloads + BURST_PAGES);
+    CHECK(mem_map_physical(burst.base, BURST_PAGES, nullptr));
+    CHECK(mem_release(burst.base));
+    mem_physical_free(BURST_PAGES, burst_frames);
 
     // --- removal ------------------------------------------------------------------------------------
 
