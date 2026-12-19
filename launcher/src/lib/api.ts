@@ -32,6 +32,8 @@ export interface AchievementItem {
   rare: boolean;
   rarity: number;
   medal: "Platinum" | "Gold" | "Silver" | "Bronze" | "Unranked";
+  /** Sanitized JPEG/PNG data URL; omitted for secret or missing icons. */
+  icon?: string;
 }
 
 export interface AchievementList {

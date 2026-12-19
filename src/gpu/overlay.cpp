@@ -357,6 +357,9 @@ static bool overlay_init(ID3D12CommandQueue* queue, DXGI_FORMAT rtv_format) {
     g->icon_rect_id = io.Fonts->AddCustomRect(OVERLAY_ICON_WIDTH, OVERLAY_ICON_HEIGHT);
     if (g->icon_rect_id == ImFontAtlasRectId_Invalid)
         LOG_W("overlay", "icon rect unavailable; no icon is drawn");
+    // Achievement card artwork reserves its rectangles here too (bounded, see achievement_ui.cpp):
+    // registered before the first frame, filled once after the glyph bake, immutable afterwards.
+    achievement_art_init(io.Fonts);
     apply_style(g->base_style);
     ImGui::GetStyle() = g->base_style;
     {
@@ -1330,6 +1333,7 @@ bool overlay_prepare(ID3D12CommandQueue* queue, DXGI_FORMAT rtv_format, bool hdr
                     baked->FindGlyph((ImWchar)c);
             font->Flags |= ImFontFlags_LockBakedSizes | ImFontFlags_NoLoadGlyphs;
         }
+        achievement_art_ready();
     }
     overlay_icon_write_pixels();
     build_ui(backdrop);

@@ -75,6 +75,12 @@ Rarity percentages are a snapshot, not a live player count. To refresh, remove o
 `openxbl.en-US.json` before the next online launch. A manual `definitions.json`
 takes priority and prevents requests.
 
+With a key configured, SludgeMu also downloads achievement thumbnails from Xbox's image
+server. A text-only English catalog upgrades automatically the next time you're online.
+The launcher and in-game list use the saved images offline, hide secret artwork until
+unlock, and show a medal or trophy if an image is unavailable. Unlock banners keep
+their trophy and rare diamond animations.
+
 To supply names and scores manually, put `definitions.json` in
 `%LOCALAPPDATA%\sludgemu\<title ID>\achievements\` before launch. Use the game's actual
 IDs and lowercase service configuration ID. Example format:

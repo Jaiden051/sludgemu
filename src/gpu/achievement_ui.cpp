@@ -6,8 +6,11 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <unordered_map>
+#include <vector>
 
 #include "common/log.h"
+#include "hle/xgameruntime/achievement_art.h"
 #include "hle/xgameruntime/achievements.h"
 #include "imgui.h"
 
@@ -97,7 +100,40 @@ void diamond(ImDrawList* dl, ImVec2 c, float r, float t, float alpha) {
         dl->AddLine(ImVec2(s.x, s.y - d), ImVec2(s.x, s.y + d), white, r * .08f);
     }
 }
+
+constexpr int art_width = 80, art_height = 45;
+std::unordered_map<std::wstring, ImFontAtlasRectId> art;
 } // namespace
+
+void achievement_art_init(ImFontAtlas* atlas) {
+    art.clear();
+    std::vector<Achievement> list;
+    u64 version = 0;
+    achievements_snapshot(list, version);
+    for (const Achievement& a : list) {
+        if (art.size() >= 256) // Limit the packed pixels to 3.52 MiB.
+            break;
+        // Reserve secret art too: an unlock can reveal it without modifying an in-flight atlas.
+        if (a.icon_path.empty() || art.contains(a.icon_path))
+            continue;
+        ImFontAtlasRectId rect = atlas->AddCustomRect(art_width, art_height);
+        if (rect == ImFontAtlasRectId_Invalid)
+            break;
+        art.emplace(a.icon_path, rect);
+    }
+}
+
+void achievement_art_ready() {
+    ImFontAtlas* atlas = ImGui::GetIO().Fonts;
+    ImTextureData* tex = atlas->TexData;
+    std::erase_if(art, [&](const auto& entry) {
+        ImFontAtlasRect r;
+        return !tex || !tex->Pixels || tex->Format != ImTextureFormat_RGBA32 ||
+               !atlas->GetCustomRect(entry.second, &r) ||
+               !achievement_pixels(entry.first.c_str(), (u8*)tex->GetPixelsAt(r.x, r.y), art_width,
+                                   art_height, (u32)tex->GetPitch());
+    });
+}
 
 void achievement_trophy(ImDrawList* dl, ImVec2 center, float radius, u32 color) {
     auto p = [&](float x, float y) { return ImVec2(center.x + radius * x, center.y + radius * y); };
@@ -263,12 +299,23 @@ void achievement_card(const Achievement& a, ImFont* heading) {
     ImU32 color = metal[(int)a.medal];
     dl->AddRectFilled(p, ImVec2(p.x + width, bottom), IM_COL32(43, 46, 49, 245), h * .32f);
     ImVec2 icon(p.x + 2.1f * h, p.y + height / 2);
-    dl->AddCircleFilled(icon, h * 1.48f, IM_COL32(25, 27, 30, 255));
-    dl->AddCircle(icon, h * 1.45f, color, 0, h * .09f);
-    if (a.rare)
-        diamond(dl, icon, h * .94f, 0, 1);
-    else
-        achievement_trophy(dl, icon, h * .83f, color);
+    ImFontAtlasRect art_rect;
+    auto card_art = hidden ? art.end() : art.find(a.icon_path);
+    if (card_art != art.end() && ImGui::GetIO().Fonts->GetCustomRect(card_art->second, &art_rect)) {
+        // Native card art from the reserved atlas rectangle, cropped to the icon column.
+        float aw = h * 3.2f, ah = aw * art_height / art_width;
+        ImVec2 lo(icon.x - aw * .5f, icon.y - ah * .5f), hi(icon.x + aw * .5f, icon.y + ah * .5f);
+        dl->AddImageRounded(ImGui::GetIO().Fonts->TexRef, lo, hi, art_rect.uv0, art_rect.uv1,
+                            IM_COL32_WHITE, h * .28f);
+        dl->AddRect(lo, hi, color, h * .28f, 0, h * .07f);
+    } else {
+        dl->AddCircleFilled(icon, h * 1.48f, IM_COL32(25, 27, 30, 255));
+        dl->AddCircle(icon, h * 1.45f, color, 0, h * .09f);
+        if (a.rare)
+            diamond(dl, icon, h * .94f, 0, 1);
+        else
+            achievement_trophy(dl, icon, h * .83f, color);
+    }
     dl->AddText(heading, h, ImVec2(x, p.y + pad), IM_COL32_WHITE, name, nullptr, title_width);
     dl->AddText(heading, h, ImVec2(right - sw, p.y + pad), IM_COL32_WHITE, score);
     if (*description)

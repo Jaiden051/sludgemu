@@ -1,6 +1,8 @@
 #include "hle/xgameruntime/achievements.h"
 
 #include <windows.h>
+#include <io.h>
+#include <wincrypt.h>
 #include <algorithm>
 #include <atomic>
 #include <ctime>
@@ -185,6 +187,11 @@ bool achievements_init(const wchar_t* dir, u32 title_id) {
         a.rare = d.value("rare", false);
         a.rarity_percent = d.value("rarityPercent", -1.0);
         a.locked_description = d.value("lockedDescription", "");
+        if (d.contains("iconUrl") && d["iconUrl"].is_string()) {
+            const auto& url = d["iconUrl"].get_ref<const std::string&>();
+            if (openxbl_icon_url(url))
+                a.icon_path = openxbl_icon_path(dir, url);
+        }
         if (!d.contains("tier")) {
             a.medal = a.score >= 100 ? Medal::Platinum : a.score >= 50 ? Medal::Gold :
                       a.score >= 20 ? Medal::Silver : a.score ? Medal::Bronze : Medal::Unranked;
@@ -225,9 +232,42 @@ bool achievements_init(const wchar_t* dir, u32 title_id) {
 
 u32 achievements_title_id() { return title; }
 
+static std::string launcher_icon(const std::wstring& file, usize& remaining) {
+    FILE* f = _wfopen(file.c_str(), L"rb");
+    if (!f)
+        return {};
+    auto size = _filelengthi64(_fileno(f));
+    if (size < 8 || (usize)size > openxbl_icon_limit || (usize)size > remaining) {
+        fclose(f);
+        return {};
+    }
+    std::string bytes((usize)size, '\0');
+    bool ok = fread(bytes.data(), 1, bytes.size(), f) == bytes.size();
+    fclose(f);
+    if (!ok)
+        return {};
+    std::string result;
+    if (bytes.starts_with("\xff\xd8\xff"))
+        result = "data:image/jpeg;base64,";
+    else if (bytes.starts_with("\x89PNG\r\n\x1a\n"))
+        result = "data:image/png;base64,";
+    else
+        return {};
+    usize prefix = result.size();
+    DWORD length = (DWORD)((size + 2) / 3 * 4 + 1);
+    result.resize(prefix + length);
+    if (!CryptBinaryToStringA((const BYTE*)bytes.data(), (DWORD)size, CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF,
+                              result.data() + prefix, &length))
+        return {};
+    result.resize(prefix + length);
+    remaining -= bytes.size();
+    return result;
+}
+
 std::string achievements_launcher_json(bool lookup_requested) {
     constexpr const char* medals[] = {"Unranked", "Bronze", "Silver", "Gold", "Platinum"};
     Json rows = Json::array();
+    usize remaining = MiB(8); // Bound the launcher's base64 IPC payload for large catalogs.
     for (const auto& a : items) {
         bool hidden = a.secret && !a.unlocked;
         const char* description = hidden ? "Hidden until unlocked" :
@@ -236,6 +276,11 @@ std::string achievements_launcher_json(bool lookup_requested) {
                         {"description", description}, {"score", a.score}, {"progress", a.progress},
                         {"unlocked", a.unlocked}, {"rare", a.rare}, {"rarity", a.rarity_percent},
                         {"medal", medals[(int)a.medal]}});
+        if (!hidden && !a.icon_path.empty() && remaining) {
+            auto icon = launcher_icon(a.icon_path, remaining);
+            if (!icon.empty())
+                rows.back()["icon"] = std::move(icon);
+        }
     }
     const char* source = catalog_source ? catalog_source : lookup_requested ? "failed" : "offline";
     return Json{{"source", source}, {"items", std::move(rows)}}.dump();

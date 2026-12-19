@@ -7,6 +7,12 @@
 // Unqualified legacy caches may contain the account's default language.
 inline constexpr wchar_t openxbl_cache_name[] = L"openxbl.en-US.json";
 
+// Only fixed HTTPS origins are allowed. Never use an asset or achievement ID as a file name.
+inline constexpr char openxbl_icon_origin[] = "https://images-eds-ssl.xboxlive.com/";
+inline constexpr usize openxbl_icon_limit = KiB(256);
+bool openxbl_icon_url(const std::string& url);
+std::wstring openxbl_icon_path(const wchar_t* dir, const std::string& url);
+
 // Before guest startup only. Never sends local player state or progress.
 void openxbl_sync(const wchar_t* dir, u32 title_id);
 

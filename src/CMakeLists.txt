@@ -282,6 +282,7 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/xgameruntime/achievements.h
     hle/xgameruntime/achievements.cpp
     hle/xgameruntime/achievement_http.cpp
+    hle/xgameruntime/achievement_art.cpp
     hle/xgameruntime/openxbl.cpp
     hle/xgameruntime/openxbl_http.cpp
     hle/xgameruntime/game_save.cpp
@@ -382,7 +383,7 @@ add_custom_command(OUTPUT ${overlay_icon}
     COMMENT "Embedding sludgemu32.png as overlay icon pixels")
 target_sources(sludgemu PRIVATE ${overlay_icon})
 target_link_libraries(sludgemu PRIVATE sludge_shader agility sludge_options shell32 user32 hid cfgmgr32 winmm winhttp synchronization delayimp
-    nlohmann_json::nlohmann_json
+    nlohmann_json::nlohmann_json windowscodecs ole32 crypt32
     dstorage libdeflate::libdeflate_static opus addrlib xaudio2 d3d12 dxgi dxc fidelityfx streamline_headers imgui implot)
 
 # Loaded only when a title uses DirectStorage or XAudio2.

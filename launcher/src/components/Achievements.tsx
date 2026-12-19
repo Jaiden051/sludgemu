@@ -87,6 +87,49 @@ function FilterPill({
   );
 }
 
+function achievementIconSrc(icon: string | undefined): string | null {
+  if (!icon) return null;
+  return icon.startsWith("data:image/jpeg;base64,") || icon.startsWith("data:image/png;base64,")
+    ? icon
+    : null;
+}
+
+function AchievementImage({
+  item,
+  unlocked,
+}: {
+  item: AchievementItem;
+  unlocked: boolean;
+}) {
+  const src = achievementIconSrc(item.icon);
+  const [failedSrc, setFailedSrc] = useState<string | null>(null);
+
+  if (src && failedSrc !== src) {
+    return (
+      <span className="block aspect-[16/10] w-24 shrink-0 overflow-hidden rounded-lg border border-border/70 bg-secondary sm:w-28">
+        <img
+          src={src}
+          alt=""
+          draggable={false}
+          decoding="async"
+          className="h-full w-full object-cover"
+          onError={() => setFailedSrc(src)}
+        />
+      </span>
+    );
+  }
+
+  return (
+    <Award
+      className={cn(
+        "mt-0.5 size-7 shrink-0",
+        unlocked ? MEDAL_TONE[item.medal] : "text-muted-foreground/50"
+      )}
+      aria-hidden="true"
+    />
+  );
+}
+
 function AchievementCard({ item }: { item: AchievementItem }) {
   const unlocked = item.unlocked > 0;
   const { medal, progress, rarity } = item;
@@ -98,10 +141,7 @@ function AchievementCard({ item }: { item: AchievementItem }) {
         unlocked ? "border-border bg-card/50" : "border-border/70 bg-card/25"
       )}
     >
-      <Award
-        className={cn("mt-0.5 size-7 shrink-0", unlocked ? MEDAL_TONE[medal] : "text-muted-foreground/50")}
-        aria-hidden="true"
-      />
+      <AchievementImage item={item} unlocked={unlocked} />
       <div className="min-w-0 flex-1">
         <div className="flex items-start gap-2">
           <p className="min-w-0 flex-1 text-[13px] font-medium text-foreground">{item.name}</p>

@@ -17,6 +17,7 @@ struct Achievement {
     bool rare = false;
     double rarity_percent = -1; // Unknown is distinct from 0% of players.
     std::string locked_description;
+    std::wstring icon_path;
 };
 
 // Initialize before starting the title. dir is its private data directory with a trailing backslash.

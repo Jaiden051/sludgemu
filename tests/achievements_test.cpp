@@ -4,6 +4,7 @@
 #include <nlohmann/json.hpp>
 
 #include "hle/xgameruntime/achievements.h"
+#include "hle/xgameruntime/achievement_art.h"
 #include "hle/xgameruntime/openxbl.h"
 #include "hle/xgameruntime/user.h"
 
@@ -127,8 +128,15 @@ int main() {
     page["content"] = nullptr;
     CHECK(!openxbl_page(page, incomplete, token));
     Json imported;
+    const std::string url = "https://images-eds-ssl.xboxlive.com/image?asset=2";
+    CHECK(!openxbl_icon_url("https://images-eds-ssl.xboxlive.com.example.org/icon"));
+    CHECK(!openxbl_icon_url(url + "\r\nInjected: value"));
+    metadata[1]["mediaAssets"] = Json::array({{{"type", "Icon"}, {"url", url}}});
+    rows[0]["mediaAssets"] = Json::array({{{"type", "Icon"}, {"url", "http://localhost/icon"}}});
+    rows[1]["mediaAssets"] = metadata[1]["mediaAssets"];
     CHECK(openxbl_catalog(42, rows, metadata, imported));
     CHECK(!imported["achievements"][0].contains("progressState"));
+    CHECK(imported["achievements"][0]["iconUrl"] == url && imported["achievements"][1]["iconUrl"] == url);
     // The old unqualified cache may hold another language; only the en-US file is read.
     auto legacy = dir + L"openxbl.json";
     f = _wfopen(legacy.c_str(), L"wb");
@@ -158,6 +166,30 @@ int main() {
     CHECK(view["source"] == "cache" && view["items"][0]["description"] == "Do it" &&
           view["items"][0]["score"] == 35 && view["items"][0]["rarity"] == 1.25 &&
           view["items"][1]["unlocked"] == toast.unlocked);
+    CHECK(!view["items"][0].contains("icon"));
+    const auto icon = openxbl_icon_path(dir.c_str(), url);
+    // Two red pixels. Exercise the same local file in both the overlay and launcher.
+    constexpr u8 png[] = {137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,2,0,0,0,1,8,2,0,0,0,
+                          123,64,232,221,0,0,0,12,73,68,65,84,120,156,99,252,207,0,2,0,6,8,1,1,90,207,6,
+                          72,0,0,0,0,73,69,78,68,174,66,96,130};
+    f = _wfopen(icon.c_str(), L"wb");
+    if (!f)
+        return 1;
+    CHECK(fwrite(png, 1, sizeof(png), f) == sizeof(png));
+    CHECK(!fclose(f));
+    u8 pixel[4]{};
+    CHECK(achievement_pixels(icon.c_str(), pixel, 1, 1, 4));
+    CHECK(pixel[0] == 255 && !pixel[1] && !pixel[2] && pixel[3] == 255);
+    imported["achievements"][0]["secret"] = true;
+    f = _wfopen(cache.c_str(), L"wb");
+    if (!f)
+        return 1;
+    fputs(imported.dump().c_str(), f);
+    CHECK(!fclose(f));
+    CHECK(achievements_init(dir.c_str(), 42));
+    view = Json::parse(achievements_launcher_json(false));
+    CHECK(!view["items"][0].contains("icon") && view["items"][1]["icon"] ==
+          "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADElEQVR4nGP8zwACAAYIAQFazwZIAAAAAElFTkSuQmCC");
     CHECK(!achievements_pending());
     CHECK(achievement_request("GET", (base + "/abc/2").c_str(), nullptr, 0, response) == 200);
     data = Json::parse(response, nullptr, false);
@@ -166,6 +198,9 @@ int main() {
     CHECK(post(R"({"id":"2","percentComplete":100})") == 200);
     CHECK(achievements_take_toast(toast) && toast.name == "Second" && toast.description == "You did it" &&
           toast.rare && toast.rarity_percent == 1.25 && toast.score == 35);
+    view = Json::parse(achievements_launcher_json(false));
+    CHECK(view["items"][0]["icon"] == view["items"][1]["icon"]);
+    CHECK(DeleteFileW(icon.c_str()));
     CHECK(!openxbl_catalog(43, rows, metadata, imported));
     metadata[0]["id"] = "2";
     CHECK(!openxbl_catalog(42, rows, metadata, imported));

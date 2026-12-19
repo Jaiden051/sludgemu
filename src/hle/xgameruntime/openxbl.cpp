@@ -56,6 +56,25 @@ bool matches_title(const Json& row, u32 title_id) {
 }
 } // namespace
 
+bool openxbl_icon_url(const std::string& url) {
+    if (!url.starts_with(openxbl_icon_origin) || url.size() > 4096)
+        return false;
+    for (unsigned char c : url)
+        if (c <= ' ' || c >= 127 || c == '\\' || c == '#')
+            return false;
+    return true;
+}
+
+std::wstring openxbl_icon_path(const wchar_t* dir, const std::string& url) {
+    // Stable FNV-1a cache key. Changed artwork URLs cannot reuse an old thumbnail.
+    u64 hash = 0xcbf29ce484222325ull;
+    for (unsigned char c : url)
+        hash = (hash ^ c) * 0x100000001b3ull;
+    wchar_t file[40];
+    swprintf_s(file, L"icon-%016llx.img", (unsigned long long)hash);
+    return std::wstring(dir) + file;
+}
+
 bool openxbl_page(Json& response, Json& rows, std::string& next) {
     // OpenXBL wraps the Xbox response in content. Both the rows and pagingInfo live there.
     Json& data = response.contains("content") ? response["content"] : response;
@@ -116,6 +135,19 @@ bool openxbl_catalog(u32 title_id, const Json& definitions, const Json& title_me
             return false;
         Json entry = {{"id", id}, {"name", row["name"]}, {"description", row["description"]},
                       {"secret", row["isSecret"]}, {"score", value}};
+        for (auto* source : {&row, &meta}) {
+            if (!source->contains("mediaAssets") || !(*source)["mediaAssets"].is_array())
+                continue;
+            for (const auto& asset : (*source)["mediaAssets"]) {
+                if (asset.contains("type") && asset["type"] == "Icon" && asset.contains("url") &&
+                    asset["url"].is_string() && openxbl_icon_url(asset["url"].get_ref<const std::string&>())) {
+                    entry["iconUrl"] = asset["url"];
+                    break;
+                }
+            }
+            if (entry.contains("iconUrl") || &row == &meta)
+                break;
+        }
         if (row.contains("lockedDescription") && !row["lockedDescription"].is_null()) {
             if (!text(row["lockedDescription"], 8192))
                 return false;
@@ -142,6 +174,7 @@ bool openxbl_catalog(u32 title_id, const Json& definitions, const Json& title_me
     for (char& c : service)
         if (c >= 'A' && c <= 'F')
             c += 'a' - 'A';
-    catalog = {{"titleId", title_id}, {"serviceConfigId", service}, {"achievements", std::move(entries)}};
+    catalog = {{"titleId", title_id}, {"serviceConfigId", service}, {"mediaAssetsImported", true},
+               {"achievements", std::move(entries)}};
     return true;
 }
