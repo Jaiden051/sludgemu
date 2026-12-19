@@ -190,6 +190,7 @@ struct IrModule {
     Dominators dom;
     Array<u32> work;
     Array<u32> remap;
+    Array<u32> loops; // hoist_loop_invariants: the loop forest
     Array<u8> marks;
     Array<Value> values_scratch;
     Array<Block> blocks_scratch; // shallow copies while sweep_and_compact permutes the blocks
@@ -739,6 +740,7 @@ static u64 release_module_pools(IrModule* m) {
     release(m->dom.stack);
     release(m->work);
     release(m->remap);
+    release(m->loops);
     release(m->marks);
     release(m->values_scratch);
     release(m->blocks_scratch);
@@ -3439,13 +3441,25 @@ static void remove_unreachable(IrModule* m, const u8* reachable) {
 
 // Value numbering along the dominator tree: an instruction equal to one in a dominating position is
 // replaced by it. Instructions whose operands were replaced since they were built are folded again
-// first (the builder already folded the others with the same operands).
-static void number_values(IrModule* m) {
+// first (the builder already folded the others with the same operands). With `roots` (a flag per block),
+// only the dominator subtrees of the flagged blocks are numbered: after numbering the whole program, moving
+// instructions into those blocks makes new equalities only there.
+static void number_values(IrModule* m, const u8* roots = nullptr) {
     Dominators& d = m->dom;
     m->numbering_scoped = true;
     table_clear(m->numbered);
+    u32 subtree_end = 0; // the post order number of the root whose subtree the walk is in, 0: none
     for (u32 o = 0; o < d.preorder.count; o++) {
         IrBlock b = d.preorder[o];
+        if (roots) {
+            // A subtree is contiguous in preorder and its blocks' post order numbers are below its root's.
+            if (subtree_end && d.post[b] > subtree_end)
+                subtree_end = 0;
+            if (!subtree_end && roots[b])
+                subtree_end = d.post[b];
+            if (!subtree_end)
+                continue;
+        }
         u32 epoch = ++m->epoch;
         for (u32 pass = 0; pass < 2; pass++) {
             Array<u32>* list = pass ? &m->blocks[b].body : &m->blocks[b].phis;
@@ -3869,6 +3883,182 @@ static bool simplify_cfg(IrModule* m) {
     return changed;
 }
 
+// --- loop-invariant code motion -------------------------------------------------------------------------
+//
+// Console loops recompute values that do not change between iterations: descriptor slots, kinds and
+// addresses, shadow and directory reads, masks and offsets made of registers set before the loop. Value
+// numbering cannot share them (nothing equal dominates the loop), so every iteration runs them again; this
+// pass moves them in front of the loop.
+//
+// Loops are natural loops: a back edge's target (the header) dominates its source. A cycle without such a
+// header (an irreducible region) is not a loop here, and nothing moves out of it. An instruction moves when
+// it may run where it did not (can_hoist) and each operand is defined outside the loop or by an instruction
+// that moved; it goes to the end of the header's immediate dominator D, before D's terminator. D is outside
+// the loop and dominates all of it, and a definition outside the loop that dominates a use inside also
+// dominates D (it dominates the header, and the header's dominators are D and D's dominators), so operands
+// stay available. Moved instructions are speculated: on paths that skip the loop, and in iterations that
+// skip their block or leave the loop before it, they now run anyway. That is why only instructions that
+// compute the same value anywhere, cannot fault and do nothing but compute it may move; it also makes the
+// loop's exits irrelevant (loops left from several places, as console loops are, move like any other).
+
+// can_speculate, and readnone dx.op calls (math, handles, thread and group ids): they read no memory and
+// cannot fault. Not derivatives and wave or quad operations: they see the lanes that run them, and the
+// lanes in an iteration are not the lanes before the loop once some have left it.
+static bool can_hoist(const Inst& in) {
+    if (can_speculate(in))
+        return true;
+    if (in.opcode != IR_OP_DXOP || (in.aux >= DXOP_DerivCoarseX && in.aux <= DXOP_DerivFineY))
+        return false;
+    const DxilOpInfo* op = dxil_op_info(in.aux);
+    return op && dxil_op_ir_attr(op) == IR_OP_READNONE && strncmp(op->op_class, "wave", 4) != 0 &&
+           strncmp(op->op_class, "quad", 4) != 0;
+}
+
+// Whether the program has a loop: a block with a back edge into it. Needs current dominators.
+static bool has_loops(const IrModule* m) {
+    const Dominators& d = m->dom;
+    for (u32 o = 0; o < d.order.count; o++) {
+        const Block& blk = m->blocks.data[d.order[o]];
+        for (u32 p = 0; p < blk.pred_count; p++) {
+            u32 pred = m->operands.data[blk.preds + p];
+            if (d.rpo_index[pred] != ~0u && d.rpo_index[pred] >= o && dominates(d, d.order[o], pred))
+                return true;
+        }
+    }
+    return false;
+}
+
+// Whether an instruction whose operands are defined in blocks `defs` is invariant in the loop headed by
+// `header`: no operand is defined inside it. A definition dominates its uses, so it lies inside the loop
+// exactly when the header dominates it (blocks the header dominates outside the loop come after its exits
+// and dominate nothing inside).
+static bool invariant_in(const Dominators& d, const u32* defs, u32 count, IrBlock header) {
+    for (u32 i = 0; i < count; i++)
+        if (dominates(d, header, defs[i]))
+            return false;
+    return true;
+}
+
+// Whether loop `outer` is `inner` or holds it (hoist_loop_invariants' forest: parents from loops[n + h]).
+static bool loop_holds(const Array<u32>& loops, u32 n, u32 outer, u32 inner) {
+    for (u32 l = inner; l != ~0u; l = loops[n + l])
+        if (l == outer)
+            return true;
+    return false;
+}
+
+// Needs current dominators. Returns whether anything moved (equal values may now dominate each other).
+//
+// One walk builds the loop forest: headers in reverse post order (outer loops first), each marking its body,
+// so a block keeps the innermost loop holding it and a header its parent loop (the loop holding it when its
+// own turn comes). A second walk takes each instruction of a loop once and moves it out of the outermost
+// loop it is invariant in: loops nest, so it is invariant in every loop up to the first one holding one of
+// its operands' definitions. Instructions go in reverse post order, so an operand that moves has moved
+// before its users, to the same block (earlier in it) or to one dominating theirs.
+static bool hoist_loop_invariants(IrModule* m) {
+    const Dominators& d = m->dom;
+    const u32 none = ~0u;
+    u32 n = m->blocks.count;
+    // loops[b]: the innermost loop (its header) holding block b; loops[n + h]: the loop holding header h's.
+    Array<u32>& loops = m->loops;
+    loops.clear();
+    loops.grow(2 * n);
+    for (u32 i = 0; i < 2 * n; i++)
+        loops[i] = none;
+    Array<u32>& stack = m->work;
+    bool any = false;
+    for (u32 o = 1; o < d.order.count; o++) { // the entry has no dominator to move into
+        IrBlock h = d.order[o];
+        const Block& hb = m->blocks[h];
+        // The body: the header, then everything that reaches a back edge's source without passing it.
+        // A header has a back edge (a block looping to itself has one too).
+        bool header = false;
+        for (u32 p = 0; p < hb.pred_count && !header; p++) {
+            IrBlock src = m->operands[hb.preds + p];
+            header = d.rpo_index[src] != none && dominates(d, h, src);
+        }
+        if (!header)
+            continue;
+        any = true;
+        loops[n + h] = loops[h];
+        loops[h] = h;
+        stack.clear();
+        for (u32 p = 0; p < hb.pred_count; p++) {
+            IrBlock src = m->operands[hb.preds + p];
+            if (d.rpo_index[src] != none && loops[src] != h && dominates(d, h, src)) {
+                loops[src] = h;
+                stack.push(src);
+            }
+        }
+        while (stack.count) {
+            const Block& bb = m->blocks[stack.pop()];
+            for (u32 p = 0; p < bb.pred_count; p++) {
+                IrBlock q = m->operands[bb.preds + p];
+                if (d.rpo_index[q] != none && loops[q] != h) {
+                    loops[q] = h;
+                    stack.push(q);
+                }
+            }
+        }
+    }
+    if (!any)
+        return false;
+    // The blocks instructions move into, for numbering again (number_values' roots).
+    Array<u8>& receivers = m->marks;
+    receivers.clear();
+    receivers.resize_zeroed(n);
+    bool changed = false;
+    for (u32 o = 1; o < d.order.count; o++) {
+        IrBlock b = d.order[o];
+        u32 innermost = loops[b];
+        if (innermost == none)
+            continue;
+        Array<u32>& body = m->blocks[b].body;
+        u32 kept = 0;
+        for (u32 i = 0; i < body.count; i++) {
+            u32 index = body[i];
+            Inst& in = m->insts[index];
+            IrBlock to = b; // where it goes: before the terminator of the block in front of a loop it leaves
+            u32 defs[8];    // the blocks defining its operands (instructions only; more operands: no move)
+            u32 def_count = 0;
+            if (!(in.flags & INST_DEAD) && in.arg_count <= 8 && can_hoist(in)) {
+                u32* args = m->operands.data + in.args;
+                for (u32 a = 0; a < in.arg_count; a++) {
+                    args[a] = resolve(m, args[a]);
+                    if (const Inst* def = def_of(m, args[a]))
+                        defs[def_count++] = def->block;
+                }
+                bool invariant = invariant_in(d, defs, def_count, innermost);
+                for (u32 l = innermost; l != none && invariant;) {
+                    // The block in front of a loop can lie in another loop that does not hold this one (an
+                    // exit of that loop enters this one): the instruction would run in every iteration of
+                    // it, so it goes there only to leave that loop too.
+                    IrBlock up = d.idom[l];
+                    u32 outer = loops[up];
+                    invariant = outer != none && invariant_in(d, defs, def_count, outer);
+                    if (outer != none && !invariant && !loop_holds(loops, n, outer, innermost))
+                        break;
+                    to = up;
+                    l = outer;
+                }
+            }
+            if (to == b) {
+                body[kept++] = index;
+                continue;
+            }
+            Array<u32>& dest = m->blocks[to].body;
+            u32 branch = dest.pop();
+            dest.push(index);
+            dest.push(branch);
+            in.block = to;
+            receivers[to] = 1;
+            changed = true;
+        }
+        body.count = kept;
+    }
+    return changed;
+}
+
 // Dead code removal and the final layout in one go: marks what side effects and terminators need
 // (resolving operands on the way), then keeps only marked instructions, drops removed blocks and
 // renumbers values densely: referenced constants and undefs first (in creation order), then instruction
@@ -4070,12 +4260,23 @@ void ir_optimize(IrModule* m) {
     remove_trivial_phis(m);
     compute_dominators(m, m->dom);
     number_values(m);
-    if (simplify_cfg(m)) {
-        // Fewer edges: phis that became trivial, and what their users fold to.
+    // Whether there are loops is asked before the cleanup, so that programs without them skip dominators the
+    // cleanup doesn't otherwise need: it only shortens paths, folds branches and merges chains, which makes
+    // no loop where there was none.
+    bool loops = has_loops(m);
+    bool changed = simplify_cfg(m);
+    if (changed) // fewer edges: phis that became trivial, and what their users fold to
         remove_trivial_phis(m);
-        compute_dominators(m, m->dom);
+    if (changed || loops)
+        compute_dominators(m, m->dom); // merged block chains leave the tree stale too
+    // After the cleanup, which can move arithmetic into loops (from blocks it skips). Moved instructions
+    // dominate more of the program: numbering again shares them with equal ones after the loop or in
+    // sibling loops.
+    bool hoisted = loops && hoist_loop_invariants(m);
+    if (changed)
         number_values(m);
-    }
+    else if (hoisted)
+        number_values(m, m->marks.data);
     remove_trivial_phis(m);
     sweep_and_compact(m);
     // Dominators of the final layout, for readers (ir_dominates).
