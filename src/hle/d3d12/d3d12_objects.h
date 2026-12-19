@@ -1121,7 +1121,7 @@ struct ConsolePipelineState {
     const PipelineFixedState* fixed;
     u16 ps_integer_targets; // the pixel program's target number types (ShaderInfo::ps_integer_targets)
     // The pixel program translated for per-pixel quad sample masks (ShaderInfo::ps_quad_mask), asked for
-    // when first drawn under one: set (or left null when it can't be) before quad_asked.
+    // by a recorded variant or the first draw: published before quad_asked.
     ShaderProgram* quad_program;
     volatile long quad_asked;
 
