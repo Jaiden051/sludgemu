@@ -70,13 +70,16 @@ RS_LEFT RS_RIGHT`. Limits: 4096 events, 256 KiB script file.
 
 ## Shader preparation
 
-Shaders are translated and compiled on first use, which can cause hitches
-or skipped draws; compiled shaders are cached for later runs.
+Shaders and pipelines are built in the background and cached for later runs.
+A draw waits for its exact pipeline if compilation is still in progress.
 
-After a driver or emulator update, sludgemu may prepare previously recorded
-pipelines before starting the title. **Translating shaders** rebuilds shaders
+Before startup, sludgemu prepares previously drawn graphics pipelines and
+dispatched compute pipelines. Compute pipelines that were only created
+do not delay startup. **Translating shaders** rebuilds shaders
 from cached title code. **Preparing shaders** compiles pipelines to populate
-the driver's cache. Use `--no-warm-pipelines` to skip preparation at startup
+the driver's cache. If the driver rejects a recorded pipeline during preparation,
+later launches with the same driver and shader generation leave it to the title
+to create on demand. Use `--no-warm-pipelines` to skip preparation at startup
 and compile on demand instead.
 
 ## Output locations

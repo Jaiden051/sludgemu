@@ -480,9 +480,6 @@ static int compare_warm(const void* a, const void* b) {
     u32 i = *(const u32*)a, k = *(const u32*)b;
     const BookPipeline& x = g_order_book->pipelines[i];
     const BookPipeline& y = g_order_book->pipelines[k];
-    bool dx = (x.flags & BOOK_DISPATCHED) != 0, dy = (y.flags & BOOK_DISPATCHED) != 0;
-    if (dx != dy)
-        return dx ? -1 : 1;
     if (x.driver_ms != y.driver_ms)
         return x.driver_ms > y.driver_ms ? -1 : 1;
     return i < k ? -1 : i > k; // the order they were first recorded in
@@ -492,7 +489,9 @@ u32 book_warm_order(const PipelineBook* book, const WarmSet* done, u32* out) {
     u32 count = 0;
     for (u32 i = 0; i < book->pipelines.count; i++) {
         const BookPipeline& p = book->pipelines[i];
-        if (p.program && book_find_signature(book, p.signature) && !warm_set_has(done, book_entry_id(p)))
+        // Only those a dispatch used: the rest would hold the title's start for compiles it may never need.
+        if ((p.flags & BOOK_DISPATCHED) && p.program && book_find_signature(book, p.signature) &&
+            !warm_set_has(done, book_entry_id(p)))
             out[count++] = i;
     }
     // Only ever sorted by the thread warming before the title starts.
@@ -516,7 +515,7 @@ u32 book_recipe_warm_order(const PipelineBook* book, const WarmSet* done, u32* o
 struct WarmRecord {
     u64 id;
     u32 outcome;
-    u32 unused;
+    u32 detail;
     u64 check;
 };
 
@@ -530,11 +529,18 @@ void warm_log_encode_header(u64 fingerprint, u8* out) {
 
 void warm_log_encode(u64 id, WarmOutcome outcome, u64 fingerprint, u8* out) {
     WarmRecord r = {id, outcome, 0, 0};
+    // Older readers ignore MADE. An unknown outcome would truncate the log and discard
+    // subsequent crash/hang records on downgrade. The old reserved word was always zero.
+    if (outcome == WARM_OUTCOME_REFUSED) {
+        r.outcome = WARM_OUTCOME_MADE;
+        r.detail = WARM_OUTCOME_REFUSED;
+    }
     r.check = fnv(&r, 16, FNV_BASIS ^ fingerprint);
     memcpy(out, &r, sizeof(r));
 }
 
-usize warm_log_decode(const u8* data, usize size, u64 fingerprint, WarmSet* set) {
+// Only dangerous failures block runtime creation. Startup also excludes ordinary driver refusals.
+static usize warm_log_read(const u8* data, usize size, u64 fingerprint, WarmSet* bad, WarmSet* done) {
     u8 header[WARM_LOG_HEADER_BYTES];
     warm_log_encode_header(fingerprint, header);
     if (size < sizeof(header) || memcmp(data, header, sizeof(header)) != 0)
@@ -549,9 +555,15 @@ usize warm_log_decode(const u8* data, usize size, u64 fingerprint, WarmSet* set)
         // What is made is what the pipeline store holds: records of made pipelines (written before the
         // store, when the driver's cache was relied on) say nothing any more.
         if (r.outcome == WARM_OUTCOME_BAD)
-            set->ids.push(r.id);
+            bad->ids.push(r.id);
+        if (done && (r.outcome == WARM_OUTCOME_BAD || r.detail == WARM_OUTCOME_REFUSED))
+            done->ids.push(r.id);
     }
     return at;
+}
+
+usize warm_log_decode(const u8* data, usize size, u64 fingerprint, WarmSet* set) {
+    return warm_log_read(data, size, fingerprint, set, nullptr);
 }
 
 // --- files -------------------------------------------------------------------------------------------
@@ -1021,21 +1033,22 @@ bool warm_log_open(const wchar_t* folder, u64 fingerprint, WarmSet* done) {
         return false;
     usize size = 0;
     u8* data = read_all(f, &size);
-    usize valid = data ? warm_log_decode(data, size, fingerprint, done) : 0;
+    WarmSet bad = {};
+    usize valid = data ? warm_log_read(data, size, fingerprint, &bad, done) : 0;
     free(data);
+    warm_set_sort(&bad);
     warm_set_sort(done);
     u8 header[WARM_LOG_HEADER_BYTES];
     warm_log_encode_header(fingerprint, header);
     if (!cut_back(f, valid, header, sizeof(header))) {
+        bad.ids.release();
         CloseHandle(f);
         return false;
     }
     AcquireSRWLockExclusive(&g_book.lock);
     g_book.warm = f;
     g_book.warm_fingerprint = fingerprint;
-    g_book.warm_done.ids.clear();
-    for (u32 i = 0; i < done->ids.count; i++)
-        g_book.warm_done.ids.push(done->ids[i]);
+    g_book.warm_done = bad; // transfer ownership; warm_log_close released the previous set
     g_book.warm_added.clear();
     ReleaseSRWLockExclusive(&g_book.lock);
     return true;
@@ -1054,7 +1067,9 @@ static bool warm_known(u64 id) {
 bool warm_log_append(u64 id, WarmOutcome outcome) {
     AcquireSRWLockExclusive(&g_book.lock);
     bool open = g_book.warm != INVALID_HANDLE_VALUE;
-    if (open && !warm_known(id))
+    // A refusal is not a failure: it never makes warm_log_is_bad true (the title's process goes on to
+    // make the pipeline), so only failures are remembered as known.
+    if (open && outcome == WARM_OUTCOME_BAD && !warm_known(id))
         g_book.warm_added.push(id);
     u8 record[WARM_LOG_RECORD_BYTES];
     warm_log_encode(id, outcome, g_book.warm_fingerprint, record);

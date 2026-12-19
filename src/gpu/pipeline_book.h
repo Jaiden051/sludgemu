@@ -27,8 +27,9 @@
 // drawn; the warm-up makes them in that order, after the compute pipelines.
 //
 // Also here: the warm log, the entries that failed or hung a helper process for one driver (its
-// fingerprint), never tried again for it. What is made for a driver is what the pipeline store holds
-// (gpu/pipeline_store.h).
+// fingerprint), never tried again for it, and those the driver refused at warm-up, which later warm-ups
+// skip for it while the title's process still makes them. What is made for a driver is what the pipeline
+// store holds (gpu/pipeline_store.h).
 
 #pragma once
 
@@ -159,10 +160,12 @@ struct WarmSet {
 void warm_set_sort(WarmSet* set);
 bool warm_set_has(const WarmSet* set, u64 id);
 
-// The entries of `book` to make, as indices in the order to make them: entries with a program and a
-// stored root signature that aren't in `done`. Those a dispatch used come first (a load waits for them),
-// then the longest to create first (the long poles start early, the short ones fill in behind them).
-// `out` holds as many as the book has entries. Returns the count.
+// The entries of `book` to make, as indices in the order to make them: entries a dispatch used, with a
+// program and a stored root signature, that aren't in `done` (a load waits for them), the longest to
+// create first (the long poles start early, the short ones fill in behind them). Entries no dispatch has
+// used are left out: titles create far more compute pipelines than they run, and the warm-up doesn't hold
+// the title's start for compiles it may never need (the title makes one at its first dispatch).
+// `out` holds as many as the book has dispatched entries. Returns the count.
 u32 book_warm_order(const PipelineBook* book, const WarmSet* done, u32* out);
 // The recipes of `book` to make, as indices in the order to make them: those with a vertex or mesh
 // program and a stored root signature that aren't in `done`, in recording order (the first drawn first:
@@ -170,11 +173,15 @@ u32 book_warm_order(const PipelineBook* book, const WarmSet* done, u32* out);
 u32 book_recipe_warm_order(const PipelineBook* book, const WarmSet* done, u32* out);
 
 // The warm log: a header naming the driver (its fingerprint), then fixed-size records of entry IDs with
-// what became of them. Only failures are recorded now: a pipeline is made when the pipeline store
-// (gpu/pipeline_store.h) holds it; records of made ones from earlier runs are skipped when read.
+// what became of them. Only failures and refusals are recorded now: a pipeline is made when the pipeline
+// store (gpu/pipeline_store.h) holds it; records of made ones from earlier runs are skipped when read.
 enum WarmOutcome : u32 {
     WARM_OUTCOME_MADE = 1, // no longer written
     WARM_OUTCOME_BAD = 2,  // crashed or hung its helper's compiler: never made for this driver
+    // The driver returned an error at warm-up (WARM_FAILED, WARM_BAD_SIGNATURE): the title's process may
+    // well make it when it is used, with the root signature its programs need now, so it is only kept out
+    // of later warm-ups for this driver/generation, never out of the title.
+    WARM_OUTCOME_REFUSED = 3,
 };
 
 #define WARM_LOG_HEADER_BYTES 16
@@ -182,8 +189,9 @@ enum WarmOutcome : u32 {
 
 void warm_log_encode_header(u64 fingerprint, u8* out);
 void warm_log_encode(u64 id, WarmOutcome outcome, u64 fingerprint, u8* out);
-// Reads the failures of a warm log into `set`. Returns the size of its valid part: 0 when the header is
-// missing or names another driver (the log starts over for the new driver).
+// Reads the failures (WARM_OUTCOME_BAD) of a warm log into `set`: refusals are no failures and left out.
+// Returns the size of its valid part: 0 when the header is missing or names another driver (the log
+// starts over for the new driver).
 usize warm_log_decode(const u8* data, usize size, u64 fingerprint, WarmSet* set);
 
 // --- files ---
@@ -233,7 +241,8 @@ const PipelineBook* pipeline_book_hold();
 void pipeline_book_release();
 
 // The warm log of `folder` for the driver `fingerprint`: false if another process owns it (it is warming
-// or running the title with this cache). Fills `done` with the failures it holds (sorted). Kept open for
+// or running the title with this cache). Fills `done` with the failures and refusals it holds (sorted):
+// both keep an entry out of this warm-up, while only failures make warm_log_is_bad true. Kept open for
 // the run.
 bool warm_log_open(const wchar_t* folder, u64 fingerprint, WarmSet* done);
 bool warm_log_append(u64 id, WarmOutcome outcome);
@@ -247,7 +256,8 @@ void warm_log_load_bad(const wchar_t* folder, u64 fingerprint);
 // succeeded, or an equivalent exclusive hold): then no warmer — and so no helper, which lives only
 // under its warmer — is running, and every such list is stale by construction.
 void warm_lists_remove_stale(const wchar_t* folder);
-// Whether `id` was marked WARM_OUTCOME_BAD for the current driver/generation.
+// Whether `id` was marked WARM_OUTCOME_BAD for the current driver/generation. A refusal is not bad: the
+// title's process makes it (or tries to) as it would without the warm log.
 bool warm_log_is_bad(u64 id);
 // Marks `id` as WARM_OUTCOME_BAD in memory immediately and appends it to `folder`\warmed.log
 // for `fingerprint` (opening the log for append if not already open, without discarding loaded entries).

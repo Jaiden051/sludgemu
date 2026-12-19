@@ -301,9 +301,24 @@ void test_pipeline_store() {
     CHECK(shader_cache_open(root, generation2));
     pipeline_store_open(driver);
     CHECK(pipeline_store_has(key_a) && pipeline_store_has(key_b));
+    // Description lookup by digest: matches across keys after reopen; another description doesn't.
+    PipelineDigest digest_da = {}, digest_db = {};
+    digest_da.parts[0] = pipeline_digest_hash(da.CS.pShaderBytecode, da.CS.BytecodeLength);
+    digest_da.parts[PIPELINE_DIGEST_SIGNATURE] = pipeline_digest_signature(signature);
+    digest_db = digest_da;
+    digest_db.parts[0] = pipeline_digest_hash(db.CS.pShaderBytecode, db.CS.BytecodeLength);
+    PipelineDigest digest_other = digest_db;
+    digest_other.parts[1] = 0x1234; // no kept pipeline was made from this description
+    CHECK(pipeline_store_has_digest(digest_da));
+    CHECK(pipeline_store_has_digest(digest_db));
+    CHECK(!pipeline_store_has_digest(digest_other));
     CHECK(make(g.device, da, key_a, &origin) && origin == PIPELINE_FROM_STORE);
     CHECK(make(g.device, da, key_b, &origin) && origin == PIPELINE_FROM_STORE); // digest reuse across keys
     CHECK(make(g.device, da, key_b, &origin) && origin == PIPELINE_FROM_STORE);
+    // A stale index entry (its blob gone) doesn't count: the candidate header is revalidated.
+    CHECK(DeleteFileW(path_b));
+    CHECK(!pipeline_store_has_digest(digest_db));
+    CHECK(pipeline_store_has_digest(digest_da));
 
     // Legacy per-generation migration: place a kept .pso under <generation3>\pipelines\<driver>\ and
     // verify opening the shared store moves it into <root>\pipelines\<driver>\ automatically.

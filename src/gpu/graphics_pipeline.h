@@ -116,14 +116,12 @@ struct PipelineVariant {
     u32 builder;        // the background job building it ahead (gpu_job_worker), or 0
     ID3D12PipelineState* desktop;
     ID3D12RootSignature* signature; // the desktop signature it was made with (owned by the signature)
-    // A wait for it reached its deadline: draws skip it until it's made.
-    volatile bool wait_ran_out;
     // Deferred dispatches wait for it (counted once in shader_hold_begin): its end wakes the queues.
     volatile long held;
     u64 hold_rank; // when the hold began (a running count from 1, set after `held`): older holds go first
     // A job took on building it (the first of those queued for it; see variant_job).
     volatile long build_claimed;
-    // A deferred dispatch at the front of a queue, or a screen pass's draw, waits for it
+    // A deferred dispatch at the front of a queue, or a draw past its budget, waits for it
     // (console_pipeline_front).
     volatile long front;
     // Counted once in shader_urgent_pso_begin() while compiling for a held/front queue stall.
@@ -232,6 +230,10 @@ bool graphics_pipeline_describe(const PipelineFixedState& fixed, const PipelineO
                                 ID3D12RootSignature* signature, const ShaderBinary& first,
                                 const ShaderBinary* pixel, const D3D12_SHADER_BYTECODE* rect_gs,
                                 GraphicsPipelineDesc* out);
+
+// What a description says, part by part, without its pointers (gpu/pipeline_store.h): the digest the
+// pipeline store is keyed by, so a warm-up can ask whether a description is already kept.
+void graphics_pipeline_digest(const GraphicsPipelineDesc& desc, PipelineDigest* out);
 
 // Makes the described pipeline on the device given to graphics_pipeline_init, through the pipeline store
 // (gpu/pipeline_store.h) under `key` (book_recipe_id; 0: compiled, not kept). `origin` says how.

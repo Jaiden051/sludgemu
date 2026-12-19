@@ -1122,7 +1122,7 @@ struct ConsolePipelineState {
     const PipelineFixedState* fixed;
     u16 ps_integer_targets; // the pixel program's target number types (ShaderInfo::ps_integer_targets)
     // The pixel program translated for per-pixel quad sample masks (ShaderInfo::ps_quad_mask), asked for
-    // when first drawn under one: set (or left null when it can't be) before quad_asked.
+    // by a recorded variant or the first draw: published before quad_asked.
     ShaderProgram* quad_program;
     volatile long quad_asked;
 
@@ -1144,10 +1144,6 @@ struct ConsolePipelineState {
     // graphics) and published before the store count increments: draws find theirs without locking.
     PipelineVariantStore variant_store;
     volatile long skip_reported; // why its draws are skipped was logged
-    volatile long late_reported; // draws skipped while it is being made were logged
-    // A screen pass (see is_screen_pass) waited past the budget for itself once and still wasn't made: its
-    // draws wait only within the budget from then on.
-    volatile long screen_wait_spent;
     volatile long oom_reported; // the driver ran out of memory making one of its variants (logged once)
 };
 
@@ -1169,19 +1165,14 @@ HRESULT console_deserialize_pipeline_state(ConsoleDevice* device, bool compute,
                                            const ConsoleSerializedPipeline* serialized, REFIID iid,
                                            void** out);
 
-// The desktop pipeline for drawing (or dispatching) with `pso` to `outputs`, waiting for its
-// translation and desktop pipeline if they aren't made yet, within the wait budget (see
-// gpu/shader_schedule.h); nullptr if they can't be made, or with `*building` set if they aren't made
-// by the end of the wait (logged once per pipeline): the draw is skipped, and what it needs is made
-// urgently. For the threads recording command lists: workers never wait for those, so the wait can't
-// deadlock.
 // Whether draws with `pso` under a per-pixel quad sample mask can have its quad mask variant
 // (PipelineOutputs::quad_mask): it has a pixel program, which can be translated for them (asked for here,
 // once). False (logged once) otherwise: such draws keep every pixel any of the quad's masks keeps.
 bool console_pipeline_quad_mask_usable(ConsolePipelineState* pso);
 
+// Recording threads wait for the exact programs and output variant. Null means unavailable, not pending.
 ID3D12PipelineState* console_pipeline_desktop(ConsolePipelineState* pso, const PipelineOutputs* outputs,
-                                              ID3D12RootSignature** signature, bool* building);
+                                              ID3D12RootSignature** signature);
 // Logs, once per pipeline, why draws with it are skipped.
 void console_pipeline_report_skip(ConsolePipelineState* pso, bool graphics);
 

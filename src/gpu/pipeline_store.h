@@ -59,6 +59,11 @@ struct PipelineDigest {
     const char* const* names; // of the parts, for reports
 };
 
+// Whether some kept pipeline holds exactly this description (warm-up only): the digest index names a
+// candidate key, whose stored digest is read back and compared exactly. A stale index entry (its file
+// dropped or replaced) doesn't count.
+bool pipeline_store_has_digest(const PipelineDigest& digest);
+
 // A hash of bytes, for digests.
 u64 pipeline_digest_bytes(const void* data, usize size, u64 h);
 // Convenience FNV-1a hash seeded with HASH_BASIS (used for compute DXIL and root signatures).

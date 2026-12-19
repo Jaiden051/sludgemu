@@ -9,7 +9,8 @@
 // back for work that may come left the thousands of programs and pipelines titles create ahead of use
 // unmade until they were needed, behind a few background slots.
 //
-// Title threads wait for what their draws need for a bounded time only (the wait budget below).
+// Speculative driver compiles share CPU capacity with translation. The separate driver pool keeps
+// urgent lanes for work blocking a draw or dispatch, independent of the speculative limit.
 
 #pragma once
 
@@ -22,6 +23,7 @@ struct ShaderProgram;
 // What the workers may use, derived from the machine.
 struct ShaderSchedule {
     u32 workers;        // worker threads
+    u32 background;     // background compiles that may run at once (driver compiles nothing waits for)
     u64 compile_budget; // estimated memory of the compiles running at once, in bytes
 };
 
@@ -91,36 +93,11 @@ ShaderPick shader_pick(const ShaderQueueState& s);
 
 // --- the wait budget ---
 //
-// A draw or dispatch whose program or desktop pipeline isn't built yet waits for it: one pass of an
-// effect left out looks broken, a late frame only late. But titles take a thread blocked for long for
-// a hang (watchdogs stop the title after some seconds without frame progress), and the largest
-// programs take seconds to compile, tens of seconds on a slow machine. So the wall time during which
-// any title thread waits is budgeted, the way a token bucket meters a rate: a burst for the first
-// sight of a scene, refilled at a share of the time passing. Waits that overlap draw on it once (they
-// block the title once, not once each), so all threads waiting at once wait until the same deadline.
-// Past it, the draw is skipped and what it needs stays urgent, ready a frame or a few later.
-//
-// Dispatches are never skipped. Compute work feeds other GPU work, not only pixels: indirect arguments,
-// culled lists, tables of descriptors, state later frames build on. Work reading what a skipped dispatch
-// didn't write takes stale memory for its input, which makes draws of hundreds of millions of vertices or
-// reads through garbage descriptors: the GPU hangs or faults. Most don't wait for their desktop pipeline
-// either: the queue holds them, and what follows them, until it is made (hle/d3d12/deferred_dispatch.h).
-// What they wait for is their programs' translation (short), and the pipeline itself where a queue
-// can't hold them (bundles, open queries): until built (SHADER_WAIT_NO_DEADLINE). Their waits drain the
-// budget like the others (down to a floor of minus the burst), so draws wait less right after; compute
-// programs are built ahead of the others to keep them short.
-//
-// Bounds for draws: a stall of draws alone (waits back to back) lasts at most BURST * SHARE / (SHARE - 1),
-// 1.33 s with the values below, and over any stretch of time T draws wait at most BURST + T / SHARE (plus
-// the wake-up latency of waits ending at their deadline, which is paid back). Rather than a cap per wait (a
-// frame has many draws, recorded on several threads, each of which may wait) or a budget per frame (titles
-// also record while they present nothing, as when they load), this bounds what watchdogs measure: wall time.
-
-// A second: one hitch when a scene is first seen, with all its new pipelines drawn. Most desktop
-// pipelines are made in tens of milliseconds and most programs in tens to hundreds.
+// Recording threads must not omit draws. The budget limits how long draws share the normal urgent
+// lane before escalating a still-pending PSO to queue-front priority. Overlapping waits charge wall
+// time only once. Dispatches already have queue ordering of their own and don't use this promotion.
+// One second of credit, refilled at a quarter of wall time.
 #define SHADER_WAIT_BURST_US 1000000
-// A quarter of the time passing: while the workers can't keep up, the title still runs three quarters
-// of the time, and its frames miss only what isn't built.
 #define SHADER_WAIT_REFILL_SHARE 4
 
 struct ShaderWaitBudget {
@@ -136,10 +113,9 @@ void shader_wait_budget_init(ShaderWaitBudget* b, u64 now_us);
 
 // A wait starts at `now_us`, for a dispatch or a draw: the time it may wait until, the same for every
 // draw's wait running (nonzero; SHADER_WAIT_NO_DEADLINE for dispatches), and it counts as running until
-// shader_wait_budget_end; or 0, the budget being spent, and the draw doesn't wait.
+// shader_wait_budget_end; or 0 for immediate promotion without a budget reservation.
 u64 shader_wait_budget_begin(ShaderWaitBudget* b, u64 now_us, bool dispatch);
-// A wait shader_wait_budget_begin gave a deadline ends at `now_us`, at the deadline or before (or a
-// little after: the overrun is paid back), or when the dispatch's build is done.
+// Finish a nonzero reservation when the actual wait ends, including time past promotion.
 void shader_wait_budget_end(ShaderWaitBudget* b, u64 now_us);
 
 // Milliseconds until the next idle DXIL shrink sweep is due (0: due now).

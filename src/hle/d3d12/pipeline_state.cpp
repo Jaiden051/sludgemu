@@ -5,17 +5,14 @@
 // pipelines also depend on the formats drawn to, which console pipelines leave to the bound
 // targets: they are made on a worker thread when a draw first uses a set of formats, and the draw
 // waits for them (and for the programs). A console never skips a draw, and one pass of a multi-pass
-// effect left out looks broken where a late frame only looks late. Waits for draws are bounded, though
-// (by the budget in gpu/shader_schedule.h: titles take a long stall for a hang); a draw whose pipeline
-// isn't made by the end of its wait is skipped, and the pipeline made urgently, for the next frames.
-// Dispatches wait until their pipeline is made: GPU work reading what a skipped one didn't write hangs
-// or faults the GPU.
+// effect left out looks broken where a late frame only looks late. The draw budget determines when a
+// delayed variant gets queue-front priority, not whether the draw is recorded.
 //
 // So that draws seldom wait, the formats each pipeline was drawn with are remembered, in memory and in
 // the shader cache's record log, by the pipeline's identity (its programs and fixed-function state).
 // A pipeline created with an identity drawn with before, in this run or an earlier one, gets those
 // desktop pipelines made in the background once its programs are built; compute pipelines, which have
-// one desktop pipeline, always get it made then. A pipeline equal to one still alive (created again, or
+// one desktop pipeline, can also be built ahead. A pipeline equal to one still alive (created again, or
 // derived without changes) uses that one's desktop pipelines.
 //
 // (The formats aren't predicted from the console pipeline itself: its packet holds them only in
@@ -23,10 +20,7 @@
 // formats), and titles create tens of thousands of pipelines they never draw with; desktop pipelines
 // for all of them would cost minutes of driver compilation and gigabytes of memory.)
 //
-// Desktop pipelines themselves aren't kept on disk here: drivers keep compiled pipelines in disk
-// caches of their own, keyed by the same inputs, so remaking one drawn in an earlier run is quick. A
-// pipeline library (ID3D12PipelineLibrary) would duplicate that as one blob, written whole and thrown
-// away whenever the driver changes. What it takes to make each desktop pipeline again without the title
+// The pipeline store keeps driver blobs. What it takes to remake them without the title
 // (a compute pipeline's program and desktop root signature; a graphics pipeline's recipe: programs,
 // fixed-function state, formats drawn to, desktop root signature) goes to the pipeline book, with the
 // time the driver took over it: with a cold driver cache they are made before the title starts
@@ -47,7 +41,6 @@
 #include "gpu/pipeline_admission.h"
 #include "gpu/pipeline_book.h"
 #include "gpu/pipeline_store.h"
-#include "gpu/presenter.h"
 #include "gpu/shader_cache.h"
 #include "gpu/shader_programs.h"
 #include "gpu/shader_schedule.h"
@@ -1380,16 +1373,14 @@ static u32 compile_priority(void* context, u64* rank) {
     return w->urgent || w->variant->wanted ? COMPILE_WANTED : COMPILE_AHEAD;
 }
 
-static u64 programs_dxil_bytes(const ConsolePipelineState* pso) {
-    u64 bytes = 0;
-    for (u32 i = 0; i < 2; i++)
-        if (pso->programs[i])
-            bytes += pso->programs[i]->binary.dxil_size;
-    return bytes;
+static u64 programs_dxil_bytes(const ConsolePipelineState* pso, const PipelineVariant* v) {
+    const ShaderProgram* pixel = v->outputs.quad_mask ? pso->quad_program : pso->programs[1];
+    return (pso->programs[0] ? (u64)pso->programs[0]->binary.dxil_size : 0) +
+           (pixel ? pixel->binary.dxil_size : 0);
 }
 
-static bool is_small_urgent_graphics(const ConsolePipelineState* pso, bool urgent) {
-    return !pso->compute && urgent && programs_dxil_bytes(pso) <= 64u * 1024u;
+static bool is_small_urgent_graphics(const ConsolePipelineState* pso, const PipelineVariant* v) {
+    return !pso->compute && programs_dxil_bytes(pso, v) <= 64u * 1024u;
 }
 
 static volatile long g_store_slow_streak = 0;
@@ -1520,20 +1511,20 @@ static bool compile_compute_isolated(ConsolePipelineState* pso, u64 key, ID3DBlo
 
 // Makes the desktop pipeline of an added variant with `signature`, admitted by memory
 // (gpu/pipeline_admission.h). The driver's refusals for want of memory are tried again a few times, the
-// variant still building meanwhile (draws waiting on it keep their budget); a lost device is final.
+// variant still building meanwhile; a lost device is final.
 static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineVariant* v,
                                             ID3D12RootSignature* signature, ID3DBlob* serialized,
                                             bool urgent) {
     CompileWant want = {v, urgent};
     u64 key = store_key(pso, v->outputs, serialized);
-    u64 reserve = pipeline_compile_reserve(pso->compute, programs_dxil_bytes(pso));
+    u64 reserve = pipeline_compile_reserve(pso->compute, programs_dxil_bytes(pso, v));
     for (u32 attempt = 0;; attempt++) {
         // A pipeline the store keeps is made from its blob in milliseconds, without the compiler's memory:
         // it doesn't queue behind compiles for admission. Small actively-drawn graphics pipelines (e.g.
         // UI/2D shaders) likewise take little compiler memory and should not wait behind long background
         // compute compiles on low free RAM; if the driver still refuses with E_OUTOFMEMORY, retries go
         // through normal admission.
-        bool small_urgent_graphics = attempt == 0 && is_small_urgent_graphics(pso, urgent);
+        bool small_urgent_graphics = attempt == 0 && urgent && is_small_urgent_graphics(pso, v);
         bool admitted =
             attempt > 0 || ((!pipeline_store_has(key) || !store_loads_fast() ||
                              (pso->mesh && !graphics_pipeline_mesh_cached())) &&
@@ -1717,6 +1708,14 @@ static void compute_ahead_done(const ConsolePipelineState* pso);
 // worker when memory is tight, starving fast shader translations and cached pipeline loads in g_requested
 // (including dispatches waiting in shader_program_wait). They run on a dedicated pool instead, keeping two
 // threads reserved for urgent compiles so background builds never starve draws or dispatches either.
+//
+// Ahead builds are ranked by when the pipeline book first recorded their recipe: the graphics pipelines
+// the title drew with first are built first. Exact draw records precede nearby recipes, then
+// the rest of the book, all subject to the same speculative cap. FIFO within each lane. Compute
+// ahead builds stay FIFO and alternate with the ranked ones, so neither kind waits for the other to drain.
+#define RECORDING_BANDS 8
+#define AHEAD_BANDS (2 + RECORDING_BANDS)
+
 struct ColdCompileJob {
     ColdCompileJob* next;
     ConsolePipelineState* pso; // referenced for the job
@@ -1735,8 +1734,11 @@ static struct {
     ColdCompileJob* held_tail;
     ColdCompileJob* urgent_head;
     ColdCompileJob* urgent_tail;
-    ColdCompileJob* ahead_head;
+    ColdCompileJob* ahead_head; // the FIFO lane
     ColdCompileJob* ahead_tail;
+    ColdCompileJob* ahead_band_head[AHEAD_BANDS]; // the ranked graphics lanes, in band order
+    ColdCompileJob* ahead_band_tail[AHEAD_BANDS];
+    bool ahead_ranked_next; // ranked turn: ranked and FIFO lanes alternate when both are pending
     u32 ahead_active;
     u32 max_ahead;
     bool started;
@@ -1778,6 +1780,44 @@ static ColdCompileJob* cold_unlink_variant(ColdCompileJob** head, ColdCompileJob
         return cur;
     }
     return nullptr;
+}
+
+// Whether an ahead build is queued (the caller holds the lock).
+static bool cold_ahead_pending() {
+    if (g_cold.ahead_head)
+        return true;
+    for (u32 i = 0; i < AHEAD_BANDS; i++)
+        if (g_cold.ahead_band_head[i])
+            return true;
+    return false;
+}
+
+// The next ahead build (the caller holds the lock): the lowest band with one queued, else the FIFO lane,
+// alternating the two kinds when both have one.
+static ColdCompileJob* cold_ahead_pop() {
+    u32 band = 0;
+    while (band < AHEAD_BANDS && !g_cold.ahead_band_head[band])
+        band++;
+    bool ranked = band < AHEAD_BANDS;
+    if (ranked && g_cold.ahead_head)
+        ranked = g_cold.ahead_ranked_next; // both lanes pending: alternate
+    if (ranked) {
+        g_cold.ahead_ranked_next = false;
+        return cold_pop(&g_cold.ahead_band_head[band], &g_cold.ahead_band_tail[band]);
+    }
+    if (g_cold.ahead_head) {
+        g_cold.ahead_ranked_next = true;
+        return cold_pop(&g_cold.ahead_head, &g_cold.ahead_tail);
+    }
+    return nullptr;
+}
+
+// Unlinks a variant's ahead build from wherever it is queued (the caller holds the lock).
+static ColdCompileJob* cold_unlink_ahead(const PipelineVariant* v) {
+    ColdCompileJob* cur = cold_unlink_variant(&g_cold.ahead_head, &g_cold.ahead_tail, v);
+    for (u32 i = 0; i < AHEAD_BANDS && !cur; i++)
+        cur = cold_unlink_variant(&g_cold.ahead_band_head[i], &g_cold.ahead_band_tail[i], v);
+    return cur;
 }
 
 static void run_cold_job_claimed(ColdCompileJob* job) {
@@ -1838,18 +1878,18 @@ static DWORD WINAPI cold_worker_main(void*) {
                 is_ahead = false;
                 break;
             }
-            if (g_cold.ahead_head && g_cold.ahead_active < g_cold.max_ahead &&
+            if (cold_ahead_pending() && g_cold.ahead_active < g_cold.max_ahead &&
                 !shader_translation_stall_active()) {
-                job = cold_pop(&g_cold.ahead_head, &g_cold.ahead_tail);
+                job = cold_ahead_pop();
                 g_cold.ahead_active++;
                 is_ahead = true;
                 break;
             }
-            DWORD wait_ms = (g_cold.ahead_head && g_cold.ahead_active < g_cold.max_ahead) ? 250 : INFINITE;
+            DWORD wait_ms = (cold_ahead_pending() && g_cold.ahead_active < g_cold.max_ahead) ? 250 : INFINITE;
             SleepConditionVariableSRW(&g_cold.ready, &g_cold.lock, wait_ms, 0);
         }
         bool more = g_cold.held_head != nullptr || g_cold.urgent_head != nullptr ||
-                    (g_cold.ahead_head != nullptr && g_cold.ahead_active < g_cold.max_ahead &&
+                    (cold_ahead_pending() && g_cold.ahead_active < g_cold.max_ahead &&
                      !shader_translation_stall_active());
         ReleaseSRWLockExclusive(&g_cold.lock);
         if (more)
@@ -1860,7 +1900,7 @@ static DWORD WINAPI cold_worker_main(void*) {
         if (is_ahead) {
             AcquireSRWLockExclusive(&g_cold.lock);
             g_cold.ahead_active--;
-            bool wake = g_cold.ahead_head != nullptr && g_cold.ahead_active < g_cold.max_ahead &&
+            bool wake = cold_ahead_pending() && g_cold.ahead_active < g_cold.max_ahead &&
                         !shader_translation_stall_active();
             ReleaseSRWLockExclusive(&g_cold.lock);
             if (wake)
@@ -1872,13 +1912,10 @@ static DWORD WINAPI cold_worker_main(void*) {
 static void cold_compile_init() {
     if (g_cold.started)
         return;
-    // As many as the shader workers, for the same reasons (gpu/shader_schedule.cpp), all but two of them
-    // for background builds too: a title creates hundreds of pipelines while it loads, and what isn't made
-    // by the time it draws with them stalls it. Memory limits how many compile at once (admission).
-    u32 threads = shader_programs_schedule().workers;
-    if (threads < 4)
-        threads = 4;
-    g_cold.max_ahead = threads - 2;
+    // Limit only the speculative lane; memory admission still applies independently.
+    ShaderSchedule schedule = shader_programs_schedule();
+    u32 threads = schedule.workers < 4 ? 4 : schedule.workers;
+    g_cold.max_ahead = schedule.background;
     u32 made = 0;
     for (u32 i = 0; i < threads; i++) {
         DWORD tid = 0;
@@ -1912,17 +1949,17 @@ static void cold_compile_promote(const ConsolePipelineState* pso, const Pipeline
     if (is_held) {
         ColdCompileJob* cur = cold_unlink_variant(&g_cold.urgent_head, &g_cold.urgent_tail, v);
         if (!cur)
-            cur = cold_unlink_variant(&g_cold.ahead_head, &g_cold.ahead_tail, v);
+            cur = cold_unlink_ahead(v);
         if (cur) {
             cur->urgent = true;
             cold_push(&g_cold.held_head, &g_cold.held_tail, cur);
             promoted = true;
         }
     } else {
-        ColdCompileJob* cur = cold_unlink_variant(&g_cold.ahead_head, &g_cold.ahead_tail, v);
+        ColdCompileJob* cur = cold_unlink_ahead(v);
         if (cur) {
             cur->urgent = true;
-            if (!is_small_urgent_graphics(pso, true) || !gpu_job_queue(run_cold_job, cur)) {
+            if (!is_small_urgent_graphics(pso, v) || !gpu_job_queue(run_cold_job, cur)) {
                 cold_push(&g_cold.urgent_head, &g_cold.urgent_tail, cur);
                 promoted = true;
             }
@@ -1933,11 +1970,28 @@ static void cold_compile_promote(const ConsolePipelineState* pso, const Pipeline
         WakeConditionVariable(&g_cold.ready);
 }
 
+static bool near_recorded_draw(const PipelineBook* book, u32 index);
+
+// Rank graphics only. Unknown recipes go last; the separate FIFO is for compute alone.
+// Don't nest the book and driver queue locks or keep a recipe pointer past the shared hold.
+static u32 cold_ahead_band(u64 identity, u64 key) {
+    const PipelineBook* book = pipeline_book_hold();
+    const BookRecipe* r = book_find_recipe(book, identity, key);
+    u32 band = AHEAD_BANDS - 1;
+    if (r) {
+        u32 index = (u32)(r - book->recipes.data);
+        band = near_recorded_draw(book, index) ? 1 : 2 + index * RECORDING_BANDS / book->recipes.count;
+    }
+    pipeline_book_release();
+    return band;
+}
+
 // Builds an added variant. Runs on worker threads; the programs are ready. `urgent`: a draw or dispatch
-// asked for it (it isn't being built ahead). Cold compiles are offloaded when `allow_defer` is set so
-// shader workers stay free for fast translations and cached pipeline loads.
+// asked for it (it isn't being built ahead). Even a stored blob can trigger seconds of driver work.
+// Keep speculative loads on the bounded driver pool so they can't occupy all translation workers
+// before the first slow load completes. Demand can still promote the queued variant.
 static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool urgent, bool remember,
-                          bool count_ahead, bool allow_defer) {
+                          bool count_ahead, bool allow_defer, bool drawn_before = false) {
     // The programs' inline samplers go to the root signature, each stage's for that stage (a quad sample
     // mask variant's pixel program is the one translated for it).
     SamplerSet sets[2];
@@ -1977,9 +2031,9 @@ static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool ur
         return;
     }
     urgent = urgent || v->wanted; // a draw may have asked for it since it was queued to be built ahead
-    bool fast = (key && store_loads_fast() && (!pso->mesh || graphics_pipeline_mesh_cached()) &&
-                 pipeline_store_has(key)) ||
-                is_small_urgent_graphics(pso, urgent);
+    bool fast = urgent && (is_small_urgent_graphics(pso, v) ||
+                           (key && store_loads_fast() && (!pso->mesh || graphics_pipeline_mesh_cached()) &&
+                            pipeline_store_has(key)));
     if (allow_defer && !fast && g_cold.started) {
         ColdCompileJob* cjob = (ColdCompileJob*)malloc(sizeof(ColdCompileJob));
         if (cjob && console_try_add_ref(pso)) {
@@ -2000,6 +2054,9 @@ static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool ur
                     run_cold_job_claimed(cjob);
                 return;
             }
+            u32 band = 0;
+            if (!pso->compute && !drawn_before && !cjob->urgent && !v->wanted)
+                band = key ? cold_ahead_band(pso->identity, key) : AHEAD_BANDS - 1;
             AcquireSRWLockExclusive(&g_cold.lock);
             if (v->held || v->front) {
                 cjob->urgent = true;
@@ -2007,6 +2064,8 @@ static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool ur
             } else if (cjob->urgent || v->wanted) {
                 cjob->urgent = true;
                 cold_push(&g_cold.urgent_head, &g_cold.urgent_tail, cjob);
+            } else if (!pso->compute) {
+                cold_push(&g_cold.ahead_band_head[band], &g_cold.ahead_band_tail[band], cjob);
             } else {
                 cold_push(&g_cold.ahead_head, &g_cold.ahead_tail, cjob);
             }
@@ -2045,8 +2104,7 @@ static void variant_job(void* context) {
 // urgent lane behind the longest compiles, with every worker busy compiling or waiting for memory to start
 // a compile, for longer than that. So the variant at a queue's front gets a compile of its own on a thread
 // pool thread, unless a job took it on already, and goes before every other compile (rank 0 in
-// gpu/pipeline_admission.h). So does a screen pass's, which a recording thread stands still for
-// (wait_screen_pass).
+// gpu/pipeline_admission.h). So does a draw still waiting after its ordinary priority budget runs out.
 
 static void CALLBACK front_build(PTP_CALLBACK_INSTANCE, void* context) {
     VariantJob* job = (VariantJob*)context;
@@ -2077,17 +2135,18 @@ void console_pipeline_front(ConsolePipelineState* pso, PipelineVariant* v) {
     }
 }
 
-// Waits until the variant is made or `deadline_us` passes; false if it isn't made by then.
-static bool wait_variant(PipelineVariant* v, u64 deadline_us) {
+// Promote once after the ordinary wait budget. A racing completion is safe: console_pipeline_front
+// rechecks the state and the build claim, and WaitOnAddress checks the observed state before sleeping.
+static void wait_variant(ConsolePipelineState* pso, PipelineVariant* v, u64 deadline_us) {
     for (;;) {
         u32 state = v->state;
         if (state != VARIANT_BUILDING)
-            return true;
+            return;
         u32 ms = shader_wait_ms_left(deadline_us);
         if (!ms) {
-            if (deadline_us)
-                v->wait_ran_out = true;
-            return false;
+            console_pipeline_front(pso, v);
+            deadline_us = SHADER_WAIT_NO_DEADLINE;
+            continue;
         }
         WaitOnAddress(&v->state, &state, sizeof(state), ms);
     }
@@ -2135,41 +2194,24 @@ static void report_wait(const ConsolePipelineState* pso, u64 waited_us) {
     }
 }
 
-// Draws skipped while their pipeline is made are logged once per pipeline, apart from failures.
-static void report_late(ConsolePipelineState* pso, u64 waited_us) {
-    if (pso->late_reported || InterlockedExchange(&pso->late_reported, 1))
-        return;
-    const ShaderProgram* a = pso->programs[0];
-    const ShaderProgram* b = pso->programs[1];
-    LOG_I("d3d12",
-          "%s with pipeline %p (programs %016llx %016llx) skipped while it is made (waited %llu ms; "
-          "waits for shaders are budgeted)",
-          pso->compute ? "dispatches" : "draws", (void*)pso, a ? (unsigned long long)a->key : 0ull,
-          b ? (unsigned long long)b->key : 0ull, (unsigned long long)(waited_us / 1000));
-}
-
-// One wait per draw, for its programs and variant together, begun only when something must be waited
-// for: what failed, or is known to take long (a wait for it ran out before), draws no budget.
+// Start accounting only when the recording thread actually has to wait.
 static void begin_wait(ShaderWait* wait, bool* begun, bool dispatch) {
     if (!*begun)
         shader_wait_begin(wait, dispatch);
     *begun = true;
 }
 
-// Waits for the programs, within the wait. Both are asked for before waiting for either: they build at
-// once, on two workers.
+// Both stages are requested before waiting for either. The variant cannot be made before they finish.
 static ShaderWaitResult wait_program(const ConsolePipelineState* pso, ShaderProgram* p, ShaderWait* wait,
                                      bool* begun) {
     if (!p || p->state == PROGRAM_READY)
         return SHADER_WAIT_READY;
     if (p->state == PROGRAM_FAILED)
         return SHADER_WAIT_FAILED;
-    if (p->wait_ran_out && !pso->compute) // dispatches wait for good (see shader_schedule.h)
-        return SHADER_WAIT_LATE;
     begin_wait(wait, begun, pso->compute);
     ProfActivityGuard act("wait_program", p->key);
     u64 wt0 = prof_now_qpc();
-    ShaderWaitResult r = shader_program_wait(p, wait->deadline_us);
+    ShaderWaitResult r = shader_program_wait(p, SHADER_WAIT_NO_DEADLINE);
     prof_record(PROF_WAIT_PROGRAM, prof_qpc_to_us(prof_now_qpc() - wt0), p->key, "wait", "wait_program");
     return r;
 }
@@ -2187,8 +2229,8 @@ static ShaderWaitResult wait_programs(ConsolePipelineState* pso, ShaderWait* wai
 }
 
 // The pixel program of quad sample mask variants (ShaderInfo::ps_quad_mask): the pixel program's code
-// translated for them, asked for on first need (nullptr, logged, if it can't be).
-static ShaderProgram* quad_program(ConsolePipelineState* pso) {
+// translated for them. A speculative input miss must not preclude a later draw's request.
+static ShaderProgram* quad_program(ConsolePipelineState* pso, bool speculative = false) {
     if (pso->quad_asked)
         return pso->quad_program;
     AcquireSRWLockExclusive(&pso->lock);
@@ -2196,11 +2238,14 @@ static ShaderProgram* quad_program(ConsolePipelineState* pso) {
         ShaderProgram* ps = pso->programs[1];
         if (ps)
             pso->quad_program = shader_program_with_quad_mask(ps);
-        MemoryBarrier();
-        pso->quad_asked = 1;
+        if (pso->quad_program || !speculative) {
+            MemoryBarrier();
+            pso->quad_asked = 1;
+        }
     }
+    ShaderProgram* result = pso->quad_program;
     ReleaseSRWLockExclusive(&pso->lock);
-    return pso->quad_program;
+    return result;
 }
 
 bool console_pipeline_quad_mask_usable(ConsolePipelineState* pso) {
@@ -2216,77 +2261,8 @@ bool console_pipeline_quad_mask_usable(ConsolePipelineState* pso) {
     return false;
 }
 
-// Screen passes: full-screen draws (no vertex input, no depth test, render targets, triangles), which titles
-// use for lighting, post-processing and the one-time passes building a scene's lookup textures. A frame
-// drawn without one isn't just late: what a one-time pass makes is never made again, and the scene stays
-// dark or wrong for good. So their draws wait past the budget, until SCREEN_PASS_WAIT_US has passed or the
-// title has gone SCREEN_PASS_STALL_US without a present (title watchdogs measure frame progress), once per
-// pipeline: one not made by then waits only within the budget, as other draws.
-#define SCREEN_PASS_WAIT_US  5000000ull
-#define SCREEN_PASS_STALL_US 12000000ull
-
-static bool is_screen_pass(const ConsolePipelineState* pso, const PipelineOutputs* outputs) {
-    if (!pso->fixed)
-        return false;
-    const PipelineFixedState& f = *pso->fixed;
-    return !pso->compute && !pso->mesh && f.element_count == 0 && !f.depth_stencil.DepthEnable &&
-           f.topology_type == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE && outputs && outputs->render_target_count;
-}
-
-// The deadline a screen pass's draw waits until, 0 for none (the title hasn't presented yet, or has stalled
-// too long already).
-static u64 screen_pass_deadline(u64 now) {
-    u64 last = presenter_last_present_us();
-    if (!last || now >= last + SCREEN_PASS_STALL_US)
-        return 0;
-    u64 deadline = now + SCREEN_PASS_WAIT_US;
-    return deadline < last + SCREEN_PASS_STALL_US ? deadline : last + SCREEN_PASS_STALL_US;
-}
-
-// A screen pass's draw past the budget: waits for its programs and its variant until the deadline. Returns
-// the variant if it was made.
-static PipelineVariant* wait_screen_pass(ConsolePipelineState* pso, const PipelineOutputs* outputs) {
-    if (pso->screen_wait_spent || InterlockedExchange(&pso->screen_wait_spent, 1))
-        return nullptr;
-    u64 start = shader_wait_now_us();
-    u64 deadline = screen_pass_deadline(start);
-    if (!deadline)
-        return nullptr;
-    for (u32 i = 0; i < 2; i++) {
-        ShaderProgram* p = pso->programs[i];
-        if (!p)
-            continue;
-        shader_program_hurry(p);
-        if (p->state != PROGRAM_READY && shader_program_wait(p, deadline) != SHADER_WAIT_READY)
-            return nullptr;
-    }
-    if (outputs && outputs->quad_mask && pso->programs[1]) {
-        ShaderProgram* q = quad_program(pso);
-        if (!q)
-            return nullptr;
-        shader_program_hurry(q);
-        if (q->state != PROGRAM_READY && shader_program_wait(q, deadline) != SHADER_WAIT_READY)
-            return nullptr;
-    }
-    PipelineOutputs key = variant_key(pso, outputs);
-    PipelineVariant* v = find_variant(pso, key);
-    if (!v)
-        v = request_variant(pso, key);
-    if (!v)
-        return nullptr;
-    console_pipeline_front(pso, v);
-    bool made = wait_variant(v, deadline) && v->state == VARIANT_READY;
-    LOG_I("d3d12", "a screen pass draw waited %llu ms past the budget for pipeline %p (programs %016llx %016llx): %s",
-          (unsigned long long)((shader_wait_now_us() - start) / 1000), (void*)pso,
-          pso->programs[0] ? (unsigned long long)pso->programs[0]->key : 0ull,
-          pso->programs[1] ? (unsigned long long)pso->programs[1]->key : 0ull, made ? "drawn" : "still not made, dropped");
-    return made ? v : nullptr;
-}
-
-// What isn't made yet is waited for, within the budget: the draw is late rather than left out, unless
-// the title would be stalled for too long.
 static ID3D12PipelineState* wait_for_pipeline(ConsolePipelineState* pso, const PipelineOutputs* outputs,
-                                              ID3D12RootSignature** signature, bool* building) {
+                                              ID3D12RootSignature** signature) {
     ShaderWait wait = {};
     bool begun = false;
     ShaderWaitResult r = wait_programs(pso, &wait, &begun);
@@ -2314,39 +2290,22 @@ static ID3D12PipelineState* wait_for_pipeline(ConsolePipelineState* pso, const P
             // One built ahead may be waiting for memory behind those something waits for.
             v->wanted = true;
             cold_compile_promote(pso, v);
-            if (v->wait_ran_out && !pso->compute) {
-                r = SHADER_WAIT_LATE;
-            } else {
-                begin_wait(&wait, &begun, pso->compute);
-                u64 pkey = pso->programs[0] ? pso->programs[0]->key : 0;
-                ProfActivityGuard act("wait_pipeline", pkey);
-                u64 wt0 = prof_now_qpc();
-                bool ok = wait_variant(v, wait.deadline_us);
-                prof_record(PROF_WAIT_PIPELINE, prof_qpc_to_us(prof_now_qpc() - wt0), pkey, "wait", "wait_pipeline");
-                if (!ok)
-                    r = SHADER_WAIT_LATE;
-            }
+            begin_wait(&wait, &begun, pso->compute);
+            u64 pkey = pso->programs[0] ? pso->programs[0]->key : 0;
+            ProfActivityGuard act("wait_pipeline", pkey);
+            u64 wt0 = prof_now_qpc();
+            wait_variant(pso, v, wait.deadline_us);
+            prof_record(PROF_WAIT_PIPELINE, prof_qpc_to_us(prof_now_qpc() - wt0), pkey, "wait", "wait_pipeline");
+            // Build-ahead completions don't append draw records. Learn the exact formats that
+            // actually blocked recording, even when the variant already existed in the book.
+            if (!pso->compute && v->state == VARIANT_READY)
+                remember_variant(pso, key);
         }
     }
-    u64 waited_us = 0;
     if (begun) {
         shader_wait_end(&wait);
-        waited_us = shader_wait_now_us() - wait.start_us;
+        report_wait(pso, shader_wait_now_us() - wait.start_us);
     }
-    if (r == SHADER_WAIT_LATE && is_screen_pass(pso, outputs)) {
-        PipelineVariant* made = wait_screen_pass(pso, outputs);
-        if (made) {
-            *signature = made->signature;
-            return made->desktop;
-        }
-    }
-    if (r == SHADER_WAIT_LATE) {
-        *building = true;
-        report_late(pso, waited_us);
-        return nullptr;
-    }
-    if (begun)
-        report_wait(pso, waited_us);
     if (r != SHADER_WAIT_READY || v->state != VARIANT_READY)
         return nullptr;
     *signature = v->signature;
@@ -2366,7 +2325,7 @@ static void remember_dispatched(ConsolePipelineState* pso, const PipelineVariant
 }
 
 ID3D12PipelineState* console_pipeline_desktop(ConsolePipelineState* pso, const PipelineOutputs* outputs,
-                                              ID3D12RootSignature** signature, bool* building) {
+                                              ID3D12RootSignature** signature) {
     if (pso && pso->twin)
         pso = pso->twin;
     if (!pso)
@@ -2403,7 +2362,7 @@ ID3D12PipelineState* console_pipeline_desktop(ConsolePipelineState* pso, const P
     }
     if (!desktop_signature_exists(pso))
         return nullptr;
-    ID3D12PipelineState* desktop = wait_for_pipeline(pso, outputs, signature, building);
+    ID3D12PipelineState* desktop = wait_for_pipeline(pso, outputs, signature);
     if (desktop)
         remember_dispatched(pso, find_variant(pso, variant_key(pso, outputs)));
     return desktop;
@@ -2569,6 +2528,32 @@ static u32 known_find(u64 identity, PipelineOutputs* out) {
     return count;
 }
 
+// A draw that stalled last run often has neighbors from the same pass that stall next run.
+// Four recipes either side covered 26 of 51 matched waits while promoting only 77 of 1652
+// additional recipes in the replay. Only rank existing predictions; never invent formats.
+// Caller holds the book shared. Known-variant writers release their lock before recording I/O.
+static bool near_recorded_draw(const PipelineBook* book, u32 index) {
+    if (!g_known)
+        return false;
+    constexpr u32 radius = 4;
+    bool found = false;
+    AcquireSRWLockShared(&g_known_lock);
+    for (u32 i = index > radius ? index - radius : 0;
+         !found && i <= index + radius && i < book->recipes.count; i++) {
+        const BookRecipe& r = book->recipes[i];
+        u32 slot = (u32)r.identity & (KNOWN_CAPACITY - 1);
+        for (; g_known[slot].identity; slot = (slot + 1) & (KNOWN_CAPACITY - 1)) {
+            if (g_known[slot].identity == r.identity &&
+                !memcmp(&g_known[slot].outputs, &r.outputs, sizeof(r.outputs))) {
+                found = true;
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockShared(&g_known_lock);
+    return found;
+}
+
 static void load_known_variants() {
     g_known = (KnownVariant*)calloc(KNOWN_CAPACITY, sizeof(KnownVariant));
     CacheRecord* records = (CacheRecord*)malloc(KNOWN_CAPACITY / 2 * sizeof(CacheRecord));
@@ -2599,9 +2584,7 @@ static void append_record_job(void* context) {
 
 // A variant made for a draw (on the worker that made it), or one the title is stalled on (`stalled`).
 static void remember_variant(const ConsolePipelineState* pso, const PipelineOutputs& key, bool stalled) {
-    // Variants built ahead get only the pipeline's own programs: quad sample mask variants, whose pixel
-    // program is made on first need, are made for draws (from the pipeline store once the warm-up has them).
-    if (!pso->identity || key.quad_mask)
+    if (!pso->identity)
         return;
     AcquireSRWLockExclusive(&g_known_lock);
     bool added = known_add(pso->identity, key);
@@ -2812,6 +2795,7 @@ static u64 pipeline_identity(const ConsolePipelineState* pso) {
 struct PrepareJob {
     ConsolePipelineState* pso; // referenced for the job
     u32 count;
+    u32 drawn; // prefix from this generation's draw records, before book-only predictions
     PipelineOutputs outputs[KNOWN_PER_PIPELINE];
 };
 
@@ -2850,12 +2834,18 @@ static void prepare_job(void* context) {
     for (u32 i = 0; i < 2; i++)
         if (pso->programs[i] && shader_program_then(pso->programs[i], prepare_job, job))
             return;
+    // Each batch uses one signature. A quad translation must never hold up the base batch.
+    bool quad = job->outputs[0].quad_mask != 0;
+    ShaderProgram* pixel = quad ? quad_program(pso, true) : pso->programs[1];
+    if (quad && pixel && shader_program_then(pixel, prepare_job, job))
+        return;
     bool delegated_ahead = false;
-    if (programs_ready(pso) && desktop_signature_exists(pso)) {
+    if (programs_ready(pso) && desktop_signature_exists(pso) &&
+        (!quad || (pixel && pixel->state == PROGRAM_READY))) {
         SamplerSet sets[2];
         u32 set_count = 0;
         for (u32 i = 0; i < 2; i++) {
-            const ShaderProgram* p = pso->programs[i];
+            const ShaderProgram* p = i == 1 ? pixel : pso->programs[0];
             if (p && p->binary.sampler_count)
                 sets[set_count++] = {p->binary.samplers, p->binary.sampler_count,
                                      pso->compute ? D3D12_SHADER_VISIBILITY_ALL
@@ -2864,7 +2854,7 @@ static void prepare_job(void* context) {
                                                   : D3D12_SHADER_VISIBILITY_VERTEX};
         }
         ID3DBlob* serialized = nullptr;
-        console_root_signature_desktop(pso->root_signature, sets, set_count, false, &serialized);
+        console_root_signature_desktop(pso->root_signature, sets, set_count, quad, &serialized);
         u32 worker = gpu_job_worker();
         for (u32 i = 0; i < job->count; i++) {
             u64 key = store_key(pso, job->outputs[i], serialized);
@@ -2906,7 +2896,7 @@ static void prepare_job(void* context) {
                 bool count_ahead = pso->compute && i == 0;
                 if (count_ahead)
                     delegated_ahead = true;
-                build_variant(pso, v, false, false, count_ahead, true);
+                build_variant(pso, v, false, false, count_ahead, true, i < job->drawn);
             }
         }
     }
@@ -2918,14 +2908,11 @@ static void prepare_job(void* context) {
 
 // The formats the pipeline book's recipes of `identity` were drawn with, after the `count` in `outputs`
 // (KNOWN_PER_PIPELINE at most, none twice). The book carries over to new translator builds, where the
-// shader cache's record log of variants drawn starts empty. Quad sample mask variants are left to draws
-// (see remember_variant). Returns the new count.
+// shader cache's record log of variants drawn starts empty. Returns the new count.
 static u32 add_book_outputs(u64 identity, PipelineOutputs* outputs, u32 count) {
     PipelineOutputs book[KNOWN_PER_PIPELINE];
     u32 found = pipeline_book_recipe_outputs(identity, book, KNOWN_PER_PIPELINE);
     for (u32 i = 0; i < found && count < KNOWN_PER_PIPELINE; i++) {
-        if (book[i].quad_mask)
-            continue;
         bool seen = false;
         for (u32 k = 0; k < count && !seen; k++)
             seen = memcmp(&outputs[k], &book[i], sizeof(book[i])) == 0;
@@ -2975,6 +2962,25 @@ static void unlist_pipeline(ConsolePipelineState* pso) {
     ReleaseSRWLockExclusive(&g_listed_lock);
 }
 
+static void queue_prepare(ConsolePipelineState* pso, const PrepareJob& found) {
+    if (!found.count)
+        return;
+    PrepareJob* job = (PrepareJob*)malloc(sizeof(PrepareJob));
+    if (!job || !console_try_add_ref(pso)) {
+        free(job);
+        return;
+    }
+    *job = found;
+    job->pso = pso;
+    if (pso->compute)
+        InterlockedIncrement(&g_compute_ahead);
+    if (!gpu_job_queue_background(prepare_job, job)) {
+        compute_ahead_done(pso);
+        console_release(pso);
+        free(job);
+    }
+}
+
 // A new pipeline: its identity, then the twin it uses, or the variants drawn with that identity
 // before, queued for building behind its programs.
 static void pipeline_created(ConsolePipelineState* pso) {
@@ -2998,8 +3004,9 @@ static void pipeline_created(ConsolePipelineState* pso) {
             }
         }
     }
-    PrepareJob found;
+    PrepareJob found = {};
     found.count = known_find(pso->identity, found.outputs);
+    found.drawn = found.count;
     if (!pso->compute && found.count < KNOWN_PER_PIPELINE)
         found.count = add_book_outputs(pso->identity, found.outputs, found.count);
     // Compute pipelines have one variant (no outputs): queued at creation,
@@ -3007,26 +3014,26 @@ static void pipeline_created(ConsolePipelineState* pso) {
     // compile. A dispatch asking for one requests it (request_variant), and one a queue holds back for
     // gets a compile of its own (console_pipeline_front). Not those the book knows no dispatch of: titles
     // create far more compute pipelines than they use (well over half never run), and each desktop
-    // pipeline holds the driver's compiled code in memory (most of a MiB). The warm-up puts such a pipeline
-    // in the pipeline store, so making it at its first dispatch is a quick load, not a compile.
+    // pipeline holds the driver's compiled code in memory (most of a MiB). The warm-up makes only the
+    // compute pipelines a dispatch used (gpu/pipeline_warmup.cpp), so one no run dispatched is made at its
+    // first dispatch, from the pipeline store when an earlier run kept it there.
     if (!found.count && pso->compute && !pipeline_book_never_dispatched(pso->identity)) {
         found.outputs[0] = variant_key(pso, nullptr);
         found.count = 1;
     }
-    if (!found.count)
-        return;
-    PrepareJob* job = (PrepareJob*)malloc(sizeof(PrepareJob));
-    if (!job || !console_try_add_ref(pso)) {
-        free(job);
-        return;
+    // Partition the same bounded prediction set, preserving draw-record order in each batch.
+    PrepareJob quad = {};
+    u32 base = 0;
+    for (u32 i = 0; i < found.count; i++) {
+        if (found.outputs[i].quad_mask) {
+            quad.outputs[quad.count++] = found.outputs[i];
+            quad.drawn += i < found.drawn;
+        } else {
+            found.outputs[base++] = found.outputs[i];
+        }
     }
-    *job = found;
-    job->pso = pso;
-    if (pso->compute)
-        InterlockedIncrement(&g_compute_ahead);
-    if (!gpu_job_queue_background(prepare_job, job)) {
-        compute_ahead_done(pso);
-        console_release(pso);
-        free(job);
-    }
+    found.count = base;
+    found.drawn -= quad.drawn;
+    queue_prepare(pso, found);
+    queue_prepare(pso, quad);
 }

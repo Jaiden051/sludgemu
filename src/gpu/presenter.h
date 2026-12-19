@@ -54,9 +54,6 @@ void presenter_signal_completed(u64 value, HANDLE event);
 // The swap chain's frame count. The overlay's backend ring is sized from this (its slot reuse
 // safety rests on the presenter's per-frame fence gate, see gpu/overlay.cpp).
 u32 presenter_frame_count();
-// When the title last presented (shader_wait_now_us), 0 before its first present: waits that stall the title
-// are bounded from it, under the watchdogs titles keep on frame progress.
-u64 presenter_last_present_us();
 
 // The presenter's root signature (part of its vertex shader), whose static samplers are registered with the
 // layer's own (gpu/static_samplers.h) before any root signature is created.

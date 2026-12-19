@@ -726,16 +726,9 @@ const void* presenter_root_signature(usize* size) {
     return k_present_vs;
 }
 
-static volatile u64 g_last_present_us;
-
-u64 presenter_last_present_us() {
-    return g_last_present_us;
-}
-
 u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const PresentPlane* planes,
                       u32 count) {
     const u64 present_us = shader_wait_now_us();
-    g_last_present_us = present_us;
     Presenter* p = &g_presenter;
     AcquireSRWLockExclusive(&p->lock);
     // Two volatile reads while the overlay was never activated (see gpu/overlay.h).

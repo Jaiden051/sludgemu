@@ -105,21 +105,23 @@ static void test_warm_order() {
     book_init(&b);
     u8 blob[8] = {1, 2, 3, 4, 5, 6, 7, 8};
     book_add_signature(&b, 10, blob, sizeof(blob));
-    book_merge(&b, entry(1, 10, 101, 0, 50));                 // 0
-    book_merge(&b, entry(2, 10, 102, 0, 9000));               // 1: the longest
+    book_merge(&b, entry(1, 10, 101, 0, 50));                 // 0: no dispatch used it: never warmed
+    book_merge(&b, entry(2, 10, 102, 0, 9000));               // 1: the longest, but not dispatched either
     book_merge(&b, entry(3, 10, 103, BOOK_DISPATCHED, 20));   // 2: dispatched, short
     book_merge(&b, entry(4, 10, 0, BOOK_DISPATCHED, 0));      // 3: no program yet: skipped
-    book_merge(&b, entry(5, 99, 105, 0, 99999));              // 4: its signature isn't stored: skipped
-    book_merge(&b, entry(6, 10, 106, BOOK_DISPATCHED, 4000)); // 5: dispatched, long
-    book_merge(&b, entry(7, 10, 107, 0, 50));                 // 6: ties with 0: recorded later, after it
-    book_merge(&b, entry(8, 10, 108, 0, 700));                // 7: made already for this driver
+    book_merge(&b, entry(5, 99, 105, BOOK_DISPATCHED, 99999)); // 4: its signature isn't stored: skipped
+    book_merge(&b, entry(6, 10, 106, BOOK_DISPATCHED, 4000)); // 5: dispatched, long: first
+    book_merge(&b, entry(7, 10, 107, BOOK_DISPATCHED, 20));   // 6: tied with 2, recorded later
+    book_merge(&b, entry(8, 10, 108, BOOK_DISPATCHED, 700));  // 7: dispatched, made already for this driver
 
     WarmSet done = {};
     done.ids.push(book_entry_id(*book_find(&b, 8, 10)));
     warm_set_sort(&done);
     u32 order[16];
     u32 n = book_warm_order(&b, &done, order);
-    u32 expected[] = {5, 2, 1, 0, 6};
+    // Only dispatched entries, longest first: the undispatched ones would hold the title's start for
+    // compiles it may never need.
+    u32 expected[] = {5, 2, 6};
     CHECK(n == ARRAY_COUNT(expected));
     CHECK(n == ARRAY_COUNT(expected) && memcmp(order, expected, sizeof(expected)) == 0);
     done.ids.release();
@@ -790,6 +792,83 @@ static bool file_exists(const wchar_t* path) {
     return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
 }
 
+// A refusal (the driver returned an error at warm-up, which the title's own process may well meet): it
+// keeps the entry out of the warm-up for this driver/generation, but never out of the title's. The log
+// hands it back in `done` after a reopen while warm_log_is_bad stays false: in memory right after the
+// append, after the reopen and after a read-only load. Failures stay bad (a later failure of the same
+// entry wins); another driver starts over.
+static void test_warm_log_refused() {
+    wchar_t temp[MAX_PATH], folder[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    _snwprintf(folder, MAX_PATH, L"%ssludgemu_warm_refused_%lu\\", temp, GetCurrentProcessId());
+    remove_folder(folder);
+    CHECK(CreateDirectoryW(folder, nullptr));
+
+    const u64 fp = 0x0F1E2D3C4B5A6978ull;
+    const u64 refused_id = 0xDEADBEEFCAFE0010ull;
+    const u64 failed_id = 0xDEADBEEFCAFE0014ull; // BAD records arrive out of sort order
+    const u64 both_id = 0xDEADBEEFCAFE0012ull;
+    const u64 other_id = 0xDEADBEEFCAFE0013ull;
+    WarmSet done = {};
+    CHECK(warm_log_open(folder, fp, &done));
+    CHECK(!warm_log_is_bad(refused_id));
+    CHECK(warm_log_append(refused_id, WARM_OUTCOME_REFUSED));
+    CHECK(!warm_log_is_bad(refused_id)); // a refusal is not a failure: the title still makes it
+    CHECK(warm_log_append(failed_id, WARM_OUTCOME_BAD));
+    CHECK(warm_log_is_bad(failed_id));
+    CHECK(!warm_log_is_bad(refused_id));
+    // A refusal of an entry that fails later is a failure: the bad query follows the later record.
+    CHECK(warm_log_append(both_id, WARM_OUTCOME_REFUSED));
+    CHECK(!warm_log_is_bad(both_id));
+    CHECK(warm_log_append(both_id, WARM_OUTCOME_BAD));
+    CHECK(warm_log_is_bad(both_id));
+    warm_log_close();
+    done.ids.release();
+
+    // Reopened: both outcomes keep the entry out of this run's warm-up, only the failure is bad.
+    CHECK(warm_log_open(folder, fp, &done));
+    CHECK(warm_set_has(&done, refused_id));
+    CHECK(warm_set_has(&done, failed_id));
+    CHECK(warm_set_has(&done, both_id));
+    CHECK(!warm_set_has(&done, other_id));
+    CHECK(!warm_log_is_bad(refused_id));
+    CHECK(warm_log_is_bad(failed_id));
+    CHECK(warm_log_is_bad(both_id));
+    warm_log_close();
+    done.ids.release();
+
+    // A read-only load (--no-warm-pipelines) reports the failures, never the refusal.
+    warm_log_load_bad(folder, fp);
+    CHECK(!warm_log_is_bad(refused_id));
+    CHECK(warm_log_is_bad(failed_id));
+    CHECK(warm_log_is_bad(both_id));
+    CHECK(!warm_log_is_bad(other_id));
+    warm_log_close();
+
+    // A refusal appended in the open session stays out of the bad query as well.
+    CHECK(warm_log_open(folder, fp, &done));
+    CHECK(warm_log_append(refused_id, WARM_OUTCOME_REFUSED));
+    CHECK(!warm_log_is_bad(refused_id));
+    CHECK(warm_log_is_bad(failed_id));
+    warm_log_close();
+    done.ids.release();
+
+    // Another driver: everything is tried again, nothing is bad.
+    CHECK(warm_log_open(folder, fp ^ 1ull, &done));
+    CHECK(done.ids.count == 0);
+    CHECK(!warm_log_is_bad(refused_id));
+    CHECK(!warm_log_is_bad(failed_id));
+    CHECK(!warm_log_is_bad(both_id));
+    warm_log_close();
+    done.ids.release();
+    warm_log_load_bad(folder, fp ^ 1ull);
+    CHECK(!warm_log_is_bad(refused_id));
+    CHECK(!warm_log_is_bad(failed_id));
+    warm_log_close();
+
+    remove_folder(folder);
+}
+
 static void test_warm_log_bad_query() {
     wchar_t temp[MAX_PATH], folder[MAX_PATH];
     GetTempPathW(MAX_PATH, temp);
@@ -881,5 +960,6 @@ void test_pipeline_book() {
     test_carry_over();
     test_recipes();
     test_recipe_files();
+    test_warm_log_refused();
     test_warm_log_bad_query();
 }

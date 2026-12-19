@@ -6,6 +6,7 @@
 #include <wchar.h>
 
 #include "common/log.h"
+#include "common/profile.h"
 #include "gpu/shader_cache.h"
 
 #define STORE_MAGIC  0x50534c53u // "SLSP"
@@ -460,6 +461,15 @@ bool pipeline_store_read_digest(u64 key, u64 out_parts[PIPELINE_DIGEST_PARTS]) {
     return true;
 }
 
+bool pipeline_store_has_digest(const PipelineDigest& digest) {
+    u64 key = digest_find(digest.parts);
+    if (!key)
+        return false;
+    u64 parts[PIPELINE_DIGEST_PARTS];
+    return pipeline_store_read_digest(key, parts) &&
+           memcmp(parts, digest.parts, sizeof(parts)) == 0;
+}
+
 void pipeline_store_note(u64 key) {
     if (!key)
         return;
@@ -744,6 +754,15 @@ HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
     }
     *out = nullptr;
     *origin = PIPELINE_COMPILED;
+    // Separate actual creation from DXIL reload, blob I/O, digest checks and live-object hits.
+    // Key by the requested variant even when another identity supplied the cached description.
+    auto make = [&](const D3D12_CACHED_PIPELINE_STATE& cached, ProfStat stat) {
+        u64 start = prof_enabled() ? prof_now_qpc() : 0;
+        HRESULT hr = create(context, cached, out);
+        if (start)
+            prof_record(stat, prof_qpc_to_us(prof_now_qpc() - start), key, "pso");
+        return hr;
+    };
     bool use = key && pipeline_store_has(key);
     if (use) {
         u32 size = 0;
@@ -759,7 +778,7 @@ HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
         }
         if (blob) {
             D3D12_CACHED_PIPELINE_STATE cached = {blob, size};
-            HRESULT hr = create(context, cached, out);
+            HRESULT hr = make(cached, PROF_PSO_DRIVER_BLOB);
             free(blob);
             if (SUCCEEDED(hr)) {
                 *origin = PIPELINE_FROM_STORE;
@@ -795,7 +814,7 @@ HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
             u8* blob2 = load(other, &size2, parts2, &has2);
             if (blob2 && has2 && memcmp(parts2, digest.parts, sizeof(parts2)) == 0) {
                 D3D12_CACHED_PIPELINE_STATE cached = {blob2, size2};
-                HRESULT hr2 = create(context, cached, out);
+                HRESULT hr2 = make(cached, PROF_PSO_DRIVER_ALIAS);
                 free(blob2);
                 if (SUCCEEDED(hr2)) {
                     if (key)
@@ -816,7 +835,7 @@ HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
         }
     }
     D3D12_CACHED_PIPELINE_STATE none = {};
-    HRESULT hr = create(context, none, out);
+    HRESULT hr = make(none, PROF_PSO_DRIVER_COLD);
     if (SUCCEEDED(hr) && key && g_store.open)
         keep(key, digest, *out);
     if (SUCCEEDED(hr) && key)
