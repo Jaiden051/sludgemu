@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <ctime>
 
 #include "common/log.h"
 #include "hle/xgameruntime/achievements.h"
@@ -152,26 +153,108 @@ void achievement_toast(ImFont* heading) {
     dl->PopClipRect();
 }
 
+namespace {
+constexpr ImU32 earned = IM_COL32(124, 219, 108, 255);
+constexpr ImU32 muted = IM_COL32(190, 195, 199, 255);
+constexpr const char* tiers[] = {"All tiers", "Unranked", "Bronze", "Silver", "Gold", "Platinum"};
+constexpr ImU32 metal[] = {muted, IM_COL32(242, 165, 109, 255), IM_COL32(211, 222, 237, 255),
+                           IM_COL32(255, 207, 87, 255), IM_COL32(118, 231, 244, 255)};
+enum Status { All, Locked, InProgress, Unlocked };
+constexpr const char* statuses[] = {"All statuses", "Locked", "In progress", "Unlocked"};
+
+bool matches(const Achievement& a, int tier, int status) {
+    if (tier && tier != (int)a.medal + 1)
+        return false;
+    switch (status) {
+    case Locked:     return !a.unlocked;
+    case InProgress: return !a.unlocked && a.progress;
+    case Unlocked:   return a.unlocked != 0;
+    default:         return true;
+    }
+}
+
+void progress_line(ImVec2 p, float width, float height, float fraction) {
+    auto* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p, ImVec2(p.x + width, p.y + height), IM_COL32(91, 96, 99, 255), height / 2);
+    if (fraction > 0)
+        dl->AddRectFilled(p, ImVec2(p.x + width * fraction, p.y + height), earned, height / 2);
+}
+
+void achievement_card(const Achievement& a, ImFont* heading) {
+    const bool hidden = a.secret && !a.unlocked;
+    const char* name = hidden ? "Secret achievement" : a.name.c_str();
+    const char* description = hidden ? "Hidden until unlocked" : a.description.c_str();
+    const float h = ImGui::GetFontSize(), detail_size = h * .9f, pad = h * .7f;
+    const float width = ImGui::GetContentRegionAvail().x;
+    ImFont* regular = ImGui::GetFont();
+    char score[24] = {};
+    if (a.score)
+        snprintf(score, sizeof(score), "%u G", a.score);
+    float sw = heading->CalcTextSizeA(h, FLT_MAX, 0, score).x;
+    float body = std::max(h, width - h * 5);
+    float title_width = std::max(h, body - sw - pad);
+    float title_h = heading->CalcTextSizeA(h, FLT_MAX, title_width, name).y;
+    float desc_h = *description ? regular->CalcTextSizeA(detail_size, FLT_MAX, body, description).y + h * .3f : 0;
+    float height = pad * 2 + title_h + desc_h + h * 1.65f;
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(ImVec2(width, height));
+    if (!ImGui::IsItemVisible())
+        return;
+
+    auto* dl = ImGui::GetWindowDrawList();
+    float right = p.x + width - pad, x = right - body, bottom = p.y + height;
+    ImU32 color = metal[(int)a.medal];
+    dl->AddRectFilled(p, ImVec2(p.x + width, bottom), IM_COL32(43, 46, 49, 245), h * .32f);
+    ImVec2 icon(p.x + 2.1f * h, p.y + height / 2);
+    dl->AddCircleFilled(icon, h * 1.48f, IM_COL32(25, 27, 30, 255));
+    dl->AddCircle(icon, h * 1.45f, color, 0, h * .09f);
+    achievement_trophy(dl, icon, h * .83f, color);
+    dl->AddText(heading, h, ImVec2(x, p.y + pad), IM_COL32_WHITE, name, nullptr, title_width);
+    dl->AddText(heading, h, ImVec2(right - sw, p.y + pad), IM_COL32_WHITE, score);
+    if (*description)
+        dl->AddText(regular, detail_size, ImVec2(x, p.y + pad + title_h + h * .3f), muted, description, nullptr, body);
+
+    float y = bottom - pad - detail_size;
+    dl->AddText(heading, detail_size, ImVec2(x, y), color, tiers[(int)a.medal + 1]);
+    char state[48];
+    if (a.unlocked) {
+        time_t when = (time_t)a.unlocked;
+        tm date = {};
+        localtime_s(&date, &when);
+        strftime(state, sizeof(state), "Unlocked  %Y-%m-%d", &date);
+    } else if (a.progress) {
+        snprintf(state, sizeof(state), "In progress  %u%%", a.progress);
+    } else {
+        snprintf(state, sizeof(state), "Locked");
+    }
+    float state_width = regular->CalcTextSizeA(detail_size, FLT_MAX, 0, state).x;
+    dl->AddText(regular, detail_size, ImVec2(right - state_width, y), a.unlocked ? earned : muted, state);
+    if (a.progress)
+        progress_line(ImVec2(x, bottom - h * .32f), body, h * .15f, a.progress / 100.f);
+}
+} // namespace
+
 void achievement_page(ImFont* heading) {
     static std::vector<Achievement> list;
     static u64 version;
+    static int tier, status;
     achievements_snapshot(list, version);
-    u32 count = 0;
-    u64 score = 0;
-    for (const auto& a : list) {
-        if (a.unlocked) {
-            ++count;
-            score += a.score;
-        }
-    }
-    ImGui::SeparatorText("Achievements");
+    if (!heading)
+        heading = ImGui::GetFont();
+    float h = ImGui::GetFontSize(), width = ImGui::GetContentRegionAvail().x;
+    ImGui::AlignTextToFramePadding();
+    ImGui::PushFont(heading, 0);
+    ImGui::TextUnformatted("Achievements");
+    ImGui::PopFont();
+    float preview_x = width - ImGui::CalcTextSize("Preview notification").x - ImGui::GetStyle().FramePadding.x * 2;
+    if (preview_x > ImGui::GetItemRectSize().x + h)
+        ImGui::SameLine(preview_x);
     ImGui::BeginDisabled(achievement_toast_active());
     if (ImGui::Button("Preview notification")) {
         toast = {"", "First steps", "", 10};
         start_toast(ImGui::GetTime());
     }
     ImGui::EndDisabled();
-    ImGui::Spacing();
     if (!achievements_title_id()) {
         ImGui::TextWrapped("Local achievements are unavailable for this title.");
         return;
@@ -180,33 +263,52 @@ void achievement_page(ImFont* heading) {
         ImGui::TextWrapped("No achievements yet. Progress appears here when the game reports it.");
         return;
     }
-    ImGui::Text("%u unlocked   /   %llu G", count, (unsigned long long)score);
-    ImGui::SameLine();
-    ImGui::TextDisabled("Local only");
+
+    u32 count = 0;
+    u64 score = 0, total = 0;
     for (const auto& a : list) {
-        bool hidden = a.secret && !a.unlocked;
-        ImGui::Spacing();
-        ImGui::Separator();
-        ImGui::Spacing();
-        float h = ImGui::GetFontSize();
-        ImVec2 p = ImGui::GetCursorScreenPos();
-        ImU32 ink = a.unlocked ? IM_COL32(113, 220, 106, 255) : ImGui::GetColorU32(ImGuiCol_TextDisabled);
-        achievement_trophy(ImGui::GetWindowDrawList(), ImVec2(p.x + h, p.y + h), h * .8f, ink);
-        ImGui::Indent(h * 2.6f);
-        if (heading)
-            ImGui::PushFont(heading, 0);
-        ImGui::TextWrapped("%s", hidden ? "Secret achievement" : a.name.c_str());
-        if (heading)
-            ImGui::PopFont();
-        if (hidden || !a.description.empty())
-            ImGui::TextWrapped("%s", hidden ? "Hidden until unlocked" : a.description.c_str());
-        ImGui::TextDisabled("%s", a.unlocked ? "Unlocked" : "Locked");
-        if (a.score) {
-            ImGui::SameLine();
-            ImGui::TextDisabled("%u G", a.score);
+        total += a.score;
+        if (a.unlocked) {
+            ++count;
+            score += a.score;
         }
-        if (!a.unlocked && a.progress)
-            ImGui::ProgressBar(a.progress / 100.f, ImVec2(-1, h));
-        ImGui::Unindent(h * 2.6f);
     }
+    ImGui::Text("%u / %zu unlocked", count, list.size());
+    if (total) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("  %llu / %llu G", (unsigned long long)score, (unsigned long long)total);
+    }
+    float local_x = width - ImGui::CalcTextSize("Local only").x;
+    if (ImGui::GetItemRectMax().x + h < ImGui::GetCursorScreenPos().x + local_x) {
+        ImGui::SameLine(local_x);
+        ImGui::TextDisabled("Local only");
+    }
+    progress_line(ImGui::GetCursorScreenPos(), width, h * .25f, (float)count / list.size());
+    ImGui::Dummy(ImVec2(width, h * .25f));
+
+    float half = (width - ImGui::GetStyle().ItemSpacing.x) * .5f;
+    ImGui::SetNextItemWidth(half);
+    bool changed = ImGui::Combo("##tier", &tier, tiers, ARRAY_COUNT(tiers));
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(half);
+    changed |= ImGui::Combo("##status", &status, statuses, ARRAY_COUNT(statuses));
+
+    // Scroll only the cards so the filters stay reachable even in long catalogs.
+    if (ImGui::BeginChild("##achievement-list")) {
+        if (changed)
+            ImGui::SetScrollY(0);
+        bool any = false;
+        for (const auto& a : list) {
+            if (!matches(a, tier, status))
+                continue;
+            achievement_card(a, heading);
+            any = true;
+        }
+        if (!any) {
+            ImGui::TextDisabled("No achievements match these filters.");
+            if (ImGui::Button("Clear filters"))
+                tier = status = 0;
+        }
+    }
+    ImGui::EndChild();
 }

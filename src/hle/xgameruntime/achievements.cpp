@@ -160,6 +160,21 @@ bool achievements_init(const wchar_t* dir, u32 title_id) {
             return false;
         list.push_back({id, d["name"].get<std::string>(), d.value("description", ""), d.value("score", 0u),
                         0, d.value("secret", false)});
+        Achievement& a = list.back();
+        if (!d.contains("tier")) {
+            a.medal = a.score >= 100 ? Medal::Platinum : a.score >= 50 ? Medal::Gold :
+                      a.score >= 20 ? Medal::Silver : a.score ? Medal::Bronze : Medal::Unranked;
+        } else if (d["tier"] == "bronze") {
+            a.medal = Medal::Bronze;
+        } else if (d["tier"] == "silver") {
+            a.medal = Medal::Silver;
+        } else if (d["tier"] == "gold") {
+            a.medal = Medal::Gold;
+        } else if (d["tier"] == "platinum") {
+            a.medal = Medal::Platinum;
+        } else {
+            return false;
+        }
     }
     auto& progress = state["progress"];
     if (!progress.is_null() && !progress.is_object())

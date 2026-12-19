@@ -38,6 +38,7 @@ int main() {
     CHECK(post(R"({"id":"1","percentComplete":10})") == 200);
     achievements_snapshot(list, revision);
     CHECK(list.size() == 1 && list[0].progress == 70 && list[0].name == "Achievement #1");
+    CHECK(list.size() == 1 && list[0].medal == Medal::Unranked);
     CHECK(!achievements_take_toast(toast));
     FILE* f = _wfopen(catalog.c_str(), L"wb");
     if (!f)
@@ -69,6 +70,29 @@ int main() {
     CHECK(achievement_request("GET", (base + "?titleId=420").c_str(), nullptr, 0, response) == 404);
     CHECK(achievement_request("GET", "https://achievements.xboxlive.com/users/xuid(2)/achievements?titleId=42",
                               nullptr, 0, response) == 404);
+    Json tiers = Json::array();
+    for (int points : {0, 1, 19, 20, 49, 50, 99, 100})
+        tiers.push_back({{"id", std::to_string(points)}, {"name", "Boundary"}, {"score", points}});
+    tiers.push_back({{"id", "override"}, {"name", "Override"}, {"score", 10}, {"tier", "gold"}});
+    tiers.push_back({{"id", "none"}, {"name", "No score"}});
+    auto load_tiers = [&] {
+        FILE* file = _wfopen(catalog.c_str(), L"wb");
+        if (!file)
+            return false;
+        fputs(Json{{"achievements", tiers}}.dump().c_str(), file);
+        return fclose(file) == 0 && achievements_init(dir.c_str(), 42);
+    };
+    CHECK(load_tiers());
+    achievements_snapshot(list, revision);
+    const Medal expected[] = {Medal::Unranked, Medal::Bronze, Medal::Bronze, Medal::Silver, Medal::Silver,
+                              Medal::Gold, Medal::Gold, Medal::Platinum, Medal::Gold, Medal::Unranked};
+    CHECK(list.size() == ARRAY_COUNT(expected));
+    for (usize i = 0; i < std::min(list.size(), ARRAY_COUNT(expected)); ++i)
+        CHECK(list[i].medal == expected[i]);
+    CHECK(list.size() > 8 && list[8].score == 10 && list[1].unlocked == toast.unlocked);
+    tiers[0]["tier"] = "invalid";
+    CHECK(!load_tiers());
+
     DeleteFileW(state.c_str());
     DeleteFileW(catalog.c_str());
     RemoveDirectoryW(folder);

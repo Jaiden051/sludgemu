@@ -5,11 +5,15 @@
 
 #include "common/types.h"
 
+// Local display categories, independent of Xbox network rarity.
+enum class Medal { Unranked, Bronze, Silver, Gold, Platinum };
+
 struct Achievement {
     std::string id, name, description;
     u32 score = 0, progress = 0;
     bool secret = false;
     u64 unlocked = 0; // UTC Unix seconds, zero while locked
+    Medal medal = Medal::Unranked;
 };
 
 // Initialize before starting the title. dir is its private data directory with a trailing backslash.

@@ -36,6 +36,14 @@ Super Resolution does not generate frames. There is no generated FPS counter.
 Open **Home → Achievements** to view progress or select **Preview notification**. The preview
 doesn't change progress. Unlock notifications work with the HUD and settings closed.
 
+Combine a medal filter with **Locked**, **In progress** or **Unlocked**. Locked includes
+partially completed achievements. The summary always covers all known achievements.
+
+Medals are local, not Xbox rarity. By default, 1–19 G is Bronze, 20–49 G Silver, 50–99 G Gold
+and 100 G or more Platinum. Missing or zero scores are Unranked. To override a medal, add
+`"tier": "gold"` to an entry in `definitions.json` (bronze, silver, gold or platinum).
+Changing a medal doesn't change Gamerscore or progress.
+
 Supported games report achievement IDs and percentages through the GDK HTTP client. Progress
 is local to this PC and title, not synced to Xbox. Server-evaluated events aren't supported.
 Without a catalog, direct updates appear by ID. Games that check a catalog before reporting
