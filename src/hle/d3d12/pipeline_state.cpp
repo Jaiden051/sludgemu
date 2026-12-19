@@ -1710,11 +1710,11 @@ static void compute_ahead_done(const ConsolePipelineState* pso);
 // threads reserved for urgent compiles so background builds never starve draws or dispatches either.
 //
 // Ahead builds are ranked by when the pipeline book first recorded their recipe: the graphics pipelines
-// the title drew with first are built first. Current-generation draw records precede book-only
-// predictions, still subject to the same speculative cap. FIFO within each lane. Compute
+// the title drew with first are built first. Exact draw records precede nearby recipes, then
+// the rest of the book, all subject to the same speculative cap. FIFO within each lane. Compute
 // ahead builds stay FIFO and alternate with the ranked ones, so neither kind waits for the other to drain.
 #define RECORDING_BANDS 8
-#define AHEAD_BANDS (1 + RECORDING_BANDS)
+#define AHEAD_BANDS (2 + RECORDING_BANDS)
 
 struct ColdCompileJob {
     ColdCompileJob* next;
@@ -1970,12 +1970,18 @@ static void cold_compile_promote(const ConsolePipelineState* pso, const Pipeline
         WakeConditionVariable(&g_cold.ready);
 }
 
+static bool near_recorded_draw(const PipelineBook* book, u32 index);
+
 // Rank graphics only. Unknown recipes go last; the separate FIFO is for compute alone.
 // Don't nest the book and driver queue locks or keep a recipe pointer past the shared hold.
 static u32 cold_ahead_band(u64 identity, u64 key) {
     const PipelineBook* book = pipeline_book_hold();
     const BookRecipe* r = book_find_recipe(book, identity, key);
-    u32 band = r ? 1 + (u32)(r - book->recipes.data) * RECORDING_BANDS / book->recipes.count : AHEAD_BANDS - 1;
+    u32 band = AHEAD_BANDS - 1;
+    if (r) {
+        u32 index = (u32)(r - book->recipes.data);
+        band = near_recorded_draw(book, index) ? 1 : 2 + index * RECORDING_BANDS / book->recipes.count;
+    }
     pipeline_book_release();
     return band;
 }
@@ -2520,6 +2526,32 @@ static u32 known_find(u64 identity, PipelineOutputs* out) {
     }
     ReleaseSRWLockShared(&g_known_lock);
     return count;
+}
+
+// A draw that stalled last run often has neighbors from the same pass that stall next run.
+// Four recipes either side covered 26 of 51 matched waits while promoting only 77 of 1652
+// additional recipes in the replay. Only rank existing predictions; never invent formats.
+// Caller holds the book shared. Known-variant writers release their lock before recording I/O.
+static bool near_recorded_draw(const PipelineBook* book, u32 index) {
+    if (!g_known)
+        return false;
+    constexpr u32 radius = 4;
+    bool found = false;
+    AcquireSRWLockShared(&g_known_lock);
+    for (u32 i = index > radius ? index - radius : 0;
+         !found && i <= index + radius && i < book->recipes.count; i++) {
+        const BookRecipe& r = book->recipes[i];
+        u32 slot = (u32)r.identity & (KNOWN_CAPACITY - 1);
+        for (; g_known[slot].identity; slot = (slot + 1) & (KNOWN_CAPACITY - 1)) {
+            if (g_known[slot].identity == r.identity &&
+                !memcmp(&g_known[slot].outputs, &r.outputs, sizeof(r.outputs))) {
+                found = true;
+                break;
+            }
+        }
+    }
+    ReleaseSRWLockShared(&g_known_lock);
+    return found;
 }
 
 static void load_known_variants() {
