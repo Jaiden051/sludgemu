@@ -642,14 +642,11 @@ static bool pipeline_store_matches_compute(const BookPipeline& p, const Pipeline
     if (!shader_cache_load(p.program, p.code_size, &bin))
         return false;
     *out_dxil_bytes = bin.dxil_size;
-    bool match = false;
-    if (stored) {
-        u64 dxil_h = pipeline_digest_hash(bin.dxil, bin.dxil_size);
-        u64 sig_h = pipeline_digest_hash(book->blobs.data + s->offset, s->size);
-        match = kept[0] == dxil_h && kept[PIPELINE_DIGEST_SIGNATURE] == sig_h;
-    }
+    PipelineDigest digest = {};
+    digest.parts[0] = pipeline_digest_hash(bin.dxil, bin.dxil_size);
+    digest.parts[PIPELINE_DIGEST_SIGNATURE] = pipeline_digest_hash(book->blobs.data + s->offset, s->size);
     shader_binary_free(&bin);
-    return match;
+    return (stored && !memcmp(kept, digest.parts, sizeof(kept))) || pipeline_store_has_digest(digest);
 }
 
 static bool graphics_shader(Warmup* w, u64 key, u32 code_size, WarmShader* out) {
@@ -690,11 +687,31 @@ static bool pipeline_store_matches_recipe(Warmup* w, const BookRecipe& r, const 
         (r.programs[1] && !graphics_shader(w, r.programs[1], r.code_sizes[1], &pixel)))
         return false;
     *out_dxil_bytes = (u64)first.dxil_size + pixel.dxil_size;
-    if (!stored || kept[0] != first.digest || kept[1] != pixel.digest ||
-        kept[PIPELINE_DIGEST_SIGNATURE] != pipeline_digest_hash(book->blobs.data + s->offset, s->size))
+    u64 signature = pipeline_digest_hash(book->blobs.data + s->offset, s->size);
+    if (stored && kept[0] == first.digest && kept[1] == pixel.digest &&
+        kept[PIPELINE_DIGEST_SIGNATURE] == signature &&
+        (!rect_gs || kept[2] == pipeline_digest_bytes(rect_gs->pShaderBytecode, rect_gs->BytecodeLength, 1)))
+        return true;
+
+    // The runtime can use another key's blob. Across identities we must also compare the
+    // normalized fixed state, formats and input layout, not just the shader hashes.
+    ShaderBinary vertex = {};
+    bool mesh = (r.flags & RECIPE_MESH) != 0;
+    if (!mesh && !shader_cache_load(r.programs[0], r.code_sizes[0], &vertex))
         return false;
-    return !rect_gs || !rect_gs->BytecodeLength ||
-           kept[2] == pipeline_digest_bytes(rect_gs->pShaderBytecode, rect_gs->BytecodeLength, 1);
+    GraphicsPipelineDesc desc;
+    bool valid = graphics_pipeline_describe(r.fixed, r.outputs, mesh, nullptr, vertex, nullptr, rect_gs, &desc);
+    // Only the input layout needs vertex metadata. Use the already validated shader digests.
+    desc.vertex.VS = {};
+    shader_binary_free(&vertex);
+    if (!valid)
+        return false;
+    PipelineDigest digest;
+    graphics_pipeline_digest(desc, &digest);
+    digest.parts[0] = first.digest;
+    digest.parts[1] = pixel.digest;
+    digest.parts[PIPELINE_DIGEST_SIGNATURE] = signature;
+    return pipeline_store_has_digest(digest);
 }
 
 // Makes the `count` pipelines of w->list_path in up to `processes` helpers (`helper_threads` workers each),
@@ -1042,7 +1059,11 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
     // Graphics pipelines immediately after dispatched compute: what isn't made goes on in the next run.
     if (open && ordered_recipes && !w.out_of_time) {
         w.graphics = true;
+        // Match helper format/blend capabilities while reconstructing alternate descriptions.
+        // Release the device interface before a possible device reopen.
+        graphics_pipeline_init(device);
         open = run_phase(&w, device, exe_path, ordered_recipes, recorded_recipes);
+        graphics_pipeline_init(nullptr);
     }
     if (w.window)
         DestroyWindow(w.window);

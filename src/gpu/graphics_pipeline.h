@@ -231,6 +231,10 @@ bool graphics_pipeline_describe(const PipelineFixedState& fixed, const PipelineO
                                 const ShaderBinary* pixel, const D3D12_SHADER_BYTECODE* rect_gs,
                                 GraphicsPipelineDesc* out);
 
+// What a description says, part by part, without its pointers (gpu/pipeline_store.h): the digest the
+// pipeline store is keyed by, so a warm-up can ask whether a description is already kept.
+void graphics_pipeline_digest(const GraphicsPipelineDesc& desc, PipelineDigest* out);
+
 // Makes the described pipeline on the device given to graphics_pipeline_init, through the pipeline store
 // (gpu/pipeline_store.h) under `key` (book_recipe_id; 0: compiled, not kept). `origin` says how.
 HRESULT graphics_pipeline_create(const GraphicsPipelineDesc& desc, u64 key, ID3D12PipelineState** out,

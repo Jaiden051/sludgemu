@@ -461,6 +461,15 @@ bool pipeline_store_read_digest(u64 key, u64 out_parts[PIPELINE_DIGEST_PARTS]) {
     return true;
 }
 
+bool pipeline_store_has_digest(const PipelineDigest& digest) {
+    u64 key = digest_find(digest.parts);
+    if (!key)
+        return false;
+    u64 parts[PIPELINE_DIGEST_PARTS];
+    return pipeline_store_read_digest(key, parts) &&
+           memcmp(parts, digest.parts, sizeof(parts)) == 0;
+}
+
 void pipeline_store_note(u64 key) {
     if (!key)
         return;

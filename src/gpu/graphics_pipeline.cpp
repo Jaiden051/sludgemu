@@ -643,7 +643,7 @@ template <typename T> static u64 digest_value(const T& value, u64 h) {
 }
 
 // What a description says, part by part, without its pointers (gpu/pipeline_store.h).
-static void digest_described(const GraphicsPipelineDesc& desc, PipelineDigest* out) {
+void graphics_pipeline_digest(const GraphicsPipelineDesc& desc, PipelineDigest* out) {
     static const char* const k_names[PIPELINE_DIGEST_PARTS] = {
         "vertex or mesh shader", "pixel shader", "geometry shader", "input layout",
         "fixed state",           "outputs",      "root signature"};
@@ -697,7 +697,7 @@ HRESULT graphics_pipeline_create(const GraphicsPipelineDesc& desc, u64 key, ID3D
     if (desc.mesh ? !g_device2 : !g_device)
         return E_NOINTERFACE;
     PipelineDigest digest;
-    digest_described(desc, &digest);
+    graphics_pipeline_digest(desc, &digest);
     u64 use_key = (desc.mesh && g_mesh_cache_refused) ? 0 : key;
     HRESULT hr = pipeline_store_make(use_key, digest, create_described, (void*)&desc, out, origin);
     if (desc.mesh && use_key && g_mesh_cache_refused)
