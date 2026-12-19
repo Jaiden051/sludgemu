@@ -5,6 +5,7 @@
 //   --console          open a console window with the live log
 //   --log-level=LEVEL  trace | debug | info | warn | error   (default: info)
 //   --break-on-stub    break into the debugger when an unimplemented import is called
+//   --no-store-patches leave title code that stores to GPU-visible memory as it is (see docs/USAGE.md)
 //   --gpu-debug        enable the D3D12 debug layer (and device removal reports)
 //   --gpu-dred         enable device removal reports (DRED) without the D3D12 debug layer
 //   --gpu-serialize    wait for the GPU after every title submission (timing diagnostics)
@@ -34,6 +35,7 @@
 #include "common/log.h"
 #include "common/profile.h"
 #include "common/str.h"
+#include "core/store_patch.h"
 #include "core/console_profile.h"
 #include "core/cpu_compat.h"
 #include "core/title.h"
@@ -55,6 +57,7 @@
 
 struct Options {
     bool console;
+    bool no_store_patches;
     bool break_on_stub;
     bool gpu_debug;
     bool gpu_dred;
@@ -145,6 +148,8 @@ static bool parse_options(int argc, wchar_t** argv, Options* opt) {
         }
         if (wcscmp(a, L"--console") == 0) {
             opt->console = true;
+        } else if (wcscmp(a, L"--no-store-patches") == 0) {
+            opt->no_store_patches = true;
         } else if (wcsncmp(a, L"--upscaler=", 11) == 0) {
             const wchar_t* mode = a + 11;
             if (wcscmp(mode, L"fsr") != 0 && wcscmp(mode, L"dlss") != 0) {
@@ -256,6 +261,19 @@ static void host_timer_init() {
         LOG_W("main", "cannot keep the timer resolution while the window is hidden (%lu)", GetLastError());
     if (timeBeginPeriod(1) != TIMERR_NOERROR)
         LOG_W("main", "cannot raise the timer resolution to 1 ms: title sleeps run long");
+}
+
+// The image holding `rip` and its exception data (for store patches).
+static bool title_image_of(u64 rip, StorePatchImage* out) {
+    PeImage* image = g_loader.find_containing((const void*)rip);
+    if (!image)
+        return false;
+    const IMAGE_DATA_DIRECTORY& d = image->dir(IMAGE_DIRECTORY_ENTRY_EXCEPTION);
+    out->base = image->base;
+    out->size = image->size;
+    out->functions = image->at_rva<RUNTIME_FUNCTION>(d.VirtualAddress);
+    out->function_count = d.Size / sizeof(RUNTIME_FUNCTION);
+    return out->function_count != 0;
 }
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
@@ -382,6 +400,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         return 1;
     }
     g_loader.set_command_line(opt.title_args);
+    // Title code that keeps storing to write-watched memory is patched as it shows up (core/store_patch).
+    if (!opt.no_store_patches)
+        store_patch_init(g_loader.main_image()->base + g_loader.main_image()->size, title_image_of);
     LocalFree(argv);
     if (opt.watch_write[0] && !watch_early)
         crash_arm_write_watch(opt.watch_write);

@@ -22,6 +22,7 @@
 #include "common/profile.h"
 #include "common/thread_slot.h"
 #include "core/memory_internal.h"
+#include "core/store_patch.h"
 
 #define CANON_FRAME      (1ull << 62) // canonical addresses of physical memory: frame ID and offset
 #define FRAME_HOST_PAGES (MEM_PAGE_SIZE / HOST_PAGE)
@@ -164,6 +165,8 @@ struct Report {
 
 using ReportList = SmallList<Report, 64>;
 
+static void notify_write(u64 base, u64 size, MemWriteKind kind, u32 client = MEM_WRITE_ALL_CLIENTS);
+
 struct WriteListenerEntry {
     MemWriteListener fn;
     u32 client; // MEM_WRITE_ALL_CLIENTS: receives all clients' watch reports
@@ -210,6 +213,67 @@ static ThreadSlot g_step_ip;
 static ThreadSlot g_last_fast_race_page;
 static ThreadSlot g_last_fast_race_rip;
 static volatile long g_step_active = 0;
+
+// Stores sent around a watch (see "stores sent around a watch" below).
+#define SERVE_REPORTS 4u
+#define SERVE_THREADS 256u // threads that may have such a store in flight; more go without
+#define SERVE_CACHE   64u  // pages a thread remembers the answer for
+#define FLIGHT_STRIDE 8u   // a thread's flight is on a cache line of its own
+
+struct ServeCacheEntry {
+    u64 page;     // title address of the 4 KiB page
+    u64 key;      // its canonical address
+    u8* view;     // our own writable address of it; nullptr: nothing remembered
+    u64 report;   // what the watch's client is told was written
+    LONG64 generation; // tracking's when this was found
+    LONG64 reported;   // the client's epoch the page was last reported in
+};
+
+struct ServeThread {
+    bool active;              // a store sent to our view is between its begin and its end
+    u32 flight;               // its slot in g_serve.flights
+    ServeCacheEntry* current; // the remembered page it goes to, or nullptr: reports[] name what to tell
+    Report reports[SERVE_REPORTS];
+    u32 report_count;
+    u64 served;
+    ServeCacheEntry cache[SERVE_CACHE];
+};
+
+static struct {
+    u32 client; // whose watches are passed this way; 0: nobody's
+    ThreadSlot thread;
+    volatile LONG64 flights[SERVE_THREADS * FLIGHT_STRIDE]; // stores in flight: the page's canonical address | 1
+    ServeThread* volatile threads[SERVE_THREADS];
+    volatile long thread_count;
+    // Anything a remembered answer depends on changed: watches, taken pages, mappings (bumped with the
+    // tracking lock or the range lock held exclusively).
+    volatile LONG64 generation;
+    volatile LONG64 epoch; // the client took its reports (mem_served_reports_taken)
+} g_serve;
+
+// Waits for the stores in flight to pages of `spans` (canonical, just marked taken) to be done and
+// reported. No tracking lock held.
+static void wait_served_stores(const Span* spans, u32 count) {
+    u32 threads = (u32)g_serve.thread_count;
+    threads = threads < SERVE_THREADS ? threads : SERVE_THREADS;
+    for (u32 f = 0; f < threads; f++) {
+        volatile LONG64* slot = &g_serve.flights[f * FLIGHT_STRIDE];
+        LONG64 token = *slot;
+        if (!token)
+            continue;
+        u64 page = (u64)token & ~(u64)(HOST_PAGE - 1);
+        bool ours = false;
+        for (u32 i = 0; i < count && !ours; i++)
+            ours = spans[i].start <= page && page < spans[i].end;
+        for (u32 spins = 0; ours && *slot == token; spins++) {
+            if (spins < 64)
+                _mm_pause();
+            else
+                SwitchToThread();
+        }
+    }
+}
+
 #define TRAP_FLAG 0x100u // EFLAGS.TF: single-step
 
 void tracking_init() {
@@ -241,6 +305,7 @@ void tracking_init() {
         g_step_key[i].init();
     }
     g_step_ip.init();
+    g_serve.thread.init();
     g_last_fast_race_page.init();
     g_last_fast_race_rip.init();
 }
@@ -261,7 +326,7 @@ void mem_remove_write_listener(MemWriteListener listener) {
             g_track.write_listeners[i] = {};
 }
 
-static void notify_write(u64 base, u64 size, MemWriteKind kind, u32 client = MEM_WRITE_ALL_CLIENTS) {
+static void notify_write(u64 base, u64 size, MemWriteKind kind, u32 client) {
     for (u32 i = 0; i < ARRAY_COUNT(g_track.write_listeners); i++) {
         MemWriteListener listener = g_track.write_listeners[i].fn;
         u32 filter = g_track.write_listeners[i].client;
@@ -269,6 +334,8 @@ static void notify_write(u64 base, u64 size, MemWriteKind kind, u32 client = MEM
             continue;
         if (client != MEM_WRITE_ALL_CLIENTS && filter != MEM_WRITE_ALL_CLIENTS && filter != client)
             continue;
+        if (kind == MEM_STORE_SERVED && filter != client)
+            continue; // news only to the client that asked for stores to be served
         listener(base, size, kind);
     }
 }
@@ -448,6 +515,8 @@ static u32 read_only(const RangeSlot* s) {
 // VirtualProtect, so placeholder ranges go view by view; other ranges may have pages not committed yet
 // (lazy commits), so they go by what is committed. Ranges the CPU can't write keep their own protection
 // at LEVEL_READ (a page given back there). Range lock held.
+static void note_protected(u64 start, u64 end, bool is_protected);
+
 static void protect_va_query(const RangeSlot* s, u64 start, u64 end, u32 to) {
     const u32 modifiers = PAGE_WRITECOMBINE | PAGE_NOCACHE;
     u32 writable = mapping_protect(s) & 0xFF;
@@ -477,6 +546,7 @@ static void protect_va(const RangeSlot* s, u64 start, u64 end, u32 level) {
     u32 to = level == LEVEL_NONE                       ? PAGE_NOACCESS
              : level == LEVEL_READ && protectable(s) ? read_only(s)
                                                      : writable;
+    note_protected(start, end, to != writable);
     DWORD old;
     if (s->info.flags & MEM_RANGE_PLACEHOLDER) {
         u32 page = (u32)((start - (u64)s->info.base) >> MEM_PAGE_SHIFT);
@@ -1527,6 +1597,7 @@ static void report_dropped() {
     if (!g_dropped.count)
         return;
     AcquireSRWLockExclusive(&g_track.lock);
+    InterlockedIncrement64(&g_serve.generation);
     Report* items = g_dropped.items;
     u32 count = g_dropped.count;
     g_dropped = {};
@@ -1564,6 +1635,7 @@ static void watch_or_trap(const void* base, u64 size, bool trap, u32 client) {
     VaRunList runs;
     StripeTrack stripe_track;
     AcquireSRWLockExclusive(&g_track.lock);
+    InterlockedIncrement64(&g_serve.generation);
     u64 t3 = prof ? prof_now_qpc() : 0;
     if (count) {
         if (find_watch(start, size, trap, client) == NO_NODE) {
@@ -1612,6 +1684,7 @@ static void end_armed(const void* base, u64 size, bool trap, u32 client) {
     VaRunList runs;
     StripeTrack stripe_track;
     AcquireSRWLockExclusive(&g_track.lock);
+    InterlockedIncrement64(&g_serve.generation);
     u64 t2 = prof ? prof_now_qpc() : 0;
     u32 span_count = 0;
     u32 id = find_watch((u64)base, size, trap, client);
@@ -1663,6 +1736,7 @@ static bool take_or_give(const void* base, u64 size, bool take) {
     VaRunList runs;
     StripeTrack stripe_track;
     AcquireSRWLockExclusive(&g_track.lock);
+    InterlockedIncrement64(&g_serve.generation);
     u64 t3 = prof ? prof_now_qpc() : 0;
     for (u32 i = 0; i < spans.count; i++)
         take_span(spans.items[i], take, &unchanged, &runs);
@@ -1673,6 +1747,8 @@ static bool take_or_give(const void* base, u64 size, bool take) {
     u64 a0 = (prof && runs.count) ? prof_now_qpc() : 0;
     sync_va_runs(runs, stripe_track);
     u64 apply_ticks = a0 ? prof_now_qpc() - a0 : 0;
+    if (take)
+        wait_served_stores(spans.items, spans.count);
     ReleaseSRWLockShared(&g_mem.range_lock);
     if (prof)
         record_track_prof(0, spans.count, live_count, t1 - t0, t2 - t1, t3 - t2, t4 - t3, apply_ticks);
@@ -1791,6 +1867,7 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
         VaRunList runs;
         StripeTrack stripe_track;
         AcquireSRWLockExclusive(&g_track.lock);
+        InterlockedIncrement64(&g_serve.generation);
         t3 = prof ? prof_now_qpc() : 0;
         if (any_unwatch) {
             // Sub-pass B0: watches ending go first, so pages watched again by this batch keep a count all
@@ -1853,6 +1930,10 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
             if (prof)
                 apply_ticks = prof_now_qpc() - a0;
         }
+        for (u32 i = 0; any_take && i < count; i++) {
+            if (prep[i].valid && prep[i].take)
+                wait_served_stores(&spans.items[prep[i].span_first], prep[i].span_count);
+        }
     }
     ReleaseSRWLockShared(&g_mem.range_lock);
 
@@ -1883,6 +1964,7 @@ void mem_end_write_watches(const void* base, u64 size) {
         VaRunList runs;
         StripeTrack stripe_track;
         AcquireSRWLockExclusive(&g_track.lock);
+        InterlockedIncrement64(&g_serve.generation);
         if (g_track.live) {
             for (u32 i = 0; i < spans.count; i++) {
                 for (u64 key = spans.items[i].start; key < spans.items[i].end; key += HOST_PAGE) {
@@ -2055,6 +2137,7 @@ void tracking_mapping_changed(const u8* base, u64 size) {
         StripeTrack stripe_track;
         AcquireSRWLockShared(&g_mem.range_lock);
         AcquireSRWLockExclusive(&g_track.lock);
+        InterlockedIncrement64(&g_serve.generation);
         end_watches_reporting_in((u64)base, (u64)base + size, false, &runs);
         mark_runs_in_flight(runs, &stripe_track, IN_FLIGHT_RELAX);
         publish_live_empty();
@@ -2070,6 +2153,7 @@ void tracking_range_released(RangeSlot* s) {
         VaRunList runs;
         StripeTrack stripe_track;
         AcquireSRWLockExclusive(&g_track.lock);
+        InterlockedIncrement64(&g_serve.generation);
         u64 base = (u64)s->info.base, end = base + s->info.size;
         end_watches_reporting_in(base, end, true, &runs);
         // Memory of other ranges keyed by address here (none should be): gone with the range.
@@ -2177,6 +2261,291 @@ static void step_pages_now(const u64* pages, u64* now) {
     }
 }
 
+// --- stores sent around a watch ----------------------------------------------------------------------
+//
+// A watch ended by a CPU store costs a fault and two protection changes, and titles keep small fields
+// (counts, flags, record headers) on pages the GPU reads. Title code that keeps storing to watched pages
+// is patched (core/store_patch): its stores ask here where to go. A store of at most 8 bytes to a page
+// only watches of one client protect goes to our own writable view of the same memory: the page stays
+// read-only, the watch stays armed, and the client is told the page was written (MEM_STORE_SERVED).
+// Only watches of the client that asked for it (mem_serve_stores) are passed this way.
+//
+// A page being taken must not get such a store after its taker read it: a store in flight is published
+// in g_serve.flights before the page's counts are checked, and takers wait for the flights on their
+// pages once the pages are marked taken (wait_served_stores).
+void mem_serve_stores(u32 client) {
+    g_serve.client = client;
+}
+
+// Pages write tracking has protected, one bit per 4 KiB of address space, for the patched stores' first
+// look: a table of bitmaps by GiB, made where tracking protects something. A bit may lag behind the
+// protection either way (see store_patch.cpp), so it is written without the locks of its readers.
+static volatile LONG64* g_protected_tables[TRACKING_PROTECTED_TABLES];
+
+void* const* tracking_protected_tables() {
+    return (void* const*)g_protected_tables;
+}
+
+static void note_protected(u64 start, u64 end, bool is_protected) {
+    for (u64 va = start; va < end;) {
+        u64 table = va >> 30;
+        u64 stop = (table + 1) << 30;
+        stop = stop < end ? stop : end;
+        if (table >= TRACKING_PROTECTED_TABLES)
+            return;
+        volatile LONG64* bits = g_protected_tables[table];
+        if (!bits) {
+            if (!is_protected) {
+                va = stop;
+                continue;
+            }
+            void* made = VirtualAlloc(nullptr, TRACKING_PROTECTED_TABLE_PAGES / 8, MEM_RESERVE | MEM_COMMIT,
+                                      PAGE_READWRITE);
+            if (!made)
+                return; // its stores fault as unpatched ones do
+            if (InterlockedCompareExchangePointer((void* volatile*)&g_protected_tables[table], made, nullptr))
+                VirtualFree(made, 0, MEM_RELEASE);
+            bits = g_protected_tables[table];
+        }
+        u64 first = (va >> 12) & (TRACKING_PROTECTED_TABLE_PAGES - 1);
+        u64 count = (stop - va + HOST_PAGE - 1) >> 12;
+        for (u64 bit = first; bit < first + count;) {
+            u64 in_word = 64 - (bit & 63);
+            u64 n = first + count - bit < in_word ? first + count - bit : in_word;
+            u64 mask = (n == 64 ? ~0ull : ((1ull << n) - 1)) << (bit & 63);
+            if (is_protected)
+                InterlockedOr64(&bits[bit >> 6], (LONG64)mask);
+            else
+                InterlockedAnd64(&bits[bit >> 6], (LONG64)~mask);
+            bit += n;
+        }
+        va = stop;
+    }
+}
+
+// Our own writable address of the memory at title address `addr`, or nullptr. Range lock held.
+static u8* served_store_view(const RangeSlot* s, u64 addr, u64 key) {
+    if (s->info.flags & MEM_RANGE_PLACEHOLDER) {
+        u32 real = g_mem.id_to_real[(key & ~CANON_FRAME) >> MEM_PAGE_SHIFT];
+        return real == MEM_INVALID_PFN ? nullptr
+                                       : g_mem.linear + (u64)real * MEM_PAGE_SIZE + (addr & (MEM_PAGE_SIZE - 1));
+    }
+    if (!(s->info.flags & MEM_RANGE_SECTION) || !s->host)
+        return nullptr;
+    // A page not committed yet (a watch may cover one) isn't there in our view either: its first store
+    // faults at the title's address, where the page is committed.
+    if (!range_page_committed(s, (addr - (u64)s->info.base) / HOST_PAGE))
+        return nullptr;
+    return s->host + (addr - (u64)s->info.base);
+}
+
+static ServeThread* serve_thread() {
+    ServeThread* t = (ServeThread*)g_serve.thread.get();
+    if (!t) {
+        // Not the C heap: the storing thread may be anywhere in title code.
+        t = (ServeThread*)VirtualAlloc(nullptr, sizeof(ServeThread), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!t)
+            return nullptr;
+        u32 index = (u32)InterlockedIncrement(&g_serve.thread_count) - 1;
+        t->flight = index < SERVE_THREADS ? index * FLIGHT_STRIDE : ~0u;
+        if (index < SERVE_THREADS)
+            g_serve.threads[index] = t;
+        g_serve.thread.set((uptr)t);
+    }
+    return t;
+}
+
+u64 mem_stores_served() {
+    u64 total = 0;
+    u32 threads = (u32)g_serve.thread_count;
+    for (u32 i = 0; i < threads && i < SERVE_THREADS; i++)
+        if (ServeThread* t = g_serve.threads[i])
+            total += t->served;
+    return total;
+}
+
+void mem_served_reports_taken() {
+    InterlockedIncrement64(&g_serve.epoch);
+}
+
+void tracking_ranges_changed() {
+    InterlockedIncrement64(&g_serve.generation);
+}
+
+// Where a patched store goes. The common case takes no lock: the thread remembers, page by page, the
+// answer tracking gave, which holds while g_serve.generation stands. The flight is published before the
+// generation is read, and whoever takes a page bumps the generation before it looks for flights: one of
+// the two sees the other.
+u8* tracking_patched_store_begin(u64 addr, u32 size) {
+    u8* own = (u8*)addr;
+    if (!g_serve.client || (addr & (HOST_PAGE - 1)) + size > HOST_PAGE)
+        return own;
+    ServeThread* t = serve_thread();
+    if (!t || t->active || t->flight == ~0u)
+        return own;
+    u64 page = addr & ~(u64)(HOST_PAGE - 1);
+    volatile LONG64* flight = &g_serve.flights[t->flight];
+    ServeCacheEntry* e = &t->cache[(page >> 12) % SERVE_CACHE];
+    if (e->view && e->page == page) {
+        InterlockedExchange64(flight, (LONG64)(e->key | 1));
+        if (e->generation == g_serve.generation) {
+            t->active = true;
+            t->current = e;
+            return e->view + (addr & (HOST_PAGE - 1));
+        }
+        InterlockedExchange64(flight, 0);
+    }
+    e->view = nullptr;
+    LONG64 generation = g_serve.generation; // before anything below is looked at
+    AcquireSRWLockShared(&g_mem.range_lock);
+    const RangeSlot* s = find_range_locked((const void*)addr);
+    u64 key = s ? canonical(s, page, true) : 0;
+    const u16* peek = key ? page_count_in_range(s, key) : nullptr;
+    u16 peeked = peek ? *(const volatile u16*)peek : 0;
+    u8* view = (peeked & COUNT_MASK) && !(peeked & TAKEN) ? served_store_view(s, addr, key) : nullptr;
+    if (!view) {
+        ReleaseSRWLockShared(&g_mem.range_lock);
+        return own;
+    }
+    // In flight from here: a taker that marks the page after the check below waits for the store.
+    InterlockedExchange64(flight, (LONG64)(key | 1));
+    u32 report_count = 0;
+    AcquireSRWLockShared(&g_track.lock);
+    const u16* count = page_count_in_range(s, key);
+    u32 watches = 0;
+    bool serve = count && !(*count & TAKEN) && (*count & COUNT_MASK);
+    u64 granule = key >> GRANULE_SHIFT;
+    for (u32 n = g_track.buckets[granule_hash(granule)]; serve && n != NO_NODE; n = g_track.nodes[n].next) {
+        const GranuleNode& node = g_track.nodes[n];
+        const Watch& w = g_track.watches[node.watch];
+        if (node.granule != granule || !watch_covers(w, key))
+            continue;
+        watches++;
+        if (w.trap || w.client != g_serve.client || w.span_count != 1 || report_count == SERVE_REPORTS) {
+            serve = false;
+            break;
+        }
+        // The page as the client's watch names it (its address may be another view of the memory).
+        u64 base = (w.base & ~(u64)(HOST_PAGE - 1)) + (key - w.inline_span.start);
+        t->reports[report_count++] = {base, HOST_PAGE, w.client};
+    }
+    serve = serve && watches == (u32)(*count & COUNT_MASK);
+    ReleaseSRWLockShared(&g_track.lock);
+    ReleaseSRWLockShared(&g_mem.range_lock);
+    if (!serve) {
+        InterlockedExchange64(flight, 0);
+        return own;
+    }
+    t->active = true;
+    t->report_count = report_count;
+    t->current = nullptr;
+    if (report_count == 1) {
+        *e = {page, key, view - (addr & (HOST_PAGE - 1)), t->reports[0].base, generation, -1};
+        t->current = e;
+    }
+    return view;
+}
+
+// The store is done: it is reported before it stops being in flight (a taker waiting for it finds the
+// report). A remembered page is reported once per epoch of the client: the client takes its reports,
+// then starts an epoch, then reads the memory. A store whose thread still reads the old epoch after it
+// (after a full barrier: the store must not sit in the thread's store buffer while the epoch is read)
+// came before the client's read, and the page's report of that epoch is among those the client took or
+// still waits for it.
+void tracking_patched_store_end() {
+    ServeThread* t = (ServeThread*)g_serve.thread.get();
+    if (!t || !t->active)
+        return;
+    t->active = false;
+    t->served++;
+    if (ServeCacheEntry* e = t->current) {
+        _mm_mfence();
+        LONG64 epoch = g_serve.epoch;
+        if (e->reported != epoch) {
+            e->reported = epoch;
+            notify_write(e->report, HOST_PAGE, MEM_STORE_SERVED, g_serve.client);
+        }
+    } else {
+        for (u32 i = 0; i < t->report_count; i++)
+            notify_write(t->reports[i].base, t->reports[i].size, MEM_STORE_SERVED, t->reports[i].client);
+    }
+    InterlockedExchange64(&g_serve.flights[t->flight], 0);
+}
+
+static bool page_protected_hint(u64 va) {
+    u64 table = va >> 30;
+    const volatile LONG64* bits = table < TRACKING_PROTECTED_TABLES ? g_protected_tables[table] : nullptr;
+    u64 bit = (va >> 12) & (TRACKING_PROTECTED_TABLE_PAGES - 1);
+    return bits && (bits[bit >> 6] >> (bit & 63) & 1);
+}
+
+bool mem_write_watched_hint(const void* addr, u64 size) {
+    if (!g_serve.client)
+        return false;
+    u64 end = (u64)addr + size;
+    for (u64 va = (u64)addr & ~(u64)(HOST_PAGE - 1); va < end; va += HOST_PAGE)
+        if (page_protected_hint(va))
+            return true;
+    return false;
+}
+
+// One page's piece of a copy or fill: through our view if tracking sends it there.
+static void write_piece(u8* dst, const u8* src, u8 value, u32 size) {
+    if (!page_protected_hint((u64)dst)) {
+        if (src)
+            memmove(dst, src, size);
+        else
+            memset(dst, value, size);
+        return;
+    }
+    // Nothing may fault between the begin and the end: whoever takes the page waits for the store, and a
+    // fault reading the source (a page the GPU has, say) would wait for them. So the source is read first.
+    u8 piece[HOST_PAGE];
+    if (src)
+        memcpy(piece, src, size);
+    u8* to = tracking_patched_store_begin((u64)dst, size);
+    if (src)
+        memcpy(to, piece, size);
+    else
+        memset(to, value, size);
+    if (to != dst)
+        tracking_patched_store_end();
+}
+
+void mem_copy_around_watches(void* dst, const void* src, u64 size) {
+    u8* d = (u8*)dst;
+    const u8* s = (const u8*)src;
+    if ((u64)(d - s) >= size) {
+        // Forward: the destination doesn't start inside the source.
+        while (size) {
+            u64 piece = HOST_PAGE - ((u64)d & (HOST_PAGE - 1));
+            piece = piece < size ? piece : size;
+            write_piece(d, s, 0, (u32)piece);
+            d += piece;
+            s += piece;
+            size -= piece;
+        }
+        return;
+    }
+    while (size) {
+        u64 piece = (((u64)d + size - 1) & (HOST_PAGE - 1)) + 1;
+        piece = piece < size ? piece : size;
+        size -= piece;
+        write_piece(d + size, s + size, 0, (u32)piece);
+    }
+}
+
+void mem_fill_around_watches(void* dst, u8 value, u64 size) {
+    u8* d = (u8*)dst;
+    while (size) {
+        u64 piece = HOST_PAGE - ((u64)d & (HOST_PAGE - 1));
+        piece = piece < size ? piece : size;
+        write_piece(d, nullptr, value, (u32)piece);
+        d += piece;
+        size -= piece;
+    }
+}
+
 bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken, u32* range_flags) {
     if (was_taken)
         *was_taken = false;
@@ -2233,6 +2602,7 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken, u32
         }
         if (!need_race_check) {
             AcquireSRWLockExclusive(&g_track.lock);
+            InterlockedIncrement64(&g_serve.generation);
             const u16* count_ptr = page_count_in_range(s, key);
             u16 count_val = count_ptr ? *count_ptr : 0;
             if (g_track.taken && (count_val & TAKEN)) {
@@ -2240,6 +2610,8 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken, u32
             } else if (count_val & COUNT_MASK) {
                 trapped = end_watches_at(key, count_ptr, &reports, &runs);
                 handled = true;
+                if (!trapped && ep)
+                    store_patch_note(ep->ContextRecord->Rip); // lock-free: a site that keeps doing this is patched
                 // Only traps left: the store runs alone with the page writable (taken pages were handled
                 // above).
                 if (trapped) {

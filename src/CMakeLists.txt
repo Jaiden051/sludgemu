@@ -78,6 +78,8 @@ set(SLUDGE_RUNTIME_SOURCES
     core/cpu_compat.cpp
     core/x86_length.h
     core/x86_length.cpp
+    core/store_patch.h
+    core/store_patch.cpp
 
     loader/pe_image.h
     loader/pe_image.cpp
@@ -113,6 +115,7 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/kernel/memory_overrides.cpp
     hle/kernel/cpu_overrides.cpp
     hle/kernel/file_overrides.cpp
+    hle/kernel/copy_overrides.cpp
     hle/kernel/registry_overrides.cpp
     hle/xmem/xmem.h
     hle/xmem/xmem.cpp

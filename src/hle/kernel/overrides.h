@@ -16,6 +16,9 @@ extern const u32 g_memory_override_count;
 extern const HleExport g_file_overrides[];
 extern const u32 g_file_override_count;
 
+extern const HleExport g_copy_overrides[];
+extern const u32 g_copy_override_count;
+
 extern const HleExport g_registry_overrides[];
 extern const u32 g_registry_override_count;
 

@@ -720,6 +720,10 @@ u32 gpu_page_tables_test_entry(u64 address) {
     return entry;
 }
 
+void gpu_page_tables_test_serve_stores(bool on) {
+    mem_serve_stores(on ? WATCH_CLIENT : 0);
+}
+
 void gpu_page_tables_test_end_watch(u64 address, u64 size) {
     mem_unwatch_writes((const void*)address, size, WATCH_CLIENT);
 }
@@ -2169,6 +2173,7 @@ static void drop_tile_entries(u32 tile) {
 struct PtWatchEvent {
     u64 base;
     u64 size;
+    bool served; // a store let through under a watch that stays armed (MEM_STORE_SERVED)
 };
 
 static struct {
@@ -2205,6 +2210,62 @@ static Unit* tiled_unit_at(u64 va, u64* key);
 static u64 watched_take(u64 va);
 static void list_unit(Unit* u, u64 key);
 
+// What a watch event says of the units it names. Page tables lock held.
+static void apply_watch_event(const PtWatchEvent& e, SectionUnits** last_sec) {
+    // A report covers whole watches of a unit's layout (see Watch layouts): a sub-page, a run of them or
+    // the whole page. A served store's covers the sub-page stored to.
+    for (u64 va = ALIGN_DOWN(e.base, MEM_PAGE_SIZE); va < e.base + e.size; va += MEM_PAGE_SIZE) {
+        u64 key = pt_watch_map_get(&g_pt.watched, va);
+        if (!key)
+            continue;
+        Unit* u = unit_of_cached(key, last_sec);
+        if (!u || u->tile == GPU_NO_TILE || !(u->flags & UNIT_WATCHED) || u->va != va) {
+            if (!e.served)
+                watched_take(va); // noted for a unit watched elsewhere since
+            continue;
+        }
+        // The sub-pages of the watch that ended go up (see Watch layouts). The unit stays noted at its
+        // address with none of its watches armed: a report of one that ended before its layout changed
+        // may still come, and must find it. A served store's sub-page goes up too, its watch still armed.
+        u16 written = (u16)(subpage_mask_4k(va, e.base, e.size) & u->watch_4k);
+        if (!e.served)
+            u->armed_4k &= (u16)~written;
+        u->dirty_4k |= written;
+        list_unit(u, key);
+        g_pt.counters.watch_faults++;
+    }
+}
+
+// The served stores reported so far take effect now; reports of ended watches wait for the next drain, in
+// their order. For a flush that just took pages: a store served before the take is in title memory only,
+// and the taken sub-page must go up with this flush (the take waited for such stores to be reported). Page
+// tables lock held.
+static void apply_served_stores_locked() {
+    if (!g_pt_watch_inbox.pending)
+        return;
+    SectionUnits* last_sec = nullptr;
+    PtWatchEvent served[64];
+    for (bool more = true; more;) {
+        u32 n = 0;
+        more = false;
+        AcquireSRWLockExclusive(&g_pt_watch_inbox.lock);
+        u32 kept = 0;
+        for (u32 i = 0; i < g_pt_watch_inbox.count; i++) {
+            const PtWatchEvent e = g_pt_watch_inbox.items[i];
+            if (e.served && n < ARRAY_COUNT(served))
+                served[n++] = e;
+            else
+                g_pt_watch_inbox.items[kept++] = e;
+            more = more || (e.served && n == ARRAY_COUNT(served));
+        }
+        g_pt_watch_inbox.count = kept;
+        ReleaseSRWLockExclusive(&g_pt_watch_inbox.lock);
+        mem_served_reports_taken(); // after they are taken, before the memory is read
+        for (u32 i = 0; i < n; i++)
+            apply_watch_event(served[i], &last_sec);
+    }
+}
+
 static void drain_pt_watch_inbox_locked() {
     if (!g_pt_watch_inbox.pending)
         return;
@@ -2223,32 +2284,11 @@ static void drain_pt_watch_inbox_locked() {
     }
     InterlockedExchange(&g_pt_watch_inbox.pending, 0);
     ReleaseSRWLockExclusive(&g_pt_watch_inbox.lock);
+    mem_served_reports_taken(); // after they are taken, before the memory is read
 
     SectionUnits* last_sec = nullptr;
-    for (u32 i = 0; i < n; i++) {
-        u64 base = batch[i].base;
-        u64 size = batch[i].size;
-        // A report covers whole watches of a unit's layout (see Watch layouts): a sub-page, a run of them or
-        // the whole page.
-        for (u64 va = ALIGN_DOWN(base, MEM_PAGE_SIZE); va < base + size; va += MEM_PAGE_SIZE) {
-            u64 key = pt_watch_map_get(&g_pt.watched, va);
-            if (!key)
-                continue;
-            Unit* u = unit_of_cached(key, &last_sec);
-            if (!u || u->tile == GPU_NO_TILE || !(u->flags & UNIT_WATCHED) || u->va != va) {
-                watched_take(va); // noted for a unit watched elsewhere since
-                continue;
-            }
-            // The sub-pages of the watch that ended go up (see Watch layouts). The unit stays noted at its
-            // address with none of its watches armed: a report of one that ended before its layout changed
-            // may still come, and must find it.
-            u16 ended = (u16)(subpage_mask_4k(va, base, size) & u->watch_4k);
-            u->armed_4k &= (u16)~ended;
-            u->dirty_4k |= ended;
-            list_unit(u, key);
-            g_pt.counters.watch_faults++;
-        }
-    }
+    for (u32 i = 0; i < n; i++)
+        apply_watch_event(batch[i], &last_sec);
     grow_watch_drain_locked(n * 2 > PT_WATCH_INBOX_MIN ? n * 2 : PT_WATCH_INBOX_MIN);
 }
 
@@ -2325,7 +2365,7 @@ static u64 frame_address(u64 key);
 static void on_written(u64 base, u64 size, MemWriteKind kind) {
     if (!g_pt.live)
         return;
-    if (kind == MEM_WATCH_ENDED) {
+    if (kind == MEM_WATCH_ENDED || kind == MEM_STORE_SERVED) {
         AcquireSRWLockExclusive(&g_pt_watch_inbox.lock);
         if (g_pt_watch_inbox.count == g_pt_watch_inbox.capacity) {
             u32 cap = g_pt_watch_inbox.capacity ? g_pt_watch_inbox.capacity * 2 : 256;
@@ -2336,7 +2376,7 @@ static void on_written(u64 base, u64 size, MemWriteKind kind) {
             g_pt_watch_inbox.items = grown;
             g_pt_watch_inbox.capacity = cap;
         }
-        g_pt_watch_inbox.items[g_pt_watch_inbox.count++] = {base, size};
+        g_pt_watch_inbox.items[g_pt_watch_inbox.count++] = {base, size, kind == MEM_STORE_SERVED};
         InterlockedExchange(&g_pt_watch_inbox.pending, 1);
         ReleaseSRWLockExclusive(&g_pt_watch_inbox.lock);
         return;
@@ -2706,6 +2746,7 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
     s_watched_out.count = 0;
     s_op_masks.count = 0;
     u32 take = 0; // this flush's take point, once a unit is taken
+    bool takes = false; // the batch takes sub-pages
     const bool dev_out = mem_device_writes_outstanding();
     SectionUnits* last_sec = nullptr;
     for (u32 i = 0; i < g_pt.work.count; i++) {
@@ -2744,6 +2785,7 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
         bool need_watch = cpu && u->armed_4k != u->watch_4k;
         u16 want_take = can_take ? (u->write_4k ? u->write_4k : 0xFFFFu) : 0;
         u16 to_take = (u16)(want_take & ~u->taken_4k);
+        takes = takes || to_take;
         u32 op_watch = s_mem_ops.count;
         u32 op_watch_count = 0;
         u32 op_take_first = 0xFFFFFFFFu;
@@ -2789,9 +2831,15 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
         s_candidates.push({u, key, op_unwatch, op_unwatch_count, op_watch, op_watch_count, op_take_first,
                            op_take_count, to_take, u->armed_4k, relaid, fresh, need_watch});
     }
+    g_pt.work.count = 0;
     if (s_mem_ops.count)
         mem_watch_and_take_batch(s_mem_ops.items, s_mem_ops.count, WATCH_CLIENT, s_taken_out.items,
                                  s_watched_out.items);
+    // A store served (see mem_serve_stores) to a sub-page before the batch took it is in title memory only:
+    // its report, which the batch waited for, makes the sub-page go up with this flush like one whose
+    // watch a write ended. Units the reports name are listed again, for the next flush.
+    if (takes)
+        apply_served_stores_locked();
     for (u32 i = 0; i < s_candidates.count; i++) {
         const WorkCandidate& c = s_candidates.items[i];
         Unit* u = c.u;
@@ -2882,7 +2930,6 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
             }
         }
     }
-    g_pt.work.count = 0;
     for (u32 i = 0; i < s_deferred.count; i++)
         list_unit(unit_of(s_deferred.items[i]), s_deferred.items[i]);
     u64 pt1 = (work_ticks || diff_ticks) ? prof_now_qpc() : 0;
@@ -4621,6 +4668,7 @@ void gpu_page_tables_init() {
         g_pt.frames[i].tile = GPU_NO_TILE;
     mem_add_mapping_listener(on_mapping_changed);
     mem_add_write_listener(on_written, WATCH_CLIENT);
+    mem_serve_stores(WATCH_CLIENT);
     mem_set_taken_listener(on_taken);
     mem_set_frames_freed_listener(on_frames_freed);
     mem_set_gpu_protection_listener(on_gpu_protection_changed);

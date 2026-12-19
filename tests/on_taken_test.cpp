@@ -47,6 +47,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "patched_store.h"
 #include "common/log.h"
 #include "common/types.h"
 #include "core/memory.h"
@@ -2459,6 +2460,7 @@ static void run_fine_watches(ID3D12Device* device, ID3D12CommandQueue* queue, u3
     if (!pt)
         return;
     const u64 page_offset = a.offset;
+    gpu_page_tables_test_serve_stores(false); // every store ends its watch: the layouts are what is tested
     read_tile(allocator, list, queue, slot, readback, a, page_offset);
     CHECK(readback_equals(readback, page, PAGE_BYTES));
     CHECK(gpu_page_tables_test_watch_armed((u64)page, PAGE_BYTES)); // one watch while nothing was written
@@ -2551,6 +2553,31 @@ static void run_fine_watches(ID3D12Device* device, ID3D12CommandQueue* queue, u3
     CHECK(watch_faults() == faults + 3);
     CHECK(tile_part_is(readback, 6, page + 6 * PART) && tile_part_is(readback, 7, page + 7 * PART));
     CHECK(tile_parts_holding(readback, gpu) == (u16)~((1u << 6) | (1u << 7)));
+
+    // A patched store: its part goes up with the next flush, and its watch never ended. A plain store to the
+    // part ends the watch, and the part goes up as before.
+    gpu_page_tables_test_serve_stores(true);
+    PatchedStores code = patched_stores_make();
+    CHECK(code.ok);
+    if (code.ok) {
+        gpu_fill_tile(device, allocator, list, queue, slot, a, page_offset, gpu);
+        u64 served = mem_stores_served();
+        code.store32(page + 10 * PART + 64, 0xAAAA0001u);
+        code.store32(page + 10 * PART + 68, 0xAAAA0002u);
+        CHECK(mem_stores_served() == served + 2);
+        CHECK(gpu_page_tables_test_watch_armed((u64)page + 10 * PART, PART));
+        read_tile(allocator, list, queue, slot, readback, a, page_offset);
+        CHECK(tile_part_is(readback, 10, page + 10 * PART));
+        CHECK(tile_parts_holding(readback, gpu) == (u16)~(1u << 10));
+        CHECK(gpu_page_tables_test_watch_armed((u64)page + 10 * PART, PART));
+        gpu_fill_tile(device, allocator, list, queue, slot, a, page_offset, gpu);
+        *(volatile u32*)(page + 10 * PART + 72) = 0xAAAA0003u;
+        CHECK(!gpu_page_tables_test_watch_armed((u64)page + 10 * PART, PART));
+        read_tile(allocator, list, queue, slot, readback, a, page_offset);
+        CHECK(tile_part_is(readback, 10, page + 10 * PART));
+        CHECK(tile_parts_holding(readback, gpu) == (u16)~(1u << 10));
+        CHECK(gpu_page_tables_test_watch_armed((u64)page + 10 * PART, PART));
+    }
     readback->Release();
 }
 
