@@ -226,9 +226,12 @@ static void on_done(void* context, u32 index, WarmStatus status, u32 ms) {
     } else if (status == WARM_FAILED || status == WARM_BAD_SIGNATURE) {
         // The driver returned an error, which is safe to meet in the title's process: it makes the pipeline
         // when it is used, with the root signature its programs need now (a book entry may name the
-        // signature of an earlier generation of a program, before it took an inline sampler). Marked bad,
-        // the title would skip the pipeline for good over what may have been a passing refusal.
+        // signature of an earlier generation of a program, before it took an inline sampler). Recorded as a
+        // refusal, never as a failure: later warm-ups skip it for this driver/generation, while the title's
+        // process still makes it (warm_log_is_bad stays false for it).
         c.bad++;
+        if (!warm_log_append(id, WARM_OUTCOME_REFUSED))
+            LOG_W("gpu", "pipeline warm-up: could not record refusal of %016llx", (unsigned long long)id);
         LOG_W("gpu",
               "pipeline warm-up: %s pipeline of programs %016llx %016llx not made (%s); the title's process "
               "makes it when it is used",
@@ -1012,7 +1015,6 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
     w.shader_slots = recorded_recipes;
     if (w.shader_slots)
         w.shaders = (WarmShader*)calloc(w.shader_slots, sizeof(WarmShader));
-    warm_set_sort(&done);
     u32* order = (u32*)malloc(
         ((usize)(recorded_dispatched > recorded_recipes ? recorded_dispatched : recorded_recipes) + 1) *
         sizeof(u32));

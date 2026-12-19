@@ -77,7 +77,9 @@ Before startup, sludgemu prepares previously drawn graphics pipelines and
 dispatched compute pipelines. Compute pipelines that were only created
 do not delay startup. **Translating shaders** rebuilds shaders
 from cached title code. **Preparing shaders** compiles pipelines to populate
-the driver's cache. Use `--no-warm-pipelines` to skip preparation at startup
+the driver's cache. If the driver rejects a recorded pipeline during preparation,
+later launches with the same driver and shader generation leave it to the title
+to create on demand. Use `--no-warm-pipelines` to skip preparation at startup
 and compile on demand instead.
 
 ## Output locations

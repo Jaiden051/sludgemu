@@ -12,7 +12,8 @@
 // Compute pipelines dispatched before come first and are never cut short, nor is translating their programs.
 // Graphics pipelines get three minutes from there on (their programs too), the rest waiting for the next
 // run. Compute pipelines that were only created wait for their first dispatch. Helper crashes, hangs
-// and runaway compiles are isolated; a normal driver refusal leaves the title free to try on demand.
+// and runaway compiles are isolated; a normal driver refusal is recorded as such, so later warm-ups skip
+// it for that driver while the title's process stays free to make it on demand.
 //
 // Progress shows in a small window of ours ("<title> - translating shaders 12/80", then "<title> -
 // preparing shaders 123/890"), from a second into the warm-up on (quick ones show nothing); closing it
