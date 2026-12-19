@@ -770,6 +770,21 @@ static void sync_stripe_run_locked(const VaRun& p, u64 va_lo, const RangeSlot*& 
             cur_hi = va + HOST_PAGE;
             continue;
         }
+        // A protection change costs a TLB flush per call, not per page: where the run so far ends in this
+        // same 64 KiB page and every host page between already wants the level this one gets, one call
+        // covers both (the pages between are set to what they are). A unit watched part by part has its
+        // written parts armed again that way with one call.
+        if (cur_range == s && cur_level == level && counts && va > cur_hi &&
+            (va & ~(u64)(MEM_PAGE_SIZE - 1)) == ((cur_hi - 1) & ~(u64)(MEM_PAGE_SIZE - 1)) &&
+            (va & ~(u64)(MEM_PAGE_SIZE - 1)) == (p.start & ~(u64)(MEM_PAGE_SIZE - 1))) {
+            bool same = true;
+            for (u64 gap = cur_hi; same && gap < va; gap += HOST_PAGE)
+                same = level_of(counts[((s64)gap - (s64)p.start) / (s64)HOST_PAGE]) == level;
+            if (same) {
+                cur_hi = va + HOST_PAGE;
+                continue;
+            }
+        }
         if (cur_range)
             protect_va(cur_range, cur_lo, cur_hi, cur_level);
         cur_range = s;
