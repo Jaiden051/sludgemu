@@ -2443,7 +2443,8 @@ static bool fine_layout(const u8* page) {
 
 // A new tile's page is watched coarse until the CPU writes it, then fine: a CPU write to one part sends that
 // part alone up and arms its watch alone again; two parts written go up together; a page with many parts
-// written goes coarse (whole uploads, one watch) for PT_FINE_COARSE_ARMS arms, then fine again.
+// written goes coarse (whole uploads, one watch) until a relearn lays it out fine again; neighbouring parts
+// written together share a watch.
 static void run_fine_watches(ID3D12Device* device, ID3D12CommandQueue* queue, u32 slot,
                              ID3D12CommandAllocator* allocator, ID3D12GraphicsCommandList* list) {
     ID3D12Resource* readback = make_readback(device, PAGE_BYTES, 0xCD);
@@ -2503,22 +2504,23 @@ static void run_fine_watches(ID3D12Device* device, ID3D12CommandQueue* queue, u3
     CHECK(tile_parts_holding(readback, gpu) == 0x00FFu);
     CHECK(gpu_page_tables_test_watch_armed((u64)page, PAGE_BYTES));
     CHECK(!gpu_page_tables_test_watch_armed((u64)page + 3 * PART, PART));
-    // That was the first coarse arm; each write re-arms it once more.
-    for (u32 arm = 1; arm < PT_FINE_COARSE_ARMS; arm++) {
+    // Each write re-arms the one watch and sends the whole page up. One flush in PT_WATCH_RELEARN that finds a
+    // joined layout written lays it out fine again (counted over all pages, so which write does it is not
+    // this page's alone to say).
+    u32 writes = 0;
+    bool relearned = false;
+    while (writes < PT_WATCH_RELEARN && !relearned) {
+        writes++;
         gpu_fill(device, allocator, list, queue, slot, a, page_offset, 3 * PART, gpu, PART);
-        *(volatile u32*)(page + 2 * PART + 64) = 0x22220000u + arm;
+        *(volatile u32*)(page + 2 * PART + 64) = 0x22220000u + writes;
         read_tile(allocator, list, queue, slot, readback, a, page_offset);
-        CHECK(tile_dword(readback, 2 * PART + 64) == 0x22220000u + arm);
+        CHECK(tile_dword(readback, 2 * PART + 64) == 0x22220000u + writes);
         CHECK(tile_part_is(readback, 3, page + 3 * PART)); // the whole page went up
-        CHECK(gpu_page_tables_test_watch_armed((u64)page, PAGE_BYTES));
+        relearned = fine_layout(page);
+        CHECK(relearned || gpu_page_tables_test_watch_armed((u64)page, PAGE_BYTES));
     }
-    CHECK(watch_faults() == faults + PT_FINE_MANY_PARTS + PT_FINE_COARSE_ARMS - 1);
-    // Its count of coarse arms done, the next arm is fine again.
-    gpu_fill_tile(device, allocator, list, queue, slot, a, page_offset, gpu);
-    *(volatile u32*)(page + 2 * PART + 64) = 0x2222FFFFu;
-    read_tile(allocator, list, queue, slot, readback, a, page_offset);
-    CHECK(tile_dword(readback, 2 * PART + 64) == 0x2222FFFFu);
-    CHECK(fine_layout(page));
+    CHECK(relearned);
+    CHECK(watch_faults() == faults + PT_FINE_MANY_PARTS + writes);
     // That write ended the coarse watch, so the whole page went up: the tile gets the GPU's bytes again.
     gpu_fill_tile(device, allocator, list, queue, slot, a, page_offset, gpu);
     faults = watch_faults();
@@ -2528,6 +2530,27 @@ static void run_fine_watches(ID3D12Device* device, ID3D12CommandQueue* queue, u3
     CHECK(tile_part_is(readback, 14, page + 14 * PART));
     CHECK((tile_parts_holding(readback, gpu) & (1u << 14)) == 0);
     CHECK(tile_parts_holding(readback, gpu) == (u16)~(1u << 14));
+
+    // Neighbouring parts written in one interval share a watch from then on: the next write to either costs
+    // one fault and sends both up, and the parts around them keep their own watches.
+    gpu_fill_tile(device, allocator, list, queue, slot, a, page_offset, gpu);
+    faults = watch_faults();
+    *(volatile u32*)(page + 6 * PART + 64) = 0x66660001u;
+    *(volatile u32*)(page + 7 * PART + 64) = 0x77770001u;
+    read_tile(allocator, list, queue, slot, readback, a, page_offset);
+    CHECK(watch_faults() == faults + 2);
+    CHECK(tile_parts_holding(readback, gpu) == (u16)~((1u << 6) | (1u << 7)));
+    CHECK(gpu_page_tables_test_watch_armed((u64)page + 6 * PART, 2 * PART));
+    CHECK(!gpu_page_tables_test_watch_armed((u64)page + 6 * PART, PART));
+    CHECK(gpu_page_tables_test_watch_armed((u64)page + 5 * PART, PART));
+    CHECK(gpu_page_tables_test_watch_armed((u64)page + 8 * PART, PART));
+    gpu_fill_tile(device, allocator, list, queue, slot, a, page_offset, gpu);
+    *(volatile u32*)(page + 6 * PART + 68) = 0x66660002u;
+    *(volatile u32*)(page + 7 * PART + 68) = 0x77770002u;
+    read_tile(allocator, list, queue, slot, readback, a, page_offset);
+    CHECK(watch_faults() == faults + 3);
+    CHECK(tile_part_is(readback, 6, page + 6 * PART) && tile_part_is(readback, 7, page + 7 * PART));
+    CHECK(tile_parts_holding(readback, gpu) == (u16)~((1u << 6) | (1u << 7)));
     readback->Release();
 }
 

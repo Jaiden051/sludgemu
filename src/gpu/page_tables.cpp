@@ -59,9 +59,9 @@ enum UnitFlags {
     UNIT_ROUTE_MASK = 7u << 10,
     UNIT_HOST_CURRENT = 1u << 13, // confirmed by copyback or a device overwrite since the last take
     UNIT_HOST_READY = 1u << 14,   // MEM_RANGE_SECTION page confirmed committed at SectionUnits::host_base
-    UNIT_WATCH_FINE = 1u << 15,   // its watches are laid out fine, a watch per sub-page (see Watch layouts)
-    UNIT_COARSE_SHIFT = 16,       // arms of its watches left in the coarse layout before fine is tried again
-    UNIT_COARSE_MASK = 0x3Fu << 16,
+    UNIT_SPLITS_SHIFT = 14,       // where its watches are cut (see Watch layouts): bit i of the splits at 14 + i
+    UNIT_SPLITS_MASK = 0xFFFEu << 14,
+    UNIT_WATCH_NEW = 1u << 30,    // watched coarse since its tile was made: no CPU write found yet
 };
 
 enum PtRouteReason : u32 {
@@ -97,24 +97,25 @@ struct Unit {
 };
 static_assert(GPU_EAGER_SLOTS < (1u << 11), "Unit::eager holds a slot + 1");
 static_assert(sizeof(Unit) == 48, "a Unit per 64 KiB of graphics memory: kept small");
-static_assert(PT_FINE_COARSE_ARMS <= (UNIT_COARSE_MASK >> UNIT_COARSE_SHIFT), "coarse arms fit the flags");
 
-static u32 coarse_arms(const Unit* u) {
-    return (u->flags & UNIT_COARSE_MASK) >> UNIT_COARSE_SHIFT;
+static u16 watch_splits(const Unit* u) {
+    return (u16)((u->flags & UNIT_SPLITS_MASK) >> UNIT_SPLITS_SHIFT);
 }
 
-static void set_coarse_arms(Unit* u, u32 arms) {
-    u->flags = (u->flags & ~UNIT_COARSE_MASK) | (arms << UNIT_COARSE_SHIFT);
+static void set_watch_splits(Unit* u, u16 splits) {
+    u->flags = (u->flags & ~UNIT_SPLITS_MASK) | ((u32)(splits & PT_WATCH_FINE) << UNIT_SPLITS_SHIFT);
 }
 
 // Watch layouts: a unit's watches cover its reach (see Reach), and say which sub-pages the CPU wrote: a
 // write ends the watch over it, and the flush uploads (or eager units merge) the sub-pages of the watches
-// that ended, dirty_4k, and arms those again. Laid out fine, a watch per sub-page, that is exactly what
-// the CPU wrote. Laid out coarse, a watch per run of the reach (one of the page for a whole reach), it is
-// cheaper to hold: a new tile's unit starts coarse and goes fine once the CPU writes it. A title rewriting
-// most of a page would fault once per sub-page when fine; a flush that finds PT_FINE_MANY_PARTS or more of
-// a unit's sub-pages dirty lays its watches out coarse for the next PT_FINE_COARSE_ARMS writes, then fine
-// again (the count is of arms that follow a write, in the flags).
+// that ended, dirty_4k, and arms those again. A watch per sub-page (fine) is exactly what the CPU wrote, but
+// costs a fault and a protection change per sub-page written; a watch per run of the reach (coarse) costs
+// one, and sends the whole run. So the layout follows the writes: a new tile's unit starts coarse and goes
+// fine at the first CPU write a flush finds; from then on sub-pages found written together share a watch
+// (a title updating a few neighbouring sub-pages every frame faults once for them), and a unit found with
+// PT_FINE_MANY_PARTS sub-pages written goes coarse. Joined watches report all their sub-pages whichever was
+// written, so joins only ever grow by themselves: one in PT_WATCH_RELEARN flushes that find a joined layout
+// written starts it over from fine.
 // A new layout's watches are armed in the same batch that ends the old layout's (mem_watch_and_take_batch),
 // so no write goes unseen between. UNIT_DIRTY sends the whole reach instead, for the causes that don't say
 // which sub-pages changed: a watch armed where none was (what the CPU wrote meanwhile is unknown), device
@@ -369,6 +370,7 @@ static struct {
     // Take points (see above): take_points[serial % TAKE_POINTS] for the last ones, 0 is none.
     GpuRetirePoint take_points[TAKE_POINTS];
     u32 take_serial;
+    u32 joined_flushes; // flushes that found a joined watch layout written (see Watch layouts)
     Counters counters; // so far
     Counters reported; // as of the last report
     u64 report_ms;
@@ -762,7 +764,7 @@ static void free_unit_tile(Unit* u) {
     u->watch_4k = 0;
     u->armed_4k = 0;
     u->dirty_4k = 0;
-    u->flags &= ~(UNIT_WATCH_FINE | UNIT_COARSE_MASK);
+    u->flags &= ~(UNIT_SPLITS_MASK | UNIT_WATCH_NEW);
     if (u->tile == GPU_NO_TILE)
         return;
     // A tile handed to another unit must not stay mapped where this one was: those pages would show the
@@ -1035,7 +1037,8 @@ static bool resolve_page(u32 index, u32 page, bool writable, u32 route_reason = 
         u->fill_4k = 0;
         u->watch_4k = 0;
         u->armed_4k = 0;
-        set_coarse_arms(u, 1); // watched coarse until the CPU writes it (see Watch layouts)
+        set_watch_splits(u, PT_WATCH_COARSE); // until the CPU writes it (see Watch layouts)
+        u->flags |= UNIT_WATCH_NEW;
         g_pt.tile_reach_4k[u->tile] = u->reach_4k;
         _WriteBarrier(); // before any entry names the tile
         list_unit(u, key);
@@ -2650,8 +2653,8 @@ static void push_mem_op(const MemWatchTakeOp& op, u16 mask) {
 static void end_armed_watches(Unit* u) {
     MemWatchTakeOp ops[16];
     u32 n = 0;
-    bool fine = (u->flags & UNIT_WATCH_FINE) != 0;
-    for (u32 at = 0, start, count; pt_watch_next(u->watch_4k, fine, &at, &start, &count);) {
+    u16 splits = watch_splits(u);
+    for (u32 at = 0, start, count; pt_watch_next(u->watch_4k, splits, &at, &start, &count);) {
         u16 bits = pt_mask_run_bits(start, count);
         if ((u->armed_4k & bits) == bits)
             ops[n++] = {(const void*)(u->va + (u64)start * 4096), (u64)count * 4096, false, false, true};
@@ -2661,32 +2664,35 @@ static void end_armed_watches(Unit* u) {
     u->armed_4k = 0;
 }
 
-// Lays the unit's watches out for its reach as it is now, fine or coarse (see Watch layouts). The old
+// Lays the unit's watches out for its reach as it is now and for what was written (see Watch layouts). The old
 // layout's armed watches the new one doesn't have end in this flush's batch, before it arms the new ones.
 // Returns the sub-pages whose watch ends so (armed again by the batch, with nothing unseen between). Page
 // tables lock held.
 static u16 lay_out_watches(Unit* u) {
-    bool was_fine = (u->flags & UNIT_WATCH_FINE) != 0;
-    u32 arms = coarse_arms(u);
-    if (was_fine && pt_mask_parts(u->dirty_4k) >= PT_FINE_MANY_PARTS)
-        set_coarse_arms(u, PT_FINE_COARSE_ARMS); // rewritten wholesale: one fault per sub-page is too many
-    else if (!was_fine && arms && u->dirty_4k)
-        set_coarse_arms(u, arms - 1); // a coarse watch a write ended: one of its coarse arms is done
-    bool fine = coarse_arms(u) == 0;
+    u16 old_splits = watch_splits(u), splits = old_splits;
+    if (u->dirty_4k) {
+        if (u->flags & UNIT_WATCH_NEW) {
+            splits = PT_WATCH_FINE; // written at last: which sub-pages, the watches say from now on
+            u->flags &= ~UNIT_WATCH_NEW;
+        } else {
+            bool relearn = old_splits != PT_WATCH_FINE && ++g_pt.joined_flushes % PT_WATCH_RELEARN == 0;
+            splits = pt_watch_learn(old_splits, u->dirty_4k, relearn);
+        }
+    }
     u16 layout = u->reach_4k;
-    if (u->watch_4k == layout && was_fine == fine)
+    if (u->watch_4k == layout && splits == old_splits)
         return 0;
     u16 ended = 0;
-    for (u32 at = 0, start, count; pt_watch_next(u->watch_4k, was_fine, &at, &start, &count);) {
+    for (u32 at = 0, start, count; pt_watch_next(u->watch_4k, old_splits, &at, &start, &count);) {
         u16 bits = pt_mask_run_bits(start, count);
-        if ((u->armed_4k & bits) != bits || pt_watch_in_layout(layout, fine, start, count))
+        if ((u->armed_4k & bits) != bits || pt_watch_in_layout(layout, splits, start, count))
             continue; // not armed (its end was reported), or a watch of the new layout as well
         push_mem_op({(const void*)(u->va + (u64)start * 4096), (u64)count * 4096, false, false, true}, bits);
         ended |= bits;
     }
     u->armed_4k &= (u16)~ended;
     u->watch_4k = layout;
-    u->flags = fine ? (u->flags | UNIT_WATCH_FINE) : (u->flags & ~UNIT_WATCH_FINE);
+    set_watch_splits(u, splits);
     return ended;
 }
 
@@ -2734,7 +2740,7 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
         u32 op_unwatch = s_mem_ops.count;
         u16 relaid = cpu ? lay_out_watches(u) : 0;
         u32 op_unwatch_count = s_mem_ops.count - op_unwatch;
-        bool fine = (u->flags & UNIT_WATCH_FINE) != 0;
+        u16 splits = watch_splits(u);
         bool need_watch = cpu && u->armed_4k != u->watch_4k;
         u16 want_take = can_take ? (u->write_4k ? u->write_4k : 0xFFFFu) : 0;
         u16 to_take = (u16)(want_take & ~u->taken_4k);
@@ -2742,7 +2748,7 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
         u32 op_watch_count = 0;
         u32 op_take_first = 0xFFFFFFFFu;
         u32 op_take_count = 0;
-        if (to_take == 0xFFFFu && u->watch_4k == 0xFFFFu && !fine) {
+        if (to_take == 0xFFFFu && u->watch_4k == 0xFFFFu && splits == PT_WATCH_COARSE) {
             // Full 64 KiB take of a page watched whole: one combined watch+take op.
             op_watch_count = 1;
             op_take_first = op_watch;
@@ -2753,7 +2759,7 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
                 // Taking, every watch is named: arming one armed already does nothing, and the batch tells
                 // whether an unreported CPU write ended it. Otherwise the watches a write ended (or that
                 // were never armed) are armed again.
-                for (u32 at = 0, start, count; pt_watch_next(u->watch_4k, fine, &at, &start, &count);) {
+                for (u32 at = 0, start, count; pt_watch_next(u->watch_4k, splits, &at, &start, &count);) {
                     u16 bits = pt_mask_run_bits(start, count);
                     if (!to_take && (u->armed_4k & bits) == bits)
                         continue;

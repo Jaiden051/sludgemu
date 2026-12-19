@@ -122,33 +122,61 @@ static void test_mask_runs() {
         const Case& k = cases[c];
         u32 n = 0;
         u16 rebuilt = 0;
-        for (u32 w = 0, s, len; pt_watch_next(k.mask, false, &w, &s, &len); n++) {
+        for (u32 w = 0, s, len; pt_watch_next(k.mask, PT_WATCH_COARSE, &w, &s, &len); n++) {
             CHECK(s == k.start[n] && len == k.count[n]);
-            CHECK(pt_watch_in_layout(k.mask, false, s, len));
-            CHECK(pt_watch_in_layout(k.mask, true, s, len) == (len == 1));
+            CHECK(pt_watch_in_layout(k.mask, PT_WATCH_COARSE, s, len));
+            CHECK(pt_watch_in_layout(k.mask, PT_WATCH_FINE, s, len) == (len == 1));
             rebuilt |= pt_mask_run_bits(s, len);
         }
         CHECK(n == k.runs && rebuilt == k.mask);
         n = 0;
         rebuilt = 0;
         u32 last = 0;
-        for (u32 w = 0, s, len; pt_watch_next(k.mask, true, &w, &s, &len); n++) {
+        for (u32 w = 0, s, len; pt_watch_next(k.mask, PT_WATCH_FINE, &w, &s, &len); n++) {
             CHECK(len == 1 && (n == 0 || s > last));
-            CHECK(pt_watch_in_layout(k.mask, true, s, 1));
+            CHECK(pt_watch_in_layout(k.mask, PT_WATCH_FINE, s, 1));
             last = s;
             rebuilt |= (u16)(1u << s);
         }
         CHECK(n == pt_mask_parts(k.mask) && rebuilt == k.mask);
     }
     // A run is a coarse watch only when nothing of the layout adjoins it.
-    CHECK(pt_watch_in_layout(0x00F0u, false, 4, 4));
-    CHECK(!pt_watch_in_layout(0x00F0u, false, 4, 3)); // the run goes on
-    CHECK(!pt_watch_in_layout(0x01F0u, false, 4, 4));
-    CHECK(!pt_watch_in_layout(0x00F8u, false, 4, 4));
-    CHECK(!pt_watch_in_layout(0x00F0u, false, 3, 4)); // not all in the layout
-    CHECK(pt_watch_in_layout(0xFFFFu, false, 0, 16) && !pt_watch_in_layout(0xFFFFu, true, 0, 16));
-    CHECK(pt_watch_in_layout(0x00F0u, true, 5, 1) && !pt_watch_in_layout(0x00F0u, true, 3, 1));
-    CHECK(pt_watch_in_layout(0x0010u, false, 4, 1) && pt_watch_in_layout(0x0010u, true, 4, 1)); // both
+    CHECK(pt_watch_in_layout(0x00F0u, PT_WATCH_COARSE, 4, 4));
+    CHECK(!pt_watch_in_layout(0x00F0u, PT_WATCH_COARSE, 4, 3)); // the run goes on
+    CHECK(!pt_watch_in_layout(0x01F0u, PT_WATCH_COARSE, 4, 4));
+    CHECK(!pt_watch_in_layout(0x00F8u, PT_WATCH_COARSE, 4, 4));
+    CHECK(!pt_watch_in_layout(0x00F0u, PT_WATCH_COARSE, 3, 4)); // not all in the layout
+    CHECK(pt_watch_in_layout(0xFFFFu, PT_WATCH_COARSE, 0, 16) && !pt_watch_in_layout(0xFFFFu, PT_WATCH_FINE, 0, 16));
+    CHECK(pt_watch_in_layout(0x00F0u, PT_WATCH_FINE, 5, 1) && !pt_watch_in_layout(0x00F0u, PT_WATCH_FINE, 3, 1));
+    CHECK(pt_watch_in_layout(0x0010u, PT_WATCH_COARSE, 4, 1) && pt_watch_in_layout(0x0010u, PT_WATCH_FINE, 4, 1));
+
+    // Splits cut a run's watches: 0x00F0 cut before sub-pages 5 and 7 is watched as 4, 5..6 and 7.
+    {
+        const u16 splits = (1u << 5) | (1u << 7);
+        static const u32 starts[] = {4, 5, 7}, counts[] = {1, 2, 1};
+        u32 n = 0;
+        for (u32 w = 0, s, len; pt_watch_next(0x00F0u, splits, &w, &s, &len); n++) {
+            CHECK(n < 3 && s == starts[n] && len == counts[n]);
+            CHECK(pt_watch_in_layout(0x00F0u, splits, s, len));
+        }
+        CHECK(n == 3);
+        CHECK(!pt_watch_in_layout(0x00F0u, splits, 5, 1));  // its watch goes on to 6
+        CHECK(!pt_watch_in_layout(0x00F0u, splits, 4, 2));  // a cut inside
+        CHECK(!pt_watch_in_layout(0x00F0u, splits, 5, 3));
+        CHECK(pt_watch_in_layout(0x00F0u, (u16)(1u << 4), 4, 4)); // a cut at a run's start changes nothing
+        CHECK(pt_watch_in_layout(0x00F1u, splits, 0, 1)); // cuts where the layout has no sub-page don't either
+    }
+
+    // Learning: sub-pages written together join; many at once go coarse; a relearn starts from fine.
+    CHECK(pt_watch_learn(PT_WATCH_FINE, 0x0030u, false) == (u16)(PT_WATCH_FINE & ~(1u << 5)));
+    CHECK(pt_watch_learn(PT_WATCH_FINE, 0x0010u, false) == PT_WATCH_FINE);  // one alone joins nothing
+    CHECK(pt_watch_learn(PT_WATCH_FINE, 0x0050u, false) == PT_WATCH_FINE);  // nor two apart
+    CHECK(pt_watch_learn(PT_WATCH_FINE, 0x0070u, false) == (u16)(PT_WATCH_FINE & ~((1u << 5) | (1u << 6))));
+    CHECK(pt_watch_learn((u16)(PT_WATCH_FINE & ~(1u << 5)), 0x0300u, false) ==
+          (u16)(PT_WATCH_FINE & ~((1u << 5) | (1u << 9)))); // joins made before stay
+    CHECK(pt_watch_learn(PT_WATCH_FINE, 0x00FFu, false) == PT_WATCH_COARSE);
+    CHECK(pt_watch_learn(PT_WATCH_COARSE, 0x0030u, true) == PT_WATCH_FINE);
+    CHECK(pt_watch_learn(PT_WATCH_COARSE, 0x0030u, false) == PT_WATCH_COARSE);
     CHECK(!pt_mask_next_run(0x0F0Fu, &at, &start, &count) && at == 16);
     CHECK(pt_mask_run_bits(0, 16) == 0xFFFFu && pt_mask_run_bits(3, 2) == 0x0018u);
 }

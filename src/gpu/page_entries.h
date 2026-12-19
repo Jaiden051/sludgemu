@@ -336,33 +336,50 @@ inline u32 pt_mask_parts(u16 mask) {
     return (v + (v >> 8)) & 0x1Fu;
 }
 
-// Write watches laid out over a mask of sub-pages: coarse, a watch per run of the mask; fine, a watch per
-// sub-page. A unit found with PT_FINE_MANY_PARTS sub-pages written at once is watched coarse for its next
-// PT_FINE_COARSE_ARMS arms (see Watch layouts in gpu/page_tables.cpp).
-#define PT_FINE_MANY_PARTS  8
-#define PT_FINE_COARSE_ARMS 32
+// Write watches laid out over a mask of sub-pages: a watch per run of the mask, cut where `splits` says so
+// (bit i, 1..15: a watch starts at sub-page i even where sub-page i - 1 is in the mask too). PT_WATCH_COARSE
+// cuts nowhere, a watch per run; PT_WATCH_FINE everywhere, a watch per sub-page. A unit found with
+// PT_FINE_MANY_PARTS sub-pages written at once is watched coarse, and one in PT_WATCH_RELEARN flushes that
+// find a joined layout written starts over from fine (see Watch layouts in gpu/page_tables.cpp).
+#define PT_FINE_MANY_PARTS 8
+#define PT_WATCH_RELEARN   32
+#define PT_WATCH_COARSE    ((u16)0)
+#define PT_WATCH_FINE      ((u16)0xFFFEu)
 
-// The next watch at or after sub-page `*at` as a run (`*count` 1 when fine), as pt_mask_next_run.
-inline bool pt_watch_next(u16 layout, bool fine, u32* at, u32* start, u32* count) {
+// The next watch at or after sub-page `*at` as a run, as pt_mask_next_run.
+inline bool pt_watch_next(u16 layout, u16 splits, u32* at, u32* start, u32* count) {
     if (!pt_mask_next_run(layout, at, start, count))
         return false;
-    if (fine) {
-        *at = *start + 1;
-        *count = 1;
+    for (u32 i = *start + 1; i < *start + *count; i++) {
+        if (splits & (1u << i)) {
+            *count = i - *start;
+            *at = i;
+            break;
+        }
     }
     return true;
 }
 
 // Whether the run of `count` sub-pages from `start` is one watch of a layout (see pt_watch_next).
-inline bool pt_watch_in_layout(u16 layout, bool fine, u32 start, u32 count) {
+inline bool pt_watch_in_layout(u16 layout, u16 splits, u32 start, u32 count) {
     u16 bits = pt_mask_run_bits(start, count);
-    if ((layout & bits) != bits)
+    if ((layout & bits) != bits || (splits & bits & ~(1u << start)))
         return false;
-    if (fine)
-        return count == 1;
-    bool before = start > 0 && (layout & (1u << (start - 1)));
-    bool after = start + count < 16 && (layout & (1u << (start + count)));
+    bool before = start > 0 && (layout & (1u << (start - 1))) && !(splits & (1u << start));
+    bool after = start + count < 16 && (layout & (1u << (start + count))) && !(splits & (1u << (start + count)));
     return !before && !after;
+}
+
+// The splits a layout goes on with once a flush found `dirty` written (the sub-pages of the watches that
+// ended): sub-pages written together share a watch from then on, so the next such write costs one fault,
+// not one each. `relearn` starts over from fine instead, so a layout joined for a pattern of writes that
+// has passed doesn't keep sending sub-pages nothing wrote.
+inline u16 pt_watch_learn(u16 splits, u16 dirty, bool relearn) {
+    if (relearn)
+        return PT_WATCH_FINE;
+    if (pt_mask_parts(dirty) >= PT_FINE_MANY_PARTS)
+        return PT_WATCH_COARSE; // rewritten wholesale
+    return (u16)(splits & ~(dirty & (dirty << 1)));
 }
 
 // Stack-local per-pass pin batch for descriptor mirroring: defers and coalesces view_refs unpins,
