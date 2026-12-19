@@ -33,8 +33,10 @@ bool fetch(HINTERNET connection, const wchar_t* header, const std::wstring& rout
         DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         if (!req || !WinHttpSetOption(req.get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirects, sizeof(redirects)) ||
             !WinHttpSendRequest(req.get(), header, (DWORD)-1, nullptr, 0, 0, 0) ||
-            !WinHttpReceiveResponse(req.get(), nullptr))
+            !WinHttpReceiveResponse(req.get(), nullptr)) {
+            LOG_W("xgr", "OpenXBL connection failed (WinHTTP %lu)", GetLastError());
             return false;
+        }
         DWORD status = 0, size = sizeof(status);
         if (!WinHttpQueryHeaders(req.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                  nullptr, &status, &size, nullptr) || status != 200) {
@@ -53,21 +55,12 @@ bool fetch(HINTERNET connection, const wchar_t* header, const std::wstring& rout
             body.append(chunk, bytes);
         }
         Json data = Json::parse(body, nullptr, false);
-        if (!data.is_object() || !data["achievements"].is_array() || data["achievements"].empty())
+        std::string token;
+        if (!openxbl_page(data, rows, token))
             return false;
-        for (auto& row : data["achievements"])
-            rows.push_back(std::move(row));
-        auto& paging = data["pagingInfo"];
-        if (paging.is_null())
+        if (token.empty())
             return true;
-        if (!paging.is_object())
-            return false;
-        auto& token = paging["continuationToken"];
-        if (token.is_null() || token == "")
-            return !paging.contains("totalRecords") || paging["totalRecords"].is_null() || paging["totalRecords"] == rows.size();
-        if (!token.is_string() || token.get_ref<const std::string&>().size() > 2048)
-            return false;
-        auto next = route + L"?continuationToken=" + encode(token.get_ref<const std::string&>());
+        auto next = route + L"?continuationToken=" + encode(token);
         if (next == url)
             return false;
         url = std::move(next);
@@ -78,6 +71,10 @@ bool fetch(HINTERNET connection, const wchar_t* header, const std::wstring& rout
 bool download(u32 title_id, const wchar_t* header, Json& catalog) {
     Handle session(WinHttpOpen(L"SludgeMu", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0), WinHttpCloseHandle);
     if (!session || !WinHttpSetTimeouts(session.get(), 3000, 3000, 3000, 5000))
+        return false;
+    // WinHTTP defaults can omit TLS 1.3 even when Schannel supports it.
+    DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+    if (!WinHttpSetOption(session.get(), WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof(protocols)))
         return false;
     Handle connection(WinHttpConnect(session.get(), L"api.xbl.io", INTERNET_DEFAULT_HTTPS_PORT, 0), WinHttpCloseHandle);
     if (!connection)

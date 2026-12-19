@@ -113,6 +113,19 @@ int main() {
     Json metadata = Json::parse(R"([
         {"id":"1","rarity":{"currentCategory":"Common","currentPercentage":75.2}},
         {"id":"2","rarity":{"currentCategory":"Rare","currentPercentage":1.25}}])");
+    Json page = {{"code", 200}, {"content", {{"achievements", Json::array({rows[0]})},
+                 {"pagingInfo", {{"continuationToken", "page2"}, {"totalRecords", 2}}}}}};
+    std::string token;
+    Json pages = Json::array();
+    CHECK(openxbl_page(page, pages, token) && token == "page2");
+    page["content"]["achievements"] = Json::array({rows[1]});
+    page["content"]["pagingInfo"]["continuationToken"] = nullptr;
+    CHECK(openxbl_page(page, pages, token) && token.empty() && pages == rows);
+    page["content"]["achievements"] = Json::array({rows[1]});
+    Json incomplete = Json::array();
+    CHECK(!openxbl_page(page, incomplete, token) && incomplete.empty());
+    page["content"] = nullptr;
+    CHECK(!openxbl_page(page, incomplete, token));
     Json imported;
     CHECK(openxbl_catalog(42, rows, metadata, imported));
     CHECK(!imported["achievements"][0].contains("progressState"));

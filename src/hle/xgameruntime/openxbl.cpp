@@ -56,6 +56,32 @@ bool matches_title(const Json& row, u32 title_id) {
 }
 } // namespace
 
+bool openxbl_page(Json& response, Json& rows, std::string& next) {
+    // OpenXBL wraps the Xbox response in content. Both the rows and pagingInfo live there.
+    Json& data = response.contains("content") ? response["content"] : response;
+    if (!data.is_object() || !data["achievements"].is_array() || data["achievements"].empty())
+        return false;
+    auto& page = data["achievements"];
+    auto& paging = data["pagingInfo"];
+    next.clear();
+    if (!paging.is_null()) {
+        if (!paging.is_object())
+            return false;
+        auto& token = paging["continuationToken"];
+        if (!token.is_null()) {
+            if (!text(token, 2048))
+                return false;
+            next = token.get<std::string>();
+        }
+        auto& total = paging["totalRecords"];
+        if (next.empty() && !total.is_null() && total != rows.size() + page.size())
+            return false;
+    }
+    for (auto& row : page)
+        rows.push_back(std::move(row));
+    return true;
+}
+
 bool openxbl_catalog(u32 title_id, const Json& definitions, const Json& title_metadata, Json& catalog) {
     if (!title_id || !definitions.is_array() || definitions.empty() || !title_metadata.is_array())
         return false;
