@@ -31,6 +31,31 @@ game; other keyboard input still goes to the game.
 
 Super Resolution does not generate frames. There is no generated FPS counter.
 
+## Local achievements
+
+Open **Home → Achievements** to view progress or select **Preview notification**. The preview
+doesn't change progress. Unlock notifications work with the HUD and settings closed.
+
+Supported games report achievement IDs and percentages through the GDK HTTP client. Progress
+is local to this PC and title, not synced to Xbox. Server-evaluated events aren't supported.
+Without a catalog, direct updates appear by ID. Games that check a catalog before reporting
+progress need matching definitions.
+
+To supply names and scores, put `definitions.json` in
+`%LOCALAPPDATA%\sludgemu\<title ID>\achievements\` before launch. Use the game's actual
+IDs and lowercase service configuration ID. Example format:
+
+```json
+{
+  "serviceConfigId": "12345678-1234-1234-1234-123456789abc",
+  "achievements": [
+    {"id": "1", "name": "First steps", "description": "Finish the tutorial", "score": 10, "secret": false}
+  ]
+}
+```
+
+The emulator maintains `progress.json` separately in that folder.
+
 ## Saved preferences
 
 Settings are saved in `%LOCALAPPDATA%\sludgemu\settings.ini`, shared across titles.

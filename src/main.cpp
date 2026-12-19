@@ -37,6 +37,7 @@
 #include "common/str.h"
 #include "core/store_patch.h"
 #include "core/console_profile.h"
+#include "hle/xgameruntime/achievements.h"
 #include "core/cpu_compat.h"
 #include "core/title.h"
 #include "gpu/console_layout.h"
@@ -351,6 +352,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     str_to_narrow(narrow, sizeof(narrow), title.display_name);
     LOG_I("main", "title: %s (title id %s)", narrow, title.title_id[0] ? title.title_id : "unknown");
 
+    wchar_t achievement_dir[MAX_PATH];
+    if (title.title_id[0] && (!title_data_dir(L"achievements", achievement_dir, ARRAY_COUNT(achievement_dir)) ||
+                             !achievements_init(achievement_dir, (u32)strtoul(title.title_id, nullptr, 16))))
+        LOG_W("xgr", "local achievements unavailable; check the title's achievement files");
     SetCurrentDirectoryW(title.dir);
     host_timer_init();
     crash_install(dump_path);

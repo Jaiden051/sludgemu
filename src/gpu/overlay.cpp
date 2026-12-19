@@ -11,6 +11,8 @@
 #include "backends/imgui_impl_dx12.h"
 #include "common/log.h"
 #include "common/str.h"
+#include "gpu/achievement_ui.h"
+#include "hle/xgameruntime/achievements.h"
 #include "gpu/gpu.h"
 #include "gpu/overlay_telemetry.h"
 #include "generated/overlay_icon.h" // build-time RGBA pixels of sludgemu32.png (src/CMakeLists.txt)
@@ -769,9 +771,9 @@ static void build_hud() {
 // Settings panel: sidebar of categories, a scrollable page per category and a footer that
 // reports the save state.
 
-enum PanelCategory { Graphics, Display, Performance, Compatibility, Diagnostics, CategoryCount };
+enum PanelCategory { Graphics, Display, Performance, Compatibility, Diagnostics, Achievements, CategoryCount };
 static const char* const k_categories[CategoryCount] = {
-    "Graphics", "Display", "Performance", "Compatibility", "Diagnostics",
+    "Graphics", "Display", "Performance", "Compatibility", "Diagnostics", "Achievements",
 };
 
 // Showing the performance HUD starts telemetry from empty: no interval may span the hidden
@@ -846,6 +848,8 @@ static void nav_item(const char* label, int index, f32 width, f32 height) {
             dl->AddLine(point(-8, i * 6), point(8, i * 6), ink, stroke);
             dl->AddCircleFilled(point(i ? -3 : 3, i * 6), ui(2.5f), ink);
         }
+    } else if (index == Achievements) {
+        achievement_trophy(dl, point(0, 0), ui(9), ink);
     } else {
         dl->AddCircle(point(-2, -2), ui(6), ink, 0, stroke);
         dl->AddLine(point(2, 2), point(8, 8), ink, stroke);
@@ -1004,6 +1008,9 @@ static void build_page(int category) {
         info_row("Renderer", "%s", options.warp ? "WARP" : "Hardware");
         info_row("Submission mode", "%s", options.serialize ? "Serialized" : "Normal");
         break;
+    case Achievements:
+        achievement_page(g.font_semibold);
+        break;
     case Diagnostics:
         section("Next launch");
         g.settings_dirty |= row_check("D3D12 debug layer", "Validate graphics API calls. Also enables DRED.",
@@ -1141,10 +1148,12 @@ static void build_ui(OverlayBackdrop& backdrop) {
         build_hud();
     if (g->panel)
         build_panel(backdrop);
+    if (achievement_toast_active())
+        achievement_toast(g->font_semibold);
 }
 
 bool overlay_active() {
-    return (g_overlay.active != 0 || g_overlay.panel != 0) && g_overlay.failed == 0;
+    return !g_overlay.failed && (g_overlay.active || g_overlay.panel || achievement_toast_active());
 }
 
 void overlay_presented(u64 now_us) {
@@ -1191,6 +1200,10 @@ void overlay_poll_toggles() {
             hud_show();
             LOG_I("overlay", "HUD shown");
         }
+    }
+    if (achievements_take_open()) {
+        g->category = Achievements;
+        flag_set(&g->panel, 1);
     }
     if (window_take_overlay_panel_toggle()) {
         if (g->panel) {
@@ -1308,34 +1321,15 @@ bool overlay_prepare(ID3D12CommandQueue* queue, DXGI_FORMAT rtv_format, bool hdr
         // atlas texture is created by the one-time upload below and never updated again. (The
         // legacy io.Fonts->Build() preload is an assert with texture backends - do not use it.)
         g->prewarmed = true;
-        char glyphs[512];
-        int n = 0;
-        for (int c = 0x20; c <= 0x7e; c++)
-            glyphs[n++] = (char)c;
-        for (int c = 0xa0; c <= 0xff; c++) { // UTF-8 for the Latin-1 supplement codepoints
-            glyphs[n++] = (char)(0xc0 | (c >> 6));
-            glyphs[n++] = (char)(0x80 | (c & 0x3f));
+        // Text measurement can load only the advance. Bake the pixels explicitly, then prevent
+        // title-provided achievement text outside the atlas from triggering cross-queue uploads.
+        for (ImFont* font : io.Fonts->Fonts) {
+            ImFontBaked* baked = font->GetFontBaked(OVERLAY_FONT_PIXELS);
+            for (int c = 0x20; c <= 0xff; ++c)
+                if (c < 0x7f || c >= 0xa0)
+                    baked->FindGlyph((ImWchar)c);
+            font->Flags |= ImFontFlags_LockBakedSizes | ImFontFlags_NoLoadGlyphs;
         }
-        glyphs[n] = 0;
-        ImFont* fonts[2] = {g->font_regular, g->font_semibold};
-        // On-screen (overlapping the HUD corner) with fully transparent text for this one
-        // frame: layout and glyph baking definitely run for a visible window, unlike an
-        // offscreen one whose contents may be culled before any glyph is touched.
-        ImGui::SetNextWindowPos(ImVec2(12.0f, 12.0f), ImGuiCond_Always);
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-        if (ImGui::Begin("##prewarm", nullptr,
-                         ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoDecoration |
-                             ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoSavedSettings)) {
-            for (int i = 0; i < 2; i++) {
-                if (!fonts[i])
-                    continue;
-                ImGui::PushFont(fonts[i]);
-                ImGui::TextUnformatted(glyphs);
-                ImGui::PopFont();
-            }
-        }
-        ImGui::End();
-        ImGui::PopStyleColor();
     }
     overlay_icon_write_pixels();
     build_ui(backdrop);

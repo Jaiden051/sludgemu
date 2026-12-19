@@ -45,6 +45,7 @@ Illinois at Urbana-Champaign. Distributed under the University of Illinois/NCSA 
 | Microsoft.Direct3D.DirectStorage | DirectStorage runtime | Microsoft redistributable license |
 | Microsoft.Direct3D.DXC | Shader compiler | Microsoft redistributable license / University of Illinois NCSA |
 | [Dear ImGui](https://github.com/ocornut/imgui) v1.92.9b | In-game overlay core and official D3D12 backend (`src/gpu/overlay.cpp`) | MIT |
+| [JSON for Modern C++](https://github.com/nlohmann/json) v3.12.0 | Offline achievement requests and local records | MIT |
 | [ImPlot](https://github.com/epezent/implot) v1.1 | Overlay frametime graph | MIT |
 | [Inter](https://github.com/rsms/inter) v4.1 | Overlay fonts (`extras/ttf` static instances, deployed to `assets/fonts/` next to `sludgemu.exe` with the license text) | OFL-1.1 |
 | [NVIDIA Streamline SDK](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16) | Headers for optional DLSS (`--upscaler=dlss`) | Streamline SDK license; NVIDIA RTX SDK terms apply to DLSS binaries |

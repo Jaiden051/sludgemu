@@ -141,6 +141,12 @@ target_include_directories(sludgemu_x86_length_test PRIVATE ${PROJECT_SOURCE_DIR
 target_link_libraries(sludgemu_x86_length_test PRIVATE sludge_options)
 add_test(NAME x86_length COMMAND sludgemu_x86_length_test $<TARGET_FILE:sludgemu>)
 
+add_executable(sludgemu_achievements_test achievements_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/achievements.cpp)
+target_include_directories(sludgemu_achievements_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(sludgemu_achievements_test PRIVATE sludge_options nlohmann_json::nlohmann_json)
+add_test(NAME achievements COMMAND sludgemu_achievements_test)
+
 # Integration tests: the production runtime's own sources (SLUDGE_RUNTIME_SOURCES, see
 # src/CMakeLists.txt) compiled into the test executable, with no test doubles, so what they exercise is
 # what the emulator runs. They need a D3D12 device (the Agility runtime, exported by gpu/agility.cpp)

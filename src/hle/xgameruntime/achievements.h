@@ -1,0 +1,28 @@
+#pragma once
+
+#include <string>
+#include <vector>
+
+#include "common/types.h"
+
+struct Achievement {
+    std::string id, name, description;
+    u32 score = 0, progress = 0;
+    bool secret = false;
+    u64 unlocked = 0; // UTC Unix seconds, zero while locked
+};
+
+// Initialize before starting the title. dir is its private data directory with a trailing backslash.
+bool achievements_init(const wchar_t* dir, u32 title_id);
+u32 achievements_title_id();
+void achievements_snapshot(std::vector<Achievement>& out, u64& version);
+bool achievements_take_toast(Achievement& out);
+bool achievements_pending();
+
+// The title's HTTP library calls the service locally. No Xbox credentials are issued.
+u32 achievement_request(const char* method, const char* url, const u8* body, usize size, std::string& response);
+bool achievement_intercept(const char* method, const char* url);
+
+// XGameUi requests are consumed by the presenter, never by the title's calling thread.
+u32 achievements_position();
+bool achievements_take_open();

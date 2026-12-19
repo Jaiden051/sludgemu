@@ -6,3 +6,5 @@
 // The value is the one other compatibility layers use: titles keep saves per user ID (and may store it
 // in them), so saves move between layers unchanged.
 #define LOCAL_USER_XUID 0x0009000000000001ull
+
+bool local_user_handle(const void* user);
