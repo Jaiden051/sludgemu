@@ -76,6 +76,8 @@ set(SLUDGE_RUNTIME_SOURCES
     core/console_profile.cpp
     core/cpu_compat.h
     core/cpu_compat.cpp
+    core/x86_length.h
+    core/x86_length.cpp
 
     loader/pe_image.h
     loader/pe_image.cpp

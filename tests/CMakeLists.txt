@@ -132,6 +132,13 @@ target_link_libraries(sludgemu_tests PRIVATE sludge_options sludge_shader opus a
     hid cfgmgr32)
 add_test(NAME memory COMMAND sludgemu_tests)
 
+# x86-64 instruction decoder: hand-checked encodings, then a sweep over every unwind-table function of
+# this test executable and of sludgemu.exe (mapped as an image, nothing of it runs).
+add_executable(sludgemu_x86_length_test x86_length_test.cpp ${PROJECT_SOURCE_DIR}/src/core/x86_length.cpp)
+target_include_directories(sludgemu_x86_length_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(sludgemu_x86_length_test PRIVATE sludge_options)
+add_test(NAME x86_length COMMAND sludgemu_x86_length_test $<TARGET_FILE:sludgemu>)
+
 # Integration tests: the production runtime's own sources (SLUDGE_RUNTIME_SOURCES, see
 # src/CMakeLists.txt) compiled into the test executable, with no test doubles, so what they exercise is
 # what the emulator runs. They need a D3D12 device (the Agility runtime, exported by gpu/agility.cpp)
