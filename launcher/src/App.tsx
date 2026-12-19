@@ -240,7 +240,7 @@ export function App() {
     <div className="flex h-screen flex-col overflow-hidden bg-background text-foreground">
       <Titlebar />
       <div className="flex min-h-0 flex-1">
-        <aside className="flex w-[204px] shrink-0 select-none flex-col gap-1 border-r border-border bg-[#101215] p-2 max-[1180px]:w-14 max-[1180px]:items-center">
+        <aside className="flex w-[204px] shrink-0 select-none flex-col gap-1 border-r border-border bg-[#0f1c1e]/35 p-2 max-[1180px]:w-14 max-[1180px]:items-center">
           <div className="flex items-center gap-2.5 px-2 pb-3 pt-1.5 max-[1180px]:justify-center max-[1180px]:px-0">
             <img src={logoUrl} alt="" className="size-9 shrink-0 rounded-[10px]" draggable={false} />
             <span className="text-[15px] font-semibold tracking-tight text-foreground max-[1180px]:hidden">
