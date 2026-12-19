@@ -92,7 +92,17 @@ void achievement_toast(ImFont* heading) {
         dl->AddText(heading, size, ImVec2(tx, y + scale), white, score);
         ImVec2 g(tx + points + 15 * scale, y + 12 * scale);
         dl->AddCircle(g, 9 * scale, white, 0, 1.6f * scale);
-        dl->AddText(heading, 14 * scale, ImVec2(g.x - 5.5f * scale, g.y - 7 * scale), white, "G");
+        // Center the ink, not the advance or line height. Keep the same subpixel center as the ring.
+        float glyph_size = 14 * scale;
+        ImFontBaked* baked = heading->GetFontBaked(glyph_size);
+        const ImFontGlyph* glyph = baked->FindGlyph('G');
+        float half_scale = glyph_size / (2 * baked->Size);
+        ImVec2 origin(g.x - (glyph->X0 + glyph->X1) * half_scale,
+                      g.y - (glyph->Y0 + glyph->Y1) * half_scale);
+        ImDrawListFlags flags = dl->Flags;
+        dl->Flags |= ImDrawListFlags_TextNoPixelSnap;
+        dl->AddText(heading, glyph_size, origin, white, "G");
+        dl->Flags = flags;
         dl->AddCircleFilled(ImVec2(g.x + 20 * scale, g.y), 2 * scale, white);
     }
     dl->AddText(heading, size, ImVec2(tx + prefix, y + scale), white, text, end);
