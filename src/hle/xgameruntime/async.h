@@ -11,6 +11,7 @@
 struct TaskQueue;
 struct XAsyncBlock;
 struct AccountRequest;
+HRESULT async_query_u16(XAsyncBlock* block, HRESULT (*query)(u16*));
 
 HRESULT async_begin_account(XAsyncBlock* block, const void* identity, const AccountRequest& request);
 HRESULT async_account_result(XAsyncBlock* block, const void* identity, usize size, void* buffer,

@@ -557,6 +557,7 @@ struct ActiveChange {
     ActiveChange* next;
     DWORD thread;
 };
+enum class Watch { User, Connectivity, Port };
 struct Subscription {
     Subscription* next;
     u64 token;
@@ -566,6 +567,8 @@ struct Subscription {
     DeviceCallback* device;
     ActiveChange* running;
     NetworkChanged* network;
+    PortChanged* port;
+    Watch kind;
     u64 network_token;
 };
 // Windows only grants a deferral during its SigningOut callback. Guest callbacks run later
@@ -640,8 +643,9 @@ static void CALLBACK deliver_change(void* context, bool canceled) {
     free(context);
     AcquireSRWLockExclusive(&g_change_lock);
     Subscription* sub = *find_change(delivery.token);
-    if (!canceled && sub && (sub->callback || sub->device || sub->network)) {
+    if (!canceled && sub && (sub->callback || sub->device || sub->network || sub->port)) {
         NetworkChanged* network = sub->network;
+        PortChanged* port = sub->port;
         ChangeCallback* callback = sub->callback;
         DeviceCallback* device = sub->device;
         ActiveChange active = {sub->running, GetCurrentThreadId()};
@@ -652,7 +656,9 @@ static void CALLBACK deliver_change(void* context, bool canceled) {
             previous = g_callback_hold.get();
             g_callback_hold.set((uptr)delivery.hold);
         }
-        if (network) {
+        if (port) {
+            port(sub->context, (u16)delivery.event);
+        } else if (network) {
             network(sub->context, &delivery.hint);
         } else if (device) {
             DeviceAssociation change = {{}, {delivery.old_id}, {delivery.local_id}};
@@ -668,7 +674,7 @@ static void CALLBACK deliver_change(void* context, bool canceled) {
         while (*link != &active)
             link = &(*link)->next;
         *link = active.next;
-        if (!sub->running && !sub->callback && !sub->device && !sub->network)
+        if (!sub->running && !sub->callback && !sub->device && !sub->network && !sub->port)
             retire_change(find_change(delivery.token));
     }
     ReleaseSRWLockExclusive(&g_change_lock);
@@ -742,8 +748,9 @@ void xuser_notify_change(u64 local_id, u32 event) {
 }
 
 static HRESULT register_change(TaskQueue* queue, void* context, ChangeCallback* callback,
-                               DeviceCallback* device, RegistrationToken* token, NetworkChanged* network = nullptr) {
-    if ((!callback && !device && !network) || !token)
+                               DeviceCallback* device, RegistrationToken* token, NetworkChanged* network = nullptr,
+                               PortChanged* port = nullptr) {
+    if ((!callback && !device && !network && !port) || !token)
         return E_INVALIDARG;
     TaskQueue* target = task_queue_acquire(queue);
     if (!target)
@@ -754,7 +761,8 @@ static HRESULT register_change(TaskQueue* queue, void* context, ChangeCallback* 
         return E_OUTOFMEMORY;
     }
     AcquireSRWLockExclusive(&g_change_lock);
-    *sub = {g_changes, ++g_next_change, target, context, callback, device, nullptr, network, 0};
+    Watch kind = port ? Watch::Port : network ? Watch::Connectivity : Watch::User;
+    *sub = {g_changes, ++g_next_change, target, context, callback, device, nullptr, network, port, kind, 0};
     g_changes = sub;
     token->value = sub->token;
     ChangeDelivery* replay = device && g_pad_user ? snapshot_change(sub, nullptr, g_pad_user, 0, 0) : nullptr;
@@ -768,12 +776,23 @@ static HRESULT WINAPI XUserRegisterForChangeEvent(RuntimeSelf, TaskQueue* queue,
     return register_change(queue, context, callback, nullptr, token);
 }
 
-static bool unregister_change(RegistrationToken token, bool wait, bool network) {
+static void unwatch(Watch kind, u64 token) {
+    if (kind == Watch::Port) {
+        const LocalNetwork* api;
+        local_network(&api); // already initialized by registration
+        api->unwatch(token);
+    } else {
+        g_account.native.unwatch_network(token);
+    }
+}
+
+static bool unregister_change(RegistrationToken token, bool wait, Watch kind) {
     u64 native = 0;
     AcquireSRWLockExclusive(&g_change_lock);
     Subscription** link = find_change(token.value);
     bool done = true;
-    if (*link && (network ? !(*link)->callback && !(*link)->device : !(*link)->network)) {
+    if (*link && (*link)->kind == kind) {
+        (*link)->port = nullptr;
         native = (*link)->network_token;
         (*link)->network_token = 0;
         (*link)->network = nullptr;
@@ -794,16 +813,20 @@ static bool unregister_change(RegistrationToken token, bool wait, bool network) 
     }
     ReleaseSRWLockExclusive(&g_change_lock);
     if (native)
-        g_account.native.unwatch_network(native);
+        unwatch(kind, native);
     return done;
 }
 
 static bool WINAPI XUserUnregisterForChangeEvent(RuntimeSelf, RegistrationToken token, bool wait) {
-    return unregister_change(token, wait, false);
+    return unregister_change(token, wait, Watch::User);
 }
 
 bool network_unsubscribe(u64 token, bool wait) {
-    return unregister_change({token}, wait, true);
+    return unregister_change({token}, wait, Watch::Connectivity);
+}
+
+bool port_unsubscribe(u64 token, bool wait) {
+    return unregister_change({token}, wait, Watch::Port);
 }
 
 // Pass only a registration number to the host. A late notification after unregister
@@ -820,35 +843,58 @@ static void CALLBACK network_changed(void* key, const NetworkHint* hint) {
     submit_changes(pending);
 }
 
-HRESULT network_subscribe(TaskQueue* queue, void* context, NetworkChanged* callback, u64* token) {
-    if (!token || !callback)
+static void CALLBACK port_changed(void* key, u16 port) {
+    AcquireSRWLockShared(&g_change_lock);
+    Subscription* sub = *find_change((u64)key);
+    ChangeDelivery* pending = sub && sub->port ? snapshot_change(sub, nullptr, 0, port, 0) : nullptr;
+    ReleaseSRWLockShared(&g_change_lock);
+    submit_changes(pending);
+}
+
+static HRESULT watch_changes(TaskQueue* queue, void* context, NetworkChanged* callback, PortChanged* port, u64* token) {
+    if (!token || (!callback && !port))
         return E_INVALIDARG;
+    Watch kind = port ? Watch::Port : Watch::Connectivity;
     RegistrationToken id;
-    HRESULT hr = register_change(queue, context, nullptr, nullptr, &id, callback);
+    HRESULT hr = register_change(queue, context, nullptr, nullptr, &id, callback, port);
     if (FAILED(hr))
         return hr;
     *token = id.value;
-    if (!g_account.native_session()) {
+    u64 native = 0;
+    if (port) {
+        const LocalNetwork* api;
+        hr = local_network(&api);
+        if (SUCCEEDED(hr))
+            hr = api->watch((void*)id.value, port_changed, &native);
+    } else if (g_account.native_session()) {
+        hr = g_account.native.watch_network((void*)id.value, network_changed, &native);
+    } else {
         network_changed((void*)id.value, &offline_hint);
         return S_OK;
     }
-    u64 native = 0;
-    hr = g_account.native.watch_network((void*)id.value, network_changed, &native);
     if (FAILED(hr)) {
-        network_unsubscribe(id.value, true);
+        unregister_change(id, true, kind);
         *token = 0;
         return hr;
     }
     // Initial delivery can unregister inline before the native token is returned.
     AcquireSRWLockExclusive(&g_change_lock);
     Subscription* sub = *find_change(id.value);
-    bool keep = sub && sub->network;
+    bool keep = sub && (sub->network || sub->port);
     if (keep)
         sub->network_token = native;
     ReleaseSRWLockExclusive(&g_change_lock);
     if (!keep)
-        g_account.native.unwatch_network(native);
+        unwatch(kind, native);
     return S_OK;
+}
+
+HRESULT network_subscribe(TaskQueue* queue, void* context, NetworkChanged* callback, u64* token) {
+    return watch_changes(queue, context, callback, nullptr, token);
+}
+
+HRESULT port_subscribe(TaskQueue* queue, void* context, PortChanged* callback, u64* token) {
+    return watch_changes(queue, context, nullptr, callback, token);
 }
 
 // --- device association --------------------------------------------------------------------------

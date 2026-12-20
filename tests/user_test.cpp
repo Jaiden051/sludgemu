@@ -485,6 +485,59 @@ static void test_selector() {
     }
 }
 
+// Explicit integration fixture: needs the optional Windows Gaming Runtime, not a signed-in user.
+int test_network_fixture() {
+    const auto& api = g_runtime_api_XNetworking;
+    auto query = runtime_method<HRESULT(WINAPI*)(RuntimeSelf, u16*)>(api, 3);
+    auto begin = runtime_method<HRESULT(WINAPI*)(RuntimeSelf, XAsyncBlock*)>(api, 4);
+    auto result = runtime_method<HRESULT(WINAPI*)(RuntimeSelf, XAsyncBlock*, u16*)>(api, 5);
+    auto watch = runtime_method<HRESULT(WINAPI*)(RuntimeSelf, TaskQueue*, void*, PortChanged*, u64*)>(api, 6);
+    auto remove = runtime_method<Unsubscribe>(api, 7);
+    auto config = runtime_method<HRESULT(WINAPI*)(RuntimeSelf, u32, u64*)>(api, 18);
+    auto set = runtime_method<HRESULT(WINAPI*)(RuntimeSelf, u32, u64)>(api, 19);
+    auto stats = runtime_method<HRESULT(WINAPI*)(RuntimeSelf, u32, void*)>(api, 20);
+    u16 port = 0, received = 0;
+    CHECK(query(nullptr, nullptr) == E_INVALIDARG);
+    CHECK(query(nullptr, &port) == S_OK && port != 0);
+    if (g_failures)
+        return 1;
+    TaskQueue* queue = nullptr;
+    CHECK(xtask_queue<FnQueueCreate>(12)(nullptr, TASK_DISPATCH_MANUAL, TASK_DISPATCH_MANUAL, &queue) == S_OK);
+    if (!queue)
+        return 1;
+    XAsyncBlock block = {};
+    block.queue = queue;
+    CHECK(begin(nullptr, &block) == S_OK);
+    CHECK(result(nullptr, &block, &received) == E_PENDING);
+    XAsyncCancel(nullptr, &block);
+    CHECK(result(nullptr, &block, &received) == E_ABORT);
+    CHECK(begin(nullptr, &block) == S_OK);
+    run_port(queue, TASK_PORT_WORK);
+    CHECK(result(nullptr, &block, &received) == E_PENDING);
+    run_port(queue, TASK_PORT_WORK);
+    CHECK(result(nullptr, &block, &received) == S_OK && received == port);
+    u64 token = 0;
+    received = 0;
+    CHECK(watch(nullptr, queue, &received, [](void* p, u16 value) { *(u16*)p = value; }, &token) == S_OK);
+    CHECK(!received);
+    CHECK(xtask_queue<FnQueueDispatch>(16)(nullptr, queue, TASK_PORT_COMPLETION, 3000));
+    CHECK(received == port);
+    CHECK(remove(nullptr, token, true));
+    u64 setting = 0, usage[5] = {};
+    // Windows reports an unlimited queue but does not support configuring it. Do not
+    // turn the host's E_NOTIMPL into success or treat the limit as a byte allocation.
+    CHECK(config(nullptr, 0, &setting) == S_OK && setting == UINT64_MAX);
+    CHECK(set(nullptr, 0, setting) == E_NOTIMPL);
+    CHECK(stats(nullptr, 0, usage) == S_OK && usage[0] <= usage[1]);
+    CHECK(config(nullptr, 3, &setting) == E_INVALIDARG && set(nullptr, 3, 0) == E_INVALIDARG);
+    CHECK(stats(nullptr, 3, usage) == E_INVALIDARG && stats(nullptr, 0, nullptr) == E_INVALIDARG);
+    CHECK(g_account.kind == AccountKind::Offline);
+    test_network_policy(queue);
+    test_token<char>(23, 24, 25, queue, "POST", "https://example.invalid/");
+    xtask_queue<FnQueueClose>(17)(nullptr, queue);
+    return g_failures ? 1 : 0;
+}
+
 void test_user() {
     FnQueueCreate create = xtask_queue<FnQueueCreate>(12);
     FnQueueClose close_queue = xtask_queue<FnQueueClose>(17);

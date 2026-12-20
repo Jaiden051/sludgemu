@@ -3,6 +3,85 @@
 #include "hle/xgameruntime/async.h"
 #include "hle/xgameruntime/user.h"
 
+static INIT_ONCE network_once = INIT_ONCE_STATIC_INIT;
+static LocalNetwork network;
+static HRESULT network_status;
+
+static BOOL CALLBACK load_network(INIT_ONCE*, void*, void**) {
+    HMODULE module = LoadLibraryExW(L"sludgemu_account.dll", nullptr,
+                                    LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module) {
+        DWORD error = GetLastError();
+        network_status = error == ERROR_MOD_NOT_FOUND ? E_NOTIMPL : HRESULT_FROM_WIN32(error);
+        return TRUE;
+    }
+    auto init = (NetworkInit)GetProcAddress(module, "sludge_local_network");
+    network_status = init ? init(&network, sizeof(network)) : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    if (FAILED(network_status))
+        FreeLibrary(module);
+    return TRUE;
+}
+
+HRESULT local_network(const LocalNetwork** api) {
+    InitOnceExecuteOnce(&network_once, load_network, nullptr, nullptr);
+    *api = &network;
+    return network_status;
+}
+
+static HRESULT preferred_port(u16* port) {
+    if (!port)
+        return E_INVALIDARG;
+    const LocalNetwork* api;
+    HRESULT hr = local_network(&api);
+    return FAILED(hr) ? hr : api->port(port);
+}
+
+static HRESULT WINAPI query_port(RuntimeSelf, u16* port) {
+    return preferred_port(port);
+}
+
+static HRESULT WINAPI query_port_async(RuntimeSelf, XAsyncBlock* block) {
+    return async_query_u16(block, preferred_port);
+}
+
+static HRESULT WINAPI port_result(RuntimeSelf, XAsyncBlock* block, u16* port) {
+    if (!port)
+        return E_INVALIDARG;
+    return XAsyncGetResult(nullptr, block, (void*)&preferred_port, sizeof(*port), port, nullptr);
+}
+
+static HRESULT WINAPI watch_port(RuntimeSelf, TaskQueue* queue, void* context, PortChanged* callback, u64* token) {
+    return port_subscribe(queue, context, callback, token);
+}
+
+static bool WINAPI unwatch_port(RuntimeSelf, u64 token, bool wait) {
+    return port_unsubscribe(token, wait);
+}
+
+static HRESULT WINAPI query_setting(RuntimeSelf, u32 key, u64* value) {
+    if (!value || key > 2)
+        return E_INVALIDARG;
+    const LocalNetwork* api;
+    HRESULT hr = local_network(&api);
+    return FAILED(hr) ? hr : api->query(key, value);
+}
+
+static HRESULT WINAPI set_setting(RuntimeSelf, u32 key, u64 value) {
+    if (key > 2)
+        return E_INVALIDARG;
+    const LocalNetwork* api;
+    HRESULT hr = local_network(&api);
+    return FAILED(hr) ? hr : api->set(key, value);
+}
+
+static HRESULT WINAPI query_statistics(RuntimeSelf, u32 key, void* buffer) {
+    if (!buffer || key > 2)
+        return E_INVALIDARG;
+    const LocalNetwork* api;
+    HRESULT hr = local_network(&api);
+    return FAILED(hr) ? hr : api->statistics(key, buffer);
+}
+
 template <typename Char>
 static HRESULT WINAPI query_security(RuntimeSelf, const Char* url, XAsyncBlock* block) {
     if (!url || !*url || !block)
@@ -52,11 +131,11 @@ static const GUID k_XNetworking_iids[] = {
     {0xbf2346b2, 0x39af, 0x4658, {0xb5, 0xea, 0x44, 0x71, 0x3c, 0x7e, 0x83, 0xb3}},
 };
 static const RuntimeMethod k_XNetworking_methods[] = {
-    {3, "XNetworkingQueryPreferredLocalUdpMultiplayerPort", nullptr},
-    {4, "XNetworkingQueryPreferredLocalUdpMultiplayerPortAsync", nullptr},
-    {5, "XNetworkingQueryPreferredLocalUdpMultiplayerPortAsyncResult", nullptr},
-    {6, "XNetworkingRegisterPreferredLocalUdpMultiplayerPortChanged", nullptr},
-    {7, "XNetworkingUnregisterPreferredLocalUdpMultiplayerPortChanged", nullptr},
+    {3, "XNetworkingQueryPreferredLocalUdpMultiplayerPort", (void*)&query_port},
+    {4, "XNetworkingQueryPreferredLocalUdpMultiplayerPortAsync", (void*)&query_port_async},
+    {5, "XNetworkingQueryPreferredLocalUdpMultiplayerPortAsyncResult", (void*)&port_result},
+    {6, "XNetworkingRegisterPreferredLocalUdpMultiplayerPortChanged", (void*)&watch_port},
+    {7, "XNetworkingUnregisterPreferredLocalUdpMultiplayerPortChanged", (void*)&unwatch_port},
     {8, "XNetworkingQuerySecurityInformationForUrlAsync", (void*)&query_security<char>},
     {9, "XNetworkingQuerySecurityInformationForUrlAsyncResultSize", (void*)&XAsyncGetResultSize},
     {10, "XNetworkingQuerySecurityInformationForUrlAsyncResult", (void*)&security_result<char>},
@@ -67,9 +146,9 @@ static const RuntimeMethod k_XNetworking_methods[] = {
     {15, "XNetworkingGetConnectivityHint", (void*)&get_connectivity},
     {16, "XNetworkingRegisterConnectivityHintChanged", (void*)&watch_connectivity},
     {17, "XNetworkingUnregisterConnectivityHintChanged", (void*)&unwatch_connectivity},
-    {18, "XNetworkingQueryConfigurationSetting", nullptr},
-    {19, "XNetworkingSetConfigurationSetting", nullptr},
-    {20, "XNetworkingQueryStatistics", nullptr},
+    {18, "XNetworkingQueryConfigurationSetting", (void*)&query_setting},
+    {19, "XNetworkingSetConfigurationSetting", (void*)&set_setting},
+    {20, "XNetworkingQueryStatistics", (void*)&query_statistics},
 };
 extern const RuntimeApi g_runtime_api_XNetworking =
     RUNTIME_API("XNetworking", &k_XNetworking_provider, k_XNetworking_iids, k_XNetworking_methods);

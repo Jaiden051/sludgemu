@@ -9,6 +9,39 @@
 #include <XSystem.h>
 #include <stdlib.h>
 
+// Like the native session this table lives for the process. Re-initializing the same GDK
+// library with default options is idempotent and does not change an existing user session.
+extern "C" __declspec(dllexport) HRESULT sludge_local_network(LocalNetwork* api, usize size) {
+    if (!api || size != sizeof(*api))
+        return E_INVALIDARG;
+    HRESULT hr = XGameRuntimeInitialize();
+    if (FAILED(hr))
+        return hr;
+    *api = {
+        XNetworkingQueryPreferredLocalUdpMultiplayerPort,
+        [](void* context, PortChanged* callback, u64* token) {
+            XTaskQueueRegistrationToken registration = {};
+            HRESULT status = XNetworkingRegisterPreferredLocalUdpMultiplayerPortChanged(
+                nullptr, context, callback, &registration);
+            if (SUCCEEDED(status))
+                *token = registration.token;
+            return status;
+        },
+        [](u64 token) { XNetworkingUnregisterPreferredLocalUdpMultiplayerPortChanged({token}, false); },
+        [](u32 key, u64* value) {
+            return XNetworkingQueryConfigurationSetting((XNetworkingConfigurationSetting)key, value);
+        },
+        [](u32 key, u64 value) {
+            return XNetworkingSetConfigurationSetting((XNetworkingConfigurationSetting)key, value);
+        },
+        [](u32 key, void* buffer) {
+            static_assert(sizeof(XNetworkingStatisticsBuffer) == 5 * sizeof(u64));
+            return XNetworkingQueryStatistics((XNetworkingStatisticsType)key, (XNetworkingStatisticsBuffer*)buffer);
+        },
+    };
+    return S_OK;
+}
+
 // Keep the launch user alive until the first guest selection takes ownership. Other users
 // stay alive only through guest handles and outstanding requests against those handles.
 static XUserHandle launch_user;

@@ -36,6 +36,7 @@ struct AsyncState {
     volatile long refs;
     volatile long completing;
     volatile long cleaned_up;
+    u16 scalar;
     XAsyncBlock* block;
     XAsyncProvider* provider;
     void* context;
@@ -210,6 +211,28 @@ static void cancel_account(AsyncState* s) {
     if (!s->completing)
         g_account.native.cancel(s->account_op);
     complete(s, E_ABORT, 0);
+}
+
+// A queued query writes into the pinned operation, never into a block that cancellation
+// may already have handed back to the guest. The completion gate discards late results.
+static HRESULT CALLBACK scalar_provider(XAsyncOp op, const XAsyncProviderData* data) {
+    if (op == XASYNC_OP_BEGIN) {
+        AsyncState* s = pending_state(data->async);
+        s->context = s;
+        return XAsyncSchedule(nullptr, data->async, 0);
+    }
+    auto* s = (AsyncState*)data->context;
+    if (op == XASYNC_OP_DO_WORK) {
+        auto query = (HRESULT (*)(u16*))s->identity;
+        complete(s, query(&s->scalar), sizeof(s->scalar));
+    } else if (op == XASYNC_OP_GET_RESULT) {
+        memcpy(data->buffer, &s->scalar, sizeof(s->scalar));
+    }
+    return S_OK;
+}
+
+HRESULT async_query_u16(XAsyncBlock* block, HRESULT (*query)(u16*)) {
+    return XAsyncBegin(nullptr, block, nullptr, (void*)query, "UDP port query", scalar_provider);
 }
 
 static HRESULT CALLBACK account_provider(XAsyncOp op, const XAsyncProviderData* data) {

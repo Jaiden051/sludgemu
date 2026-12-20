@@ -72,6 +72,12 @@ Saves are partitioned by XUID, with no migration of existing saves and no
 cloud sync. Sign-in does not imply online play; online compatibility is not
 claimed.
 
+With the optional Windows GDK provider installed, a guest can query its preferred
+local UDP port, subscribe to port changes, and use the runtime's TCP queue settings
+and statistics without signing in. Windows can report an unlimited receive queue
+while rejecting changes as unsupported. These local calls do not sign service
+requests or grant multiplayer privileges.
+
 For an authorized launch the title can request account selection through
 XUser. Changing the selected user doesn't move open saves to the new account.
 **Launcher → Accounts** offers a separate Microsoft browser login and optional

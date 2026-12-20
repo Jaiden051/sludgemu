@@ -28,6 +28,9 @@ struct TaskQueue;
 constexpr NetworkHint offline_hint = {1, 0, 0, true}; // initialized, no connectivity, unknown cost
 HRESULT network_subscribe(TaskQueue* queue, void* context, NetworkChanged* callback, u64* token);
 bool network_unsubscribe(u64 token, bool wait);
+HRESULT port_subscribe(TaskQueue* queue, void* context, PortChanged* callback, u64* token);
+bool port_unsubscribe(u64 token, bool wait);
+HRESULT local_network(const LocalNetwork** api);
 void xuser_notify_change(u64 local_id, u32 event);
 
 // Stable ID for the offline profile only. Native sign-in uses the account's own XUID.

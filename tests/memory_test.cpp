@@ -4341,6 +4341,10 @@ int main(int argc, char** argv) {
     }
     log_init(nullptr, LOG_LEVEL_WARN);
     task_queue_init();
+    if (argc == 2 && !strcmp(argv[1], "--network-fixture")) {
+        extern int test_network_fixture();
+        return test_network_fixture();
+    }
     if (argc == 2 && (!strcmp(argv[1], "--account-fixture") || !strcmp(argv[1], "--account-signout-fixture"))) {
         extern int test_account_fixture(bool wait_for_signout);
         return test_account_fixture(!strcmp(argv[1], "--account-signout-fixture"));

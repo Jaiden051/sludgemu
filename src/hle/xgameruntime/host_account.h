@@ -22,6 +22,18 @@ struct AccountRequest {
     u64 xuid;
 };
 
+// Process-local networking is available without user handles, credentials or a title ID.
+using PortChanged = void CALLBACK(void*, u16);
+struct LocalNetwork {
+    HRESULT (*port)(u16*);
+    HRESULT (*watch)(void*, PortChanged*, u64*);
+    void (*unwatch)(u64);
+    HRESULT (*query)(u32, u64*);
+    HRESULT (*set)(u32, u64);
+    HRESULT (*statistics)(u32, void*);
+};
+using NetworkInit = HRESULT (*)(LocalNetwork*, usize);
+
 struct AccountOperation;
 using AccountCompletion = void (*)(void* context, HRESULT status, usize bytes);
 struct NetworkHint {
