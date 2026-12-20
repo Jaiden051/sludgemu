@@ -1,0 +1,113 @@
+#include "runtime_test.h"
+#include "test.h"
+
+namespace {
+using Register = HRESULT(WINAPI*)(RuntimeSelf, TaskQueue*, u32, HANDLE, void*, TaskCallback*, u64*);
+using Unregister = void(WINAPI*)(RuntimeSelf, TaskQueue*, u64);
+using Terminate = HRESULT(WINAPI*)(RuntimeSelf, TaskQueue*, bool, void*, void(CALLBACK*)(void*));
+using Monitor = HRESULT(WINAPI*)(RuntimeSelf, TaskQueue*, void*, void(CALLBACK*)(void*, TaskQueue*, TaskPortId), u64*);
+
+struct WaitState {
+    TaskQueue* queue;
+    u64 token;
+    int calls;
+    bool canceled;
+    bool unregister_self;
+    HANDLE finished;
+};
+
+static void CALLBACK on_signal(void* context, bool canceled) {
+    auto* state = (WaitState*)context;
+    ++state->calls;
+    state->canceled = canceled;
+    if (state->unregister_self)
+        xtask_queue<Unregister>(21)(nullptr, state->queue, state->token);
+    if (state->finished)
+        SetEvent(state->finished);
+}
+
+static void CALLBACK submitted(void* event, TaskQueue*, TaskPortId) {
+    SetEvent(event);
+}
+} // namespace
+
+void test_task_queue() {
+    TaskQueue* q = nullptr;
+    CHECK(xtask_queue<FnQueueCreate>(12)(nullptr, TASK_DISPATCH_MANUAL, TASK_DISPATCH_MANUAL, &q) == S_OK);
+    if (!q)
+        return;
+    auto add = xtask_queue<Register>(20);
+    auto remove = xtask_queue<Unregister>(21);
+    auto dispatch = xtask_queue<FnQueueDispatch>(16);
+    HANDLE automatic = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HANDLE manual = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    CHECK(automatic && manual && ready);
+    WaitState a = {q}, b = {q};
+    CHECK(add(nullptr, nullptr, 0, automatic, &a, on_signal, &a.token) == E_INVALIDARG);
+    CHECK(add(nullptr, q, 2, automatic, &a, on_signal, &a.token) == E_INVALIDARG);
+    CHECK(add(nullptr, q, 0, nullptr, &a, on_signal, &a.token) == E_INVALIDARG);
+    CHECK(add(nullptr, q, 0, INVALID_HANDLE_VALUE, &a, on_signal, &a.token) == E_INVALIDARG);
+    CHECK(add(nullptr, q, 0, automatic, &a, nullptr, &a.token) == E_INVALIDARG);
+    CHECK(add(nullptr, q, 0, automatic, &a, on_signal, nullptr) == E_INVALIDARG);
+
+    // No dispatch until the monitor confirms enqueue, including for cancellation below.
+    u64 monitor = 0;
+    CHECK(xtask_queue<Monitor>(23)(nullptr, q, ready, submitted, &monitor) == S_OK);
+    CHECK(add(nullptr, q, TASK_PORT_WORK, automatic, &a, on_signal, &a.token) == S_OK);
+    CHECK(add(nullptr, q, TASK_PORT_COMPLETION, manual, &b, on_signal, &b.token) == S_OK);
+    for (int i = 1; i <= 2; ++i) {
+        SetEvent(automatic);
+        CHECK(WaitForSingleObject(ready, 2000) == WAIT_OBJECT_0);
+        CHECK(!dispatch(nullptr, q, TASK_PORT_COMPLETION, 0));
+        CHECK(dispatch(nullptr, q, TASK_PORT_WORK, 0));
+        CHECK(a.calls == i && !a.canceled);
+        CHECK(!dispatch(nullptr, q, TASK_PORT_WORK, 0));
+    }
+
+    // One signal stays set across two deliveries. Unregister from the second callback.
+    SetEvent(manual);
+    CHECK(WaitForSingleObject(ready, 2000) == WAIT_OBJECT_0);
+    CHECK(dispatch(nullptr, q, TASK_PORT_COMPLETION, 0));
+    CHECK(WaitForSingleObject(ready, 2000) == WAIT_OBJECT_0);
+    b.unregister_self = true;
+    CHECK(dispatch(nullptr, q, TASK_PORT_COMPLETION, 0));
+    CHECK(b.calls == 2 && !b.canceled);
+    CHECK(WaitForSingleObject(manual, 0) == WAIT_OBJECT_0);
+    ResetEvent(manual);
+
+    SetEvent(automatic);
+    CHECK(WaitForSingleObject(ready, 2000) == WAIT_OBJECT_0);
+    remove(nullptr, q, a.token);
+    dispatch(nullptr, q, TASK_PORT_WORK, 0);
+    CHECK(a.calls == 2); // a queued delivery cannot access the former guest context
+
+    b.unregister_self = false;
+    CHECK(add(nullptr, q, TASK_PORT_WORK, automatic, &a, on_signal, &a.token) == S_OK);
+    CHECK(add(nullptr, q, TASK_PORT_COMPLETION, manual, &b, on_signal, &b.token) == S_OK);
+    SetEvent(automatic);
+    CHECK(WaitForSingleObject(ready, 2000) == WAIT_OBJECT_0);
+    CHECK(xtask_queue<Terminate>(22)(nullptr, q, true, nullptr, nullptr) == S_OK);
+    CHECK(a.calls == 3 && a.canceled);
+    CHECK(b.calls == 2);
+    CHECK(!dispatch(nullptr, q, TASK_PORT_WORK, 0));
+    CHECK(add(nullptr, q, TASK_PORT_WORK, automatic, &a, on_signal, &a.token) == E_ABORT);
+    xtask_queue<FnQueueClose>(17)(nullptr, q);
+
+    // Immediate dispatch runs on the native wait thread itself. Self-unregister must not
+    // join that thread, and the still-signaled event must not re-arm after the callback.
+    TaskQueue* immediate = nullptr;
+    CHECK(xtask_queue<FnQueueCreate>(12)(nullptr, TASK_DISPATCH_IMMEDIATE, TASK_DISPATCH_MANUAL,
+                                         &immediate) == S_OK);
+    WaitState direct = {immediate};
+    direct.unregister_self = true;
+    direct.finished = ready;
+    CHECK(add(nullptr, immediate, TASK_PORT_WORK, manual, &direct, on_signal, &direct.token) == S_OK);
+    SetEvent(manual);
+    CHECK(WaitForSingleObject(ready, 2000) == WAIT_OBJECT_0);
+    CHECK(direct.calls == 1 && !direct.canceled);
+    xtask_queue<FnQueueClose>(17)(nullptr, immediate);
+    CloseHandle(ready);
+    CloseHandle(manual);
+    CloseHandle(automatic);
+}

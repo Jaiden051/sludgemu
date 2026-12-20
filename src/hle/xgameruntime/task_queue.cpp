@@ -49,6 +49,20 @@ struct TaskMonitor {
     TaskMonitorCallback* callback;
 };
 
+struct TaskWaiter {
+    TaskWaiter* next;
+    TaskQueue* queue;
+    TaskPortId port;
+    HANDLE handle;
+    PTP_WAIT wait;
+    TaskCallback* callback;
+    void* context;
+    u64 token;
+    volatile LONG refs; // registration plus any submitted callback
+    DWORD running_thread;
+    CONDITION_VARIABLE idle;
+};
+
 struct TaskQueue {
     u32 magic;
     volatile long refs;
@@ -58,6 +72,8 @@ struct TaskQueue {
     SRWLOCK monitor_lock;
     TaskMonitor monitors[MAX_MONITORS];
     u32 monitor_count;
+    SRWLOCK waiter_lock;
+    TaskWaiter* waiters;
 };
 
 static TaskQueue* g_process_queue = nullptr;
@@ -109,8 +125,11 @@ static void queue_add_ref(TaskQueue* q) {
     InterlockedIncrement(&q->refs);
 }
 
+static void remove_waiters(TaskQueue* q, u64 token);
+
 static void queue_release(TaskQueue* q) {
     if (InterlockedDecrement(&q->refs) == 0) {
+        remove_waiters(q, 0);
         port_release(q->ports[TASK_PORT_WORK]);
         port_release(q->ports[TASK_PORT_COMPLETION]);
         q->magic = 0;
@@ -188,6 +207,13 @@ static void schedule_entry(TaskEntry* e) {
 
     bool start_drain = false;
     AcquireSRWLockExclusive(&p->lock);
+    // A native wait may have fired just before termination drained this port.
+    if (q->terminated) {
+        ReleaseSRWLockExclusive(&p->lock);
+        run_entry(e, true);
+        queue_release(q);
+        return;
+    }
     e->next = nullptr;
     if (p->tail)
         p->tail->next = e;
@@ -339,6 +365,116 @@ HRESULT task_queue_submit(TaskQueue* q, TaskPortId port, u32 delay_ms, void* con
     return S_OK;
 }
 
+// --- handle waits --------------------------------------------------------------------------------
+//
+// One native wait per registration. It is one-shot: only the dispatched callback re-arms it,
+// so a signaled manual-reset event can't fill an undrained port or run its callback concurrently.
+static void waiter_release(TaskWaiter* w) {
+    if (!InterlockedDecrement(&w->refs))
+        free(w);
+}
+
+static void CALLBACK dispatch_waiter(void* context, bool canceled) {
+    TaskWaiter* w = (TaskWaiter*)context;
+    TaskQueue* q = w->queue;
+    AcquireSRWLockExclusive(&q->waiter_lock);
+    if (w->wait) {
+        w->running_thread = GetCurrentThreadId();
+        ReleaseSRWLockExclusive(&q->waiter_lock);
+        w->callback(w->context, canceled);
+        AcquireSRWLockExclusive(&q->waiter_lock);
+        w->running_thread = 0;
+        WakeAllConditionVariable(&w->idle);
+        if (w->wait && !q->terminated)
+            SetThreadpoolWait(w->wait, w->handle, nullptr);
+    }
+    ReleaseSRWLockExclusive(&q->waiter_lock);
+    waiter_release(w);
+}
+
+static void CALLBACK waiter_signaled(PTP_CALLBACK_INSTANCE instance, void* context, PTP_WAIT, TP_WAIT_RESULT) {
+    TaskWaiter* w = (TaskWaiter*)context;
+    TaskQueue* q = w->queue;
+    // The last queue close drains the native waits before freeing q. Don't resurrect a queue
+    // whose last reference is already gone, or hold a permanent queue -> waiter -> queue cycle.
+    LONG refs;
+    do {
+        refs = q->refs;
+        if (!refs)
+            return;
+    } while (InterlockedCompareExchange(&q->refs, refs + 1, refs) != refs);
+    InterlockedIncrement(&w->refs);
+    // Immediate dispatch, monitors and the final queue release can all unregister this wait.
+    DisassociateCurrentThreadFromCallback(instance);
+    if (FAILED(task_queue_submit(q, w->port, 0, w, dispatch_waiter)))
+        waiter_release(w);
+    queue_release(q);
+}
+
+static void remove_waiters(TaskQueue* q, u64 token) {
+    AcquireSRWLockExclusive(&q->waiter_lock);
+    TaskWaiter** link = &q->waiters;
+    while (*link && token && (*link)->token != token)
+        link = &(*link)->next;
+    while (*link) {
+        TaskWaiter* w = *link;
+        *link = w->next;
+        PTP_WAIT wait = w->wait;
+        w->wait = nullptr; // queued deliveries may outlive unregister; never touch guest context
+        SetThreadpoolWait(wait, nullptr, nullptr);
+        while (w->running_thread && w->running_thread != GetCurrentThreadId())
+            SleepConditionVariableSRW(&w->idle, &q->waiter_lock, INFINITE, 0);
+        ReleaseSRWLockExclusive(&q->waiter_lock);
+        WaitForThreadpoolWaitCallbacks(wait, TRUE);
+        CloseThreadpoolWait(wait);
+        waiter_release(w);
+        if (token)
+            return;
+        AcquireSRWLockExclusive(&q->waiter_lock);
+    }
+    ReleaseSRWLockExclusive(&q->waiter_lock);
+}
+
+static HRESULT WINAPI XTaskQueueRegisterWaiter(RuntimeSelf, TaskQueue* q, u32 port, HANDLE handle,
+                                               void* context, TaskCallback* callback, u64* token) {
+    if (!valid_queue(q) || port > TASK_PORT_COMPLETION || !handle || handle == INVALID_HANDLE_VALUE ||
+        !callback || !token)
+        return E_INVALIDARG;
+    TaskWaiter* w = (TaskWaiter*)calloc(1, sizeof(TaskWaiter));
+    if (!w)
+        return E_OUTOFMEMORY;
+    w->wait = CreateThreadpoolWait(waiter_signaled, w, nullptr);
+    if (!w->wait) {
+        HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
+        free(w);
+        return hr;
+    }
+    w->refs = 1;
+    w->queue = q;
+    w->port = (TaskPortId)port;
+    w->handle = handle;
+    w->callback = callback;
+    w->context = context;
+    AcquireSRWLockExclusive(&q->waiter_lock);
+    if (q->terminated) {
+        ReleaseSRWLockExclusive(&q->waiter_lock);
+        CloseThreadpoolWait(w->wait);
+        free(w);
+        return E_ABORT;
+    }
+    *token = w->token = (u64)InterlockedIncrement64(&g_next_token);
+    w->next = q->waiters;
+    q->waiters = w;
+    SetThreadpoolWait(w->wait, handle, nullptr);
+    ReleaseSRWLockExclusive(&q->waiter_lock);
+    return S_OK;
+}
+
+static void WINAPI XTaskQueueUnregisterWaiter(RuntimeSelf, TaskQueue* q, u64 token) {
+    if (valid_queue(q) && token)
+        remove_waiters(q, token);
+}
+
 // Removes every pending callback submitted through q, from its ports and the delayed list.
 static TaskEntry* take_pending(TaskQueue* q) {
     TaskEntry* taken = nullptr;
@@ -394,6 +530,7 @@ struct TerminateRequest {
 
 static void finish_terminate(TaskQueue* q, void* context, void(CALLBACK* callback)(void*)) {
     wait_until_idle(q);
+    remove_waiters(q, 0);
     if (callback)
         callback(context);
 }
@@ -602,8 +739,8 @@ static const RuntimeMethod k_XTaskQueue_methods[] = {
     {17, "XTaskQueueCloseHandle", (void*)&XTaskQueueCloseHandle},
     {18, "XTaskQueueSubmitCallback", (void*)&XTaskQueueSubmitCallback},
     {19, "XTaskQueueSubmitDelayedCallback", (void*)&XTaskQueueSubmitDelayedCallback},
-    {20, "XTaskQueueRegisterWaiter", nullptr},
-    {21, "XTaskQueueUnregisterWaiter", nullptr},
+    {20, "XTaskQueueRegisterWaiter", (void*)&XTaskQueueRegisterWaiter},
+    {21, "XTaskQueueUnregisterWaiter", (void*)&XTaskQueueUnregisterWaiter},
     {22, "XTaskQueueTerminate", (void*)&XTaskQueueTerminate},
     {23, "XTaskQueueRegisterMonitor", (void*)&XTaskQueueRegisterMonitor},
     {24, "XTaskQueueUnregisterMonitor", (void*)&XTaskQueueUnregisterMonitor},

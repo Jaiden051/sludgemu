@@ -11,6 +11,7 @@
 #include "gpu/gpu_window.h"
 #include "gpu/rt_structures.h"
 #include "gpu/tile_pool.h"
+#include "hle/xgameruntime/task_queue.h"
 #include "test.h"
 
 int g_failures = 0;
@@ -4323,6 +4324,7 @@ void test_queue_abi();
 void test_command_list_abi();
 void test_pixel_link();
 void test_pad_script();
+void test_task_queue();
 void test_hid_pad();
 void test_frame_pacing();
 void test_clzero();
@@ -4335,6 +4337,7 @@ int main(int argc, char** argv) {
             cpu_only = true;
     }
     log_init(nullptr, LOG_LEVEL_WARN);
+    task_queue_init();
     if (!mem_init(GiB(1))) {
         printf("FAIL: mem_init\n");
         return 1;
@@ -4441,6 +4444,7 @@ int main(int argc, char** argv) {
     test_command_list_abi();
     test_pixel_link();
     test_pad_script();
+    test_task_queue();
     test_hid_pad();
     test_frame_pacing();
     test_clzero();

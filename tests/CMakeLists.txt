@@ -41,6 +41,7 @@ add_executable(sludgemu_tests
     view_records_test.cpp
     placed_targets_test.cpp
     pad_script_test.cpp
+    task_queue_test.cpp
     hid_pad_test.cpp
     sync_span_index_test.cpp
     depth_twins_test.cpp
@@ -103,6 +104,8 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/pixel_link.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/input/hid_pad.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/input/pad_script.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/async.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/task_queue.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xapu.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xdsp.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xma.cpp
