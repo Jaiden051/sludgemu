@@ -18,6 +18,18 @@ static bool read_exact(HANDLE pipe, void* dest, DWORD size) {
     return true;
 }
 
+// Explicit native sign-in needs only a selector, never the browser session. The host
+// runtime authenticates that user independently after verifying the registered title.
+bool xuser_read_selector(HANDLE pipe, u64* selected) {
+    DWORD size;
+    u64 id;
+    if (GetFileType(pipe) != FILE_TYPE_PIPE || !read_exact(pipe, &size, sizeof(size)) ||
+        size != sizeof(id) || !read_exact(pipe, &id, sizeof(id)) || !id || id == LOCAL_USER_XUID)
+        return false;
+    *selected = id;
+    return true;
+}
+
 static bool decode_profile(const u8* bytes, u32 length, AccountProvider* out, wchar_t* event_name) {
     if (length < 44 || memcmp(bytes, "SMU1", 4))
         return false;

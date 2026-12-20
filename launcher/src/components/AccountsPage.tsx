@@ -128,7 +128,9 @@ export function AccountsPage({ account, titles, launching, onNativeLaunch }: Pro
         <section className="space-y-3 rounded-xl border border-border p-5">
           <h2 className="text-sm font-medium">Native GDK sign-in (optional)</h2>
           <p className="text-xs leading-relaxed text-muted-foreground">
-            Only for trusted games with an authorized Windows GDK host identity. This opens a separate Xbox user picker instead of using your launcher account.
+            Only for trusted games with an authorized Windows GDK host identity. {profile?.xuid
+              ? "Windows must authenticate the same Xbox user shown above. Profile access alone cannot sign game requests."
+              : "Windows will ask you to select an Xbox account."}
           </p>
           {titles.length ? <div className="flex items-center gap-3">
             <Select value={selected} onValueChange={setSelected}>

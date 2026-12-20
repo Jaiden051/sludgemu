@@ -230,7 +230,7 @@ static HRESULT CALLBACK account_provider(XAsyncOp op, const XAsyncProviderData* 
     }
     auto* s = (AsyncState*)data->context;
     if (op == XASYNC_OP_GET_RESULT)
-        return g_account.native.result(s->account_op, data->buffer_size, data->buffer);
+        return g_account.native.result(s->account_op, data->buffer_size, data->buffer, nullptr);
     return S_OK;
 }
 
@@ -284,8 +284,8 @@ HRESULT WINAPI XAsyncGetResultSize(RuntimeSelf, XAsyncBlock* block, usize* size)
     return status;
 }
 
-HRESULT WINAPI XAsyncGetResult(RuntimeSelf, XAsyncBlock* block, const void* identity, usize buffer_size,
-                               void* buffer, usize* used) {
+static HRESULT get_result(XAsyncBlock* block, const void* identity, usize buffer_size,
+                          void* buffer, usize* used, void** payload) {
     if (used)
         *used = 0;
     if (!block)
@@ -299,7 +299,7 @@ HRESULT WINAPI XAsyncGetResult(RuntimeSelf, XAsyncBlock* block, const void* iden
 
     AsyncState* s = in->state;
     if (!s)
-        return status; // no payload, or already retrieved
+        return payload ? E_INVALIDARG : status; // no payload, or already retrieved
     if (identity && s->identity != identity) {
         LOG_E("xgr", "XAsyncGetResult: block %p belongs to %s", block,
               s->identity_name ? s->identity_name : "?");
@@ -309,11 +309,32 @@ HRESULT WINAPI XAsyncGetResult(RuntimeSelf, XAsyncBlock* block, const void* iden
         return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
 
     HRESULT hr;
-    call_provider(s, XASYNC_OP_GET_RESULT, buffer_size, buffer, &hr);
+    if (payload) {
+        if (s->provider != account_provider)
+            return E_INVALIDARG;
+        hr = g_account.native.result(s->account_op, buffer_size, buffer, payload);
+    } else {
+        call_provider(s, XASYNC_OP_GET_RESULT, buffer_size, buffer, &hr);
+    }
     if (SUCCEEDED(hr) && used)
         *used = s->result_size;
     cleanup(s);
     return FAILED(hr) ? hr : status;
+}
+
+HRESULT WINAPI XAsyncGetResult(RuntimeSelf, XAsyncBlock* block, const void* identity, usize size,
+                               void* buffer, usize* used) {
+    return get_result(block, identity, size, buffer, used, nullptr);
+}
+
+// Token/signature and endpoint policy are pointer graphs inside caller storage. Preserve the
+// exact base pointer returned by the host rather than assuming it equals the unaligned buffer.
+HRESULT async_account_result(XAsyncBlock* block, const void* identity, usize size, void* buffer,
+                             usize* used, void** payload) {
+    if (!payload || (size && !buffer))
+        return E_INVALIDARG;
+    *payload = nullptr;
+    return get_result(block, identity, size, buffer, used, payload);
 }
 
 void WINAPI XAsyncCancel(RuntimeSelf, XAsyncBlock* block) {

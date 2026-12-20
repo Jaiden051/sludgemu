@@ -59,6 +59,7 @@ struct Options {
     bool console;
     bool xbox_sign_in;
     bool launcher_profile;
+    bool selected_xbox_user;
     bool break_on_stub;
     bool gpu_debug;
     bool gpu_dred;
@@ -151,6 +152,9 @@ static bool parse_options(int argc, wchar_t** argv, Options* opt) {
             opt->console = true;
         } else if (wcscmp(a, L"--xbox-sign-in") == 0) {
             opt->xbox_sign_in = true;
+        } else if (wcscmp(a, L"--xbox-sign-in-selected") == 0) {
+            opt->xbox_sign_in = true;
+            opt->selected_xbox_user = true;
         } else if (wcscmp(a, L"--launcher-profile") == 0) {
             opt->launcher_profile = true;
         } else if (wcsncmp(a, L"--upscaler=", 11) == 0) {
@@ -312,9 +316,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     }
 
     // Consume the private launch pipe before console allocation or guest code can change stdin.
-    if (opt.launcher_profile) {
+    u64 selected = 0;
+    if (opt.launcher_profile || opt.selected_xbox_user) {
         HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
-        if (opt.xbox_sign_in || !xuser_read_profile(input)) {
+        if ((opt.launcher_profile && opt.xbox_sign_in) ||
+            !(opt.selected_xbox_user ? xuser_read_selector(input, &selected) : xuser_read_profile(input))) {
             error_box(L"%s", L"Cannot load the selected launcher profile. Check Accounts before playing.");
             return 1;
         }
@@ -353,7 +359,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     LOG_I("main", "title: %s (title id %s)", narrow, title.title_id[0] ? title.title_id : "unknown");
 
     if (opt.xbox_sign_in) {
-        HRESULT hr = xuser_sign_in(self_dir, title.title_id);
+        HRESULT hr = xuser_sign_in(self_dir, title.title_id, selected);
         if (FAILED(hr)) {
             const wchar_t* reason = L"Windows could not sign in the selected Xbox user.";
             if (hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND))
@@ -361,6 +367,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
                          L"registered title ID. Signing into the Xbox app alone is not sufficient.";
             else if (hr == HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND))
                 reason = L"Install the matching sludgemu_account.dll and Windows Gaming Runtime.";
+            else if (hr == (HRESULT)0x89245104L && selected)
+                reason = L"Sign into the Xbox app with the same account as the launcher.";
             else if (hr == E_ACCESSDENIED)
                 reason = L"Access denied. The host must be authorized for the requested title ID.";
             else if (hr == E_INVALIDARG)

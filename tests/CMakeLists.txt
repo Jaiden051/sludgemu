@@ -110,6 +110,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/async.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/task_queue.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/user.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/networking.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/launcher_profile.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xapu.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xdsp.cpp

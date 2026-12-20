@@ -77,6 +77,16 @@ Xbox profile consent. Neither authorizes a title or supplies request signatures.
 native sign-in. Choose **Use my offline saves for this launch** to play as the
 original local player. See [launcher accounts](../launcher/README.md#accounts).
 
+For an Xbox-enabled product you control, associate the Windows host with its
+Partner Center product using the MicrosoftGame.config Editor's Store Association
+Wizard. Verify the registered `TitleId`, `MSAAppId`, identity and publisher, and
+publish the Xbox services configuration to your test sandbox. For custom services,
+configure the publisher's relying party and map its endpoint under **Xbox services
+→ Gameplay settings → Single sign-on**. For PlayFab, follow the
+[title association instructions](https://learn.microsoft.com/en-us/xbox/playfab/identity/player-identity/platform-specific-authentication/xbox-live-add-on).
+Only the product owner can authorize its service integration. Adding Graph scopes
+to the launcher does not authorize requests for another publisher's product.
+
 ## Environment variables
 
 Set these for the `sludgemu.exe` process (PowerShell: `$env:NAME = "value"`).

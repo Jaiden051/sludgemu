@@ -12,7 +12,6 @@
 #include "gpu/presenter.h"
 #include "hle/xgameruntime/display_timeout.h"
 #include "hle/xgameruntime/launch.h"
-#include "hle/xgameruntime/user.h"
 
 // --- XGame ---------------------------------------------------------------------------------------
 
@@ -255,32 +254,6 @@ static bool WINAPI XGameRuntimeIsFeatureAvailable(RuntimeSelf, u32 feature) {
     return feature != FEATURE_GAME_STREAMING;
 }
 
-// --- networking ----------------------------------------------------------------------------------
-
-struct NetworkingConnectivityHint {
-    u32 connectivity_level; // 1 = None (offline console)
-    u32 connectivity_cost;  // 0 = Unknown
-    u32 iana_interface_type;
-    bool network_initialized;
-    bool approaching_data_limit;
-    bool over_data_limit;
-    bool roaming;
-};
-
-static_assert(sizeof(NetworkingConnectivityHint) == 16, "NetworkingConnectivityHint size mismatch");
-
-// Only a session connected to the host runtime can report its connectivity.
-static HRESULT WINAPI XNetworkingGetConnectivityHint(RuntimeSelf, NetworkingConnectivityHint* hint) {
-    if (!hint)
-        return E_INVALIDARG;
-    if (g_account.native_session())
-        return g_account.native.connectivity(hint);
-    memset(hint, 0, sizeof(*hint));
-    hint->connectivity_level = 1; // None
-    hint->network_initialized = true;
-    return S_OK;
-}
-
 // --- interface tables ----------------------------------------------------------------------------
 
 static const GUID k_XSystem_provider = {
@@ -397,33 +370,5 @@ static const RuntimeMethod k_XPersistentLocalStorage_methods[] = {
     {8, "XPersistentLocalStorageMountForPackage", nullptr},
 };
 extern const RuntimeApi g_runtime_api_XPersistentLocalStorage =
-    RUNTIME_API("XPersistentLocalStorage", &k_XPersistentLocalStorage_provider,
-                k_XPersistentLocalStorage_iids, k_XPersistentLocalStorage_methods);
-
-static const GUID k_XNetworking_provider = {
-    0x37e56907, 0x2f10, 0x41e8, {0xb7, 0x2f, 0x36, 0xed, 0xb1, 0x85, 0x33, 0x1a}};
-static const GUID k_XNetworking_iids[] = {
-    {0xbf2346b2, 0x39af, 0x4658, {0xb5, 0xea, 0x44, 0x71, 0x3c, 0x7e, 0x83, 0xb3}},
-};
-static const RuntimeMethod k_XNetworking_methods[] = {
-    {3, "XNetworkingQueryPreferredLocalUdpMultiplayerPort", nullptr},
-    {4, "XNetworkingQueryPreferredLocalUdpMultiplayerPortAsync", nullptr},
-    {5, "XNetworkingQueryPreferredLocalUdpMultiplayerPortAsyncResult", nullptr},
-    {6, "XNetworkingRegisterPreferredLocalUdpMultiplayerPortChanged", nullptr},
-    {7, "XNetworkingUnregisterPreferredLocalUdpMultiplayerPortChanged", nullptr},
-    {8, "XNetworkingQuerySecurityInformationForUrlAsync", nullptr},
-    {9, "XNetworkingQuerySecurityInformationForUrlAsyncResultSize", nullptr},
-    {10, "XNetworkingQuerySecurityInformationForUrlAsyncResult", nullptr},
-    {11, "XNetworkingQuerySecurityInformationForUrlUtf16Async", nullptr},
-    {12, "XNetworkingQuerySecurityInformationForUrlUtf16AsyncResultSize", nullptr},
-    {13, "XNetworkingQuerySecurityInformationForUrlUtf16AsyncResult", nullptr},
-    {14, "XNetworkingVerifyServerCertificate", nullptr},
-    {15, "XNetworkingGetConnectivityHint", (void*)&XNetworkingGetConnectivityHint},
-    {16, "XNetworkingRegisterConnectivityHintChanged", nullptr},
-    {17, "XNetworkingUnregisterConnectivityHintChanged", nullptr},
-    {18, "XNetworkingQueryConfigurationSetting", nullptr},
-    {19, "XNetworkingSetConfigurationSetting", nullptr},
-    {20, "XNetworkingQueryStatistics", nullptr},
-};
-extern const RuntimeApi g_runtime_api_XNetworking =
-    RUNTIME_API("XNetworking", &k_XNetworking_provider, k_XNetworking_iids, k_XNetworking_methods);
+    RUNTIME_API("XPersistentLocalStorage", &k_XPersistentLocalStorage_provider, k_XPersistentLocalStorage_iids,
+                k_XPersistentLocalStorage_methods);

@@ -65,7 +65,7 @@ export function previewLaunch(id: string, profile: Profile): Promise<LaunchPrevi
   return call("preview_launch", { id, profile }) as Promise<LaunchPreview>;
 }
 
-export type AccountMode = "profile" | "offline" | "native";
+export type AccountMode = "profile" | "offline" | "native" | "linked";
 export function launchTitle(id: string, mode: AccountMode): Promise<{ pid: number }> {
   return call("launch_title", { id, mode }) as Promise<{ pid: number }>;
 }

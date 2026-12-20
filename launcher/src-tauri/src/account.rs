@@ -40,6 +40,13 @@ pub fn selection() -> Result<Arc<Vec<u8>>, String> {
         .ok_or_else(|| "No verified profile. Check Accounts before playing.".into())
 }
 
+// SMU1 has a four-byte format tag and 32-byte session generation before the XUID.
+// A Microsoft-only save key is never a selector for the native account picker.
+pub fn xbox_selector(bytes: &[u8]) -> Result<&[u8], String> {
+    bytes.get(36..44).filter(|id| id.iter().any(|b| *b != 0))
+        .ok_or_else(|| "Connect the Xbox profile before using native sign-in.".into())
+}
+
 fn snapshot(profile: &Profile) -> Result<Option<Arc<Vec<u8>>>, String> {
     let invalid = "Invalid launcher profile. Refresh the account.";
     if profile.snapshot.is_empty() {
@@ -155,6 +162,9 @@ mod tests {
         };
         assert_eq!(snapshot(&profile).unwrap().unwrap().as_slice(), &bytes);
         assert!(serde_json::to_value(&profile).unwrap().get("snapshot").is_none());
+        assert!(xbox_selector(&bytes).is_err());
+        bytes[36..44].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(xbox_selector(&bytes).unwrap(), &u64::MAX.to_le_bytes());
         profile.xuid = "42".into();
         assert!(snapshot(&profile).is_err());
     }

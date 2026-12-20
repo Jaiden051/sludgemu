@@ -16,6 +16,7 @@ extern const RuntimeApi g_runtime_api_XUser;
 extern const RuntimeApi g_runtime_api_XUserGamertag;
 extern const RuntimeApi g_runtime_api_XUserDevice;
 extern const RuntimeApi g_runtime_api_XGameSave;
+extern const RuntimeApi g_runtime_api_XNetworking;
 
 #define E_GAMEUSER_USER_NOT_FOUND     ((HRESULT)0x89245104L)
 #define E_GAMEUSER_FAILED_TO_RESOLVE  ((HRESULT)0x89245107L)
@@ -428,6 +429,61 @@ int test_account_fixture(bool wait_for_signout) {
     return g_failures ? 1 : 0;
 }
 
+static void CALLBACK count_offline(void* context, const NetworkHint* hint) {
+    CHECK(hint && hint->initialized && hint->level == 1);
+    ++*(int*)context;
+}
+
+static void test_network_policy(TaskQueue* queue) {
+    const auto& api = g_runtime_api_XNetworking;
+    using SubscribeHint = HRESULT(WINAPI*)(RuntimeSelf, TaskQueue*, void*, NetworkChanged*, u64*);
+    using Query = HRESULT(WINAPI*)(RuntimeSelf, const char*, XAsyncBlock*);
+    using QueryWide = HRESULT(WINAPI*)(RuntimeSelf, const wchar_t*, XAsyncBlock*);
+    using Verify = HRESULT(WINAPI*)(RuntimeSelf, void*, const void*);
+    using GetHint = HRESULT(WINAPI*)(RuntimeSelf, NetworkHint*);
+    auto subscribe = runtime_method<SubscribeHint>(api, 16);
+    auto remove = runtime_method<Unsubscribe>(api, 17);
+    NetworkHint hint = {};
+    CHECK(runtime_method<GetHint>(api, 15)(nullptr, &hint) == S_OK && hint.initialized && hint.level == 1);
+    int delivered = 0;
+    u64 live = 0, canceled = 0;
+    CHECK(subscribe(nullptr, queue, &delivered, count_offline, &live) == S_OK);
+    CHECK(subscribe(nullptr, queue, &delivered, count_offline, &canceled) == S_OK);
+    CHECK(remove(nullptr, canceled, true));
+    CHECK(!delivered);
+    run_port(queue, TASK_PORT_COMPLETION);
+    run_port(queue, TASK_PORT_COMPLETION);
+    CHECK(delivered == 1 && remove(nullptr, live, true));
+    XAsyncBlock block = {};
+    block.queue = queue;
+    HRESULT offline = HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE);
+    CHECK(runtime_method<Query>(api, 8)(nullptr, "", &block) == E_INVALIDARG);
+    CHECK(runtime_method<Query>(api, 8)(nullptr, "https://example.invalid/", &block) == offline);
+    CHECK(runtime_method<QueryWide>(api, 11)(nullptr, L"https://example.invalid/", &block) == offline);
+    CHECK(runtime_method<Verify>(api, 14)(nullptr, nullptr, &hint) == E_INVALIDARG);
+    CHECK(runtime_method<Verify>(api, 14)(nullptr, &block, &hint) == offline);
+}
+
+static void test_selector() {
+    const u64 selectors[] = {0, LOCAL_USER_XUID, UNKNOWN_XUID};
+    for (u64 id : selectors) {
+        HANDLE read_end, write_end;
+        if (!CreatePipe(&read_end, &write_end, nullptr, 0)) {
+            CHECK(false);
+            return;
+        }
+        u32 n = sizeof(id);
+        DWORD written;
+        CHECK(WriteFile(write_end, &n, sizeof(n), &written, nullptr));
+        CHECK(WriteFile(write_end, &id, sizeof(id), &written, nullptr));
+        CloseHandle(write_end);
+        u64 selected = 0;
+        CHECK(xuser_read_selector(read_end, &selected) == (id == UNKNOWN_XUID));
+        CHECK(selected == (id == UNKNOWN_XUID ? id : 0));
+        CloseHandle(read_end);
+    }
+}
+
 void test_user() {
     FnQueueCreate create = xtask_queue<FnQueueCreate>(12);
     FnQueueClose close_queue = xtask_queue<FnQueueClose>(17);
@@ -438,6 +494,8 @@ void test_user() {
         return;
 
     test_offline_fallback();
+    test_selector();
+    test_network_policy(queue);
     test_user_events(queue);
     test_selection(queue);
     test_association(queue);

@@ -3,6 +3,7 @@
 #include "hle/xgameruntime/host_account.h"
 
 #include <XGame.h>
+#include <XGameErr.h>
 #include <XGameRuntimeInit.h>
 #include <XNetworking.h>
 #include <stdlib.h>
@@ -10,6 +11,7 @@
 // Keep the launch user alive until the first guest selection takes ownership. Other users
 // stay alive only through guest handles and outstanding requests against those handles.
 static XUserHandle launch_user;
+static u64 linked_user;
 static SRWLOCK users_lock = SRWLOCK_INIT;
 struct AccountUser {
     AccountUser* next;
@@ -128,8 +130,9 @@ static void CALLBACK completed(XAsyncBlock* block) {
         switch (op->call) {
         case AccountCall::Add:
         case AccountCall::AddById:
-            hr = op->call == AccountCall::Add ? XUserAddResult(block, &op->added)
-                                              : XUserAddByIdWithUiResult(block, &op->added);
+            if (!op->added)
+                hr = op->call == AccountCall::Add ? XUserAddResult(block, &op->added)
+                                                  : XUserAddByIdWithUiResult(block, &op->added);
             if (SUCCEEDED(hr))
                 op->bytes = sizeof(AccountUser*);
             break;
@@ -137,6 +140,12 @@ static void CALLBACK completed(XAsyncBlock* block) {
         case AccountCall::Token: hr = XUserGetTokenAndSignatureResultSize(block, &op->bytes); break;
         case AccountCall::TokenWide: hr = XUserGetTokenAndSignatureUtf16ResultSize(block, &op->bytes); break;
         case AccountCall::Picture: hr = XUserGetGamerPictureResultSize(block, &op->bytes); break;
+        case AccountCall::Security:
+            hr = XNetworkingQuerySecurityInformationForUrlAsyncResultSize(block, &op->bytes);
+            break;
+        case AccountCall::SecurityWide:
+            hr = XNetworkingQuerySecurityInformationForUrlUtf16AsyncResultSize(block, &op->bytes);
+            break;
         case AccountCall::ResolvePrivilege: hr = XUserResolvePrivilegeWithUiResult(block); break;
         case AccountCall::ResolveIssue: hr = XUserResolveIssueWithUiResult(block); break;
         case AccountCall::ResolveIssueWide: hr = XUserResolveIssueWithUiUtf16Result(block); break;
@@ -161,6 +170,15 @@ static HRESULT start(const AccountRequest& r, AccountCompletion complete, void* 
     auto options = (XUserGetTokenAndSignatureOptions)r.options;
     switch (r.call) {
     case AccountCall::Add:
+        // A linked launch already added the requested user. Never silently replace it with
+        // a different Windows default, even if the linked account has since signed out.
+        if (linked_user && r.options == (u32)XUserAddOptions::AddDefaultUserSilently) {
+            return XAsyncRun(&op->async, [](XAsyncBlock* block) -> HRESULT {
+                auto* pending = (AccountOperation*)block->context;
+                HRESULT status = XUserFindUserById(linked_user, &pending->added);
+                return status == E_GAMEUSER_USER_NOT_FOUND ? E_GAMEUSER_NO_DEFAULT_USER : status;
+            });
+        }
         return XUserAddAsync((XUserAddOptions)r.options, &op->async);
     case AccountCall::AddById:
         return XUserAddByIdWithUiAsync(r.xuid, &op->async);
@@ -174,6 +192,10 @@ static HRESULT start(const AccountRequest& r, AccountCompletion complete, void* 
             r.header_count, (const XUserGetTokenAndSignatureUtf16HttpHeader*)r.headers, r.body_size, r.body, &op->async);
     case AccountCall::Picture:
         return XUserGetGamerPictureAsync(user, (XUserGamerPictureSize)r.options, &op->async);
+    case AccountCall::Security:
+        return XNetworkingQuerySecurityInformationForUrlAsync((const char*)r.url, &op->async);
+    case AccountCall::SecurityWide:
+        return XNetworkingQuerySecurityInformationForUrlUtf16Async((const wchar_t*)r.url, &op->async);
     case AccountCall::ResolvePrivilege:
         return XUserResolvePrivilegeWithUiAsync(user, (XUserPrivilegeOptions)r.options,
                                                 (XUserPrivilege)r.privilege, &op->async);
@@ -186,7 +208,7 @@ static HRESULT start(const AccountRequest& r, AccountCompletion complete, void* 
 }
 
 // Retrieve directly into the caller's buffer: token and signature pointers refer into it.
-static HRESULT result(AccountOperation* op, usize size, void* buffer) {
+static HRESULT result(AccountOperation* op, usize size, void* buffer, void** payload) {
     HRESULT hr;
     switch (op->call) {
     case AccountCall::Add:
@@ -199,11 +221,25 @@ static HRESULT result(AccountOperation* op, usize size, void* buffer) {
     case AccountCall::Token: {
         XUserGetTokenAndSignatureData* data;
         hr = XUserGetTokenAndSignatureResult(&op->async, size, buffer, &data, nullptr);
+        if (SUCCEEDED(hr) && payload)
+            *payload = data;
         break;
     }
     case AccountCall::TokenWide: {
         XUserGetTokenAndSignatureUtf16Data* data;
         hr = XUserGetTokenAndSignatureUtf16Result(&op->async, size, buffer, &data, nullptr);
+        if (SUCCEEDED(hr) && payload)
+            *payload = data;
+        break;
+    }
+    case AccountCall::Security:
+    case AccountCall::SecurityWide: {
+        XNetworkingSecurityInformation* info;
+        hr = op->call == AccountCall::Security
+            ? XNetworkingQuerySecurityInformationForUrlAsyncResult(&op->async, size, nullptr, (u8*)buffer, &info)
+            : XNetworkingQuerySecurityInformationForUrlUtf16AsyncResult(&op->async, size, nullptr, (u8*)buffer, &info);
+        if (SUCCEEDED(hr) && payload)
+            *payload = info;
         break;
     }
     case AccountCall::Picture:
@@ -223,7 +259,7 @@ static void release(AccountOperation* op) {
     else if (op->bytes) {
         usize bytes = op->bytes;
         if (void* discard = malloc(bytes)) {
-            result(op, bytes, discard);
+            result(op, bytes, discard, nullptr);
             SecureZeroMemory(discard, bytes);
             free(discard);
         }
@@ -242,7 +278,7 @@ static void shutdown_account() {
 }
 
 extern "C" __declspec(dllexport) HRESULT sludge_account_sign_in(u32 expected, HostAccount* account,
-                                                               usize size, AccountChange change) {
+                                                               usize size, AccountChange change, u64 selected) {
     if (!expected || !account || size != sizeof(HostAccount) || !change)
         return E_INVALIDARG;
     HRESULT hr = XGameRuntimeInitialize();
@@ -256,15 +292,17 @@ extern "C" __declspec(dllexport) HRESULT sludge_account_sign_in(u32 expected, Ho
     // to the host runtime or ask the user to sign in under an unrelated application identity.
     XAsyncBlock add = {};
     if (SUCCEEDED(hr))
-        hr = XUserAddAsync(XUserAddOptions::None, &add);
+        hr = selected ? XUserAddByIdWithUiAsync(selected, &add) : XUserAddAsync(XUserAddOptions::None, &add);
     if (SUCCEEDED(hr))
         hr = XAsyncGetStatus(&add, true);
     if (SUCCEEDED(hr))
-        hr = XUserAddResult(&add, &launch_user);
+        hr = selected ? XUserAddByIdWithUiResult(&add, &launch_user) : XUserAddResult(&add, &launch_user);
     u64 id = 0;
     XUserLocalId local_id = {};
     if (SUCCEEDED(hr))
         hr = XUserGetId(launch_user, &id);
+    if (SUCCEEDED(hr) && selected && selected != id)
+        hr = E_ACCESSDENIED;
     if (SUCCEEDED(hr))
         hr = XUserGetLocalId(launch_user, &local_id);
     if (SUCCEEDED(hr)) {
@@ -275,6 +313,7 @@ extern "C" __declspec(dllexport) HRESULT sludge_account_sign_in(u32 expected, Ho
         shutdown_account();
         return FAILED(hr) ? hr : E_ACCESSDENIED;
     }
+    linked_user = selected;
     *account = {
         id,
         [](AccountUser* key, u32* out) {
@@ -320,6 +359,19 @@ extern "C" __declspec(dllexport) HRESULT sludge_account_sign_in(u32 expected, Ho
         XUserIsSignOutPresent, local_id.value,
         [](void** out) { return XUserGetSignOutDeferral((XUserSignOutDeferralHandle*)out); },
         [](void* handle) { XUserCloseSignOutDeferralHandle((XUserSignOutDeferralHandle)handle); },
+        [](void* request, const void* info) {
+            return XNetworkingVerifyServerCertificate(request, (const XNetworkingSecurityInformation*)info);
+        },
+        [](void* context, NetworkChanged* callback, u64* token) {
+            static_assert(sizeof(NetworkHint) == sizeof(XNetworkingConnectivityHint));
+            XTaskQueueRegistrationToken registration_token = {};
+            HRESULT status = XNetworkingRegisterConnectivityHintChanged(nullptr, context,
+                (XNetworkingConnectivityHintChangedCallback*)callback, &registration_token);
+            if (SUCCEEDED(status))
+                *token = registration_token.token;
+            return status;
+        },
+        [](u64 token) { XNetworkingUnregisterConnectivityHintChanged({token}, false); },
     };
     return S_OK;
 }

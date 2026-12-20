@@ -121,7 +121,7 @@ static u64 g_pad_user = LOCAL_USER_LOCAL_ID;
 static SRWLOCK g_change_lock = SRWLOCK_INIT;
 static void associate_pad(u64 local_id, u64 removing = 0);
 
-HRESULT xuser_sign_in(const wchar_t* exe_dir, const char* title_id) {
+HRESULT xuser_sign_in(const wchar_t* exe_dir, const char* title_id, u64 selected) {
     if (g_account.kind != AccountKind::Offline)
         return HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED);
     if (!_strnicmp(title_id, "0x", 2))
@@ -142,7 +142,7 @@ HRESULT xuser_sign_in(const wchar_t* exe_dir, const char* title_id) {
         return HRESULT_FROM_WIN32(GetLastError());
     auto sign_in = (AccountSignIn)GetProcAddress(module, "sludge_account_sign_in");
     HostAccount account = {};
-    HRESULT hr = sign_in ? sign_in(expected, &account, sizeof(account), xuser_notify_change)
+    HRESULT hr = sign_in ? sign_in(expected, &account, sizeof(account), xuser_notify_change, selected)
                          : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
     if (SUCCEEDED(hr) && account.xuid == LOCAL_USER_XUID) {
         account.shutdown();
@@ -479,14 +479,8 @@ static HRESULT WINAPI XUserGetTokenAndSignatureAsync(RuntimeSelf, UserHandle use
 template <typename Char>
 static HRESULT WINAPI XUserGetTokenAndSignatureResult(RuntimeSelf, XAsyncBlock* async, usize size,
                                                       void* buffer, void** result, usize* used) {
-    if (!result || (size && !buffer))
-        return E_INVALIDARG;
-    *result = nullptr;
-    HRESULT hr = XAsyncGetResult(nullptr, async, (void*)&XUserGetTokenAndSignatureAsync<Char>, size, buffer,
-                                 used);
-    if (SUCCEEDED(hr))
-        *result = buffer;
-    return hr;
+    return async_account_result(async, (void*)&XUserGetTokenAndSignatureAsync<Char>, size, buffer,
+                                used, result);
 }
 
 static HRESULT CALLBACK profile_picture(XAsyncOp op, const XAsyncProviderData* data) {
@@ -563,6 +557,8 @@ struct Subscription {
     ChangeCallback* callback;
     DeviceCallback* device;
     ActiveChange* running;
+    NetworkChanged* network;
+    u64 network_token;
 };
 // Windows only grants a deferral during its SigningOut callback. Guest callbacks run later
 // on their own queues, so share the native deferral until every delivery and guest hold ends.
@@ -610,6 +606,7 @@ struct ChangeDelivery {
     u32 event;
     SignOutHold* hold;
     u64 old_id;
+    NetworkHint hint;
 };
 static CONDITION_VARIABLE g_change_idle = CONDITION_VARIABLE_INIT;
 static Subscription* g_changes;
@@ -635,7 +632,8 @@ static void CALLBACK deliver_change(void* context, bool canceled) {
     free(context);
     AcquireSRWLockExclusive(&g_change_lock);
     Subscription* sub = *find_change(delivery.token);
-    if (!canceled && sub && (sub->callback || sub->device)) {
+    if (!canceled && sub && (sub->callback || sub->device || sub->network)) {
+        NetworkChanged* network = sub->network;
         ChangeCallback* callback = sub->callback;
         DeviceCallback* device = sub->device;
         ActiveChange active = {sub->running, GetCurrentThreadId()};
@@ -646,7 +644,9 @@ static void CALLBACK deliver_change(void* context, bool canceled) {
             previous = g_callback_hold.get();
             g_callback_hold.set((uptr)delivery.hold);
         }
-        if (device) {
+        if (network) {
+            network(sub->context, &delivery.hint);
+        } else if (device) {
             DeviceAssociation change = {{}, {delivery.old_id}, {delivery.local_id}};
             memcpy(change.device_id, gameinput_virtual_gamepad_id(), sizeof(change.device_id));
             device(sub->context, &change);
@@ -660,7 +660,7 @@ static void CALLBACK deliver_change(void* context, bool canceled) {
         while (*link != &active)
             link = &(*link)->next;
         *link = active.next;
-        if (!sub->running && !sub->callback && !sub->device)
+        if (!sub->running && !sub->callback && !sub->device && !sub->network)
             retire_change(find_change(delivery.token));
     }
     ReleaseSRWLockExclusive(&g_change_lock);
@@ -734,8 +734,8 @@ void xuser_notify_change(u64 local_id, u32 event) {
 }
 
 static HRESULT register_change(TaskQueue* queue, void* context, ChangeCallback* callback,
-                               DeviceCallback* device, RegistrationToken* token) {
-    if ((!callback && !device) || !token)
+                               DeviceCallback* device, RegistrationToken* token, NetworkChanged* network = nullptr) {
+    if ((!callback && !device && !network) || !token)
         return E_INVALIDARG;
     TaskQueue* target = task_queue_acquire(queue);
     if (!target)
@@ -746,7 +746,7 @@ static HRESULT register_change(TaskQueue* queue, void* context, ChangeCallback* 
         return E_OUTOFMEMORY;
     }
     AcquireSRWLockExclusive(&g_change_lock);
-    *sub = {g_changes, ++g_next_change, target, context, callback, device, nullptr};
+    *sub = {g_changes, ++g_next_change, target, context, callback, device, nullptr, network, 0};
     g_changes = sub;
     token->value = sub->token;
     ChangeDelivery* replay = device && g_pad_user ? snapshot_change(sub, nullptr, g_pad_user, 0, 0) : nullptr;
@@ -760,11 +760,15 @@ static HRESULT WINAPI XUserRegisterForChangeEvent(RuntimeSelf, TaskQueue* queue,
     return register_change(queue, context, callback, nullptr, token);
 }
 
-static bool WINAPI XUserUnregisterForChangeEvent(RuntimeSelf, RegistrationToken token, bool wait) {
+static bool unregister_change(RegistrationToken token, bool wait, bool network) {
+    u64 native = 0;
     AcquireSRWLockExclusive(&g_change_lock);
     Subscription** link = find_change(token.value);
     bool done = true;
-    if (*link) {
+    if (*link && (network ? !(*link)->callback && !(*link)->device : !(*link)->network)) {
+        native = (*link)->network_token;
+        (*link)->network_token = 0;
+        (*link)->network = nullptr;
         (*link)->callback = nullptr;
         (*link)->device = nullptr;
         for (auto* active = (*link)->running; active; active = active->next) {
@@ -781,7 +785,62 @@ static bool WINAPI XUserUnregisterForChangeEvent(RuntimeSelf, RegistrationToken 
         }
     }
     ReleaseSRWLockExclusive(&g_change_lock);
+    if (native)
+        g_account.native.unwatch_network(native);
     return done;
+}
+
+static bool WINAPI XUserUnregisterForChangeEvent(RuntimeSelf, RegistrationToken token, bool wait) {
+    return unregister_change(token, wait, false);
+}
+
+bool network_unsubscribe(u64 token, bool wait) {
+    return unregister_change({token}, wait, true);
+}
+
+// Pass only a registration number to the host. A late notification after unregister
+// cannot dereference a retired subscription or guest context.
+static void CALLBACK network_changed(void* key, const NetworkHint* hint) {
+    ChangeDelivery* pending = nullptr;
+    AcquireSRWLockShared(&g_change_lock);
+    Subscription* sub = *find_change((u64)key);
+    if (sub && sub->network) {
+        pending = snapshot_change(sub, nullptr, 0, 0, 0);
+        pending->hint = *hint;
+    }
+    ReleaseSRWLockShared(&g_change_lock);
+    submit_changes(pending);
+}
+
+HRESULT network_subscribe(TaskQueue* queue, void* context, NetworkChanged* callback, u64* token) {
+    if (!token || !callback)
+        return E_INVALIDARG;
+    RegistrationToken id;
+    HRESULT hr = register_change(queue, context, nullptr, nullptr, &id, callback);
+    if (FAILED(hr))
+        return hr;
+    *token = id.value;
+    if (!g_account.native_session()) {
+        network_changed((void*)id.value, &offline_hint);
+        return S_OK;
+    }
+    u64 native = 0;
+    hr = g_account.native.watch_network((void*)id.value, network_changed, &native);
+    if (FAILED(hr)) {
+        network_unsubscribe(id.value, true);
+        *token = 0;
+        return hr;
+    }
+    // Initial delivery can unregister inline before the native token is returned.
+    AcquireSRWLockExclusive(&g_change_lock);
+    Subscription* sub = *find_change(id.value);
+    bool keep = sub && sub->network;
+    if (keep)
+        sub->network_token = native;
+    ReleaseSRWLockExclusive(&g_change_lock);
+    if (!keep)
+        g_account.native.unwatch_network(native);
+    return S_OK;
 }
 
 // --- device association --------------------------------------------------------------------------

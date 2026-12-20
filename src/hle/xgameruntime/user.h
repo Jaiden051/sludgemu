@@ -22,7 +22,12 @@ struct AccountProvider {
 };
 extern AccountProvider g_account;
 bool xuser_read_profile(HANDLE pipe);
-HRESULT xuser_sign_in(const wchar_t* exe_dir, const char* title_id);
+bool xuser_read_selector(HANDLE pipe, u64* selected);
+HRESULT xuser_sign_in(const wchar_t* exe_dir, const char* title_id, u64 selected = 0);
+struct TaskQueue;
+constexpr NetworkHint offline_hint = {1, 0, 0, true}; // initialized, no connectivity, unknown cost
+HRESULT network_subscribe(TaskQueue* queue, void* context, NetworkChanged* callback, u64* token);
+bool network_unsubscribe(u64 token, bool wait);
 void xuser_notify_change(u64 local_id, u32 event);
 
 // Stable ID for the offline profile only. Native sign-in uses the account's own XUID.

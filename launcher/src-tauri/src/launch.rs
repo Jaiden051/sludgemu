@@ -12,6 +12,7 @@ pub enum AccountMode {
     Offline,
     Profile,
     Native,
+    Linked,
 }
 
 fn spawn_runtime(command: &mut Command, snapshot: Option<&[u8]>) -> Result<std::process::Child, String> {
@@ -245,12 +246,17 @@ pub fn launch_blocking(
             Some(crate::account::selection()?)
         }
         AccountMode::Offline => None,
-        AccountMode::Native => {
+        AccountMode::Native | AccountMode::Linked => {
             if !exe.with_file_name("sludgemu_account.dll").is_file() {
                 return Err("Native Xbox sign-in requires the optional Windows GDK account DLL.".into());
             }
-            command.arg("--xbox-sign-in");
-            None
+            if matches!(mode, AccountMode::Linked) {
+                command.arg("--xbox-sign-in-selected");
+                Some(crate::account::selection()?)
+            } else {
+                command.arg("--xbox-sign-in");
+                None
+            }
         }
     };
     command.args(&args);
@@ -262,7 +268,11 @@ pub fn launch_blocking(
             command.current_dir(dir);
         }
     }
-    let child = spawn_runtime(&mut command, snapshot.as_ref().map(|s| s.as_slice()))?;
+    let payload = match (mode, snapshot.as_ref()) {
+        (AccountMode::Linked, Some(bytes)) => Some(crate::account::xbox_selector(bytes)?),
+        (_, snapshot) => snapshot.map(|bytes| bytes.as_slice()),
+    };
+    let child = spawn_runtime(&mut command, payload)?;
     Ok(child.id())
 }
 

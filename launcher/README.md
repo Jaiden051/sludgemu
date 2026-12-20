@@ -36,6 +36,9 @@ To use the original local player, sign out or select **Use my offline saves
 for this launch**. A failed restore does not silently select different saves.
 For a trusted game, **Launch with Xbox sign-in** explicitly opts into the
 [separate Windows GDK flow](../docs/USAGE.md#xbox-sign-in) for one launch.
+With a connected Xbox profile this asks Windows to authenticate that same user.
+Without one, Windows offers its own picker. Neither mode substitutes a launcher
+token for a title credential.
 
 The optional `account` folder is built by CMake with .NET SDK 10 or later
 and needs the .NET 10 Desktop Runtime. For standalone launcher development,

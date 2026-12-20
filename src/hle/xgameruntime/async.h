@@ -13,6 +13,8 @@ struct XAsyncBlock;
 struct AccountRequest;
 
 HRESULT async_begin_account(XAsyncBlock* block, const void* identity, const AccountRequest& request);
+HRESULT async_account_result(XAsyncBlock* block, const void* identity, usize size, void* buffer,
+                             usize* used, void** payload);
 
 typedef void CALLBACK XAsyncCompletionRoutine(XAsyncBlock* block);
 typedef HRESULT CALLBACK XAsyncWork(XAsyncBlock* block);

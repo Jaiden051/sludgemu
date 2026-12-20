@@ -274,6 +274,7 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/xgameruntime/async.h
     hle/xgameruntime/async.cpp
     hle/xgameruntime/system.cpp
+    hle/xgameruntime/networking.cpp
     hle/xgameruntime/display_timeout.cpp
     hle/xgameruntime/display_timeout.h
     hle/xgameruntime/launch.cpp

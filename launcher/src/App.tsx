@@ -185,7 +185,10 @@ export function App() {
         if (!account.profile?.ready && (account.error || account.profile?.name))
           throw new Error("Open Accounts to refresh your profile or select offline saves.");
       }
-      await launchTitle(id, xboxSignIn ? "native" : !account.offline && account.profile?.ready ? "profile" : "offline");
+      const mode = xboxSignIn
+        ? (account.profile?.xuid ? "linked" : "native")
+        : (!account.offline && account.profile?.ready ? "profile" : "offline");
+      await launchTitle(id, mode);
       await getCurrentWindow().close();
     } catch (e) {
       setLaunching(null);

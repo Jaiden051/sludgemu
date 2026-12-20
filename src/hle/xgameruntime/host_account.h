@@ -7,7 +7,7 @@
 // Only a title-authorized provider can supply this table. Selection never retargets a live handle.
 struct AccountUser;
 enum class AccountCall { Token, TokenWide, Picture, ResolvePrivilege, ResolveIssue, ResolveIssueWide,
-                         Add, AddById, SignOut };
+                         Add, AddById, SignOut, Security, SecurityWide };
 struct AccountRequest {
     AccountCall call;
     u32 options;
@@ -24,6 +24,11 @@ struct AccountRequest {
 
 struct AccountOperation;
 using AccountCompletion = void (*)(void* context, HRESULT status, usize bytes);
+struct NetworkHint {
+    u32 level, cost, interface_type;
+    bool initialized, approaching_limit, over_limit, roaming;
+};
+using NetworkChanged = void CALLBACK(void*, const NetworkHint*);
 struct HostAccount {
     u64 xuid;
     HRESULT (*state)(AccountUser*, u32*);
@@ -33,7 +38,7 @@ struct HostAccount {
     HRESULT (*privilege)(AccountUser*, u32, u32, bool*, u32*);
     HRESULT (*connectivity)(void*);
     HRESULT (*start)(const AccountRequest&, AccountCompletion, void*, AccountOperation**);
-    HRESULT (*result)(AccountOperation*, usize, void*);
+    HRESULT (*result)(AccountOperation*, usize, void*, void**);
     void (*cancel)(AccountOperation*);
     void (*release)(AccountOperation*);
     void (*shutdown)();
@@ -49,6 +54,9 @@ struct HostAccount {
     u64 initial_local_id;
     HRESULT (*deferral)(void**);
     void (*close_deferral)(void*);
+    HRESULT (*verify_certificate)(void*, const void*);
+    HRESULT (*watch_network)(void*, NetworkChanged*, u64*);
+    void (*unwatch_network)(u64);
 };
 using AccountChange = void (*)(u64 local_id, u32 event);
-using AccountSignIn = HRESULT (*)(u32 title_id, HostAccount* account, usize size, AccountChange change);
+using AccountSignIn = HRESULT (*)(u32 title_id, HostAccount* account, usize size, AccountChange change, u64 selected);
