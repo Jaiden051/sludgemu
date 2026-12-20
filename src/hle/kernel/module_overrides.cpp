@@ -73,6 +73,7 @@ static HMODULE WINAPI hk_LoadLibraryA(LPCSTR name) { return hk_LoadLibraryExA(na
 static BOOL WINAPI hk_FreeLibrary(HMODULE h) {
     if (hle_module_from_handle(h) || g_loader.find_by_handle(h))
         return TRUE;
+    g_loader.forget_host_runtime_module(h);
     return FreeLibrary(h);
 }
 

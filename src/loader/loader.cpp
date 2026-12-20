@@ -27,6 +27,9 @@ static const char* const k_host_runtime_dlls[] = {
     "vccorlib140.dll",          "ucrtbase.dll",
 };
 
+static_assert(ARRAY_COUNT(k_host_runtime_dlls) == k_host_runtime_dll_count,
+              "keep k_host_runtime_dll_count in step with k_host_runtime_dlls");
+
 static bool is_host_runtime_dll(const char* name) {
     for (u32 i = 0; i < ARRAY_COUNT(k_host_runtime_dlls); i++)
         if (str_ieq(name, k_host_runtime_dlls[i]))
@@ -187,10 +190,9 @@ ModuleRef Loader::open_module(const char* dll_name) {
     if (ref.host) {
         ref.kind = MODULE_HOST;
         remember_host_module(ref.host, name);
-        if (is_host_runtime_dll(name)) {
-            if (u32 runtime_patched = patch_host_runtime_modules())
-                LOG_I("loader", "host runtime: %u interoperability imports redirected", runtime_patched);
-        }
+        // Any host load may have pulled runtime DLLs in as dependencies.
+        if (u32 runtime_patched = patch_host_runtime_modules())
+            LOG_I("loader", "host runtime: %u interoperability imports redirected", runtime_patched);
         return ref;
     }
     LOG_E("loader", "module %s not found anywhere (error %lu)", name, GetLastError());
@@ -348,8 +350,12 @@ u32 Loader::apply_host_runtime_overrides(HMODULE module) {
 }
 
 // The runtime DLLs import each other, so the native loader can pull some of them in as
-// dependencies before any goes through open_module. Patch the whole family that is in the
-// process, not just the module the title asked for.
+// dependencies before any goes through open_module. Pick up the family members that are in the
+// process and not redirected yet, not just the module the title asked for.
+//
+// A member is redirected once: its IAT belongs to the module the loader mapped, so a handle
+// already recorded needs no second walk. Two threads that both miss the record write the same
+// entries, which is harmless.
 u32 Loader::patch_host_runtime_modules() {
     u32 patched = 0;
     for (u32 i = 0; i < ARRAY_COUNT(k_host_runtime_dlls); i++) {
@@ -358,10 +364,19 @@ u32 Loader::patch_host_runtime_modules() {
         HMODULE h = GetModuleHandleW(wname);
         if (!h)
             continue;
+        if (m_host_runtime_patched[i].load(std::memory_order_acquire) == h)
+            continue;
         remember_host_module(h, k_host_runtime_dlls[i]);
         patched += apply_host_runtime_overrides(h);
+        m_host_runtime_patched[i].store(h, std::memory_order_release);
     }
     return patched;
+}
+
+void Loader::forget_host_runtime_module(HMODULE handle) {
+    for (u32 i = 0; i < ARRAY_COUNT(k_host_runtime_dlls); i++)
+        if (m_host_runtime_patched[i].load(std::memory_order_relaxed) == handle)
+            m_host_runtime_patched[i].store(nullptr, std::memory_order_release);
 }
 
 // The title exe's implicit TLS lives in slot 0, which sludgemu.exe reserves for it (see

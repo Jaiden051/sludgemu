@@ -24,6 +24,10 @@ struct ModuleRef {
     HMODULE host = nullptr;
 };
 
+// Host runtime DLLs whose IATs get the interoperability shims (see k_host_runtime_dlls in
+// loader.cpp). Their count sizes the loader's record of what has already been redirected.
+inline constexpr u32 k_host_runtime_dll_count = 11;
+
 // Maps the title executable and its package DLLs by hand and binds their imports.
 //
 // Import resolution order for a DLL name:
@@ -57,6 +61,10 @@ public:
     // Name of a host module we opened (nullptr if unknown). Never takes the loader lock, so it is
     // safe on paths the title calls while holding its own locks.
     const char* host_module_name(HMODULE handle);
+
+    // Drops the record that this module's IAT already carries the interoperability shims, for a
+    // module the title unloaded: the loader may hand the same base to the next load.
+    void forget_host_runtime_module(HMODULE handle);
 
     PeImage* main_image() const { return m_main; }
     const wchar_t* title_dir() const { return m_title_dir; }
@@ -100,6 +108,11 @@ private:
     u32 apply_host_overrides(HMODULE module);
     u32 apply_host_runtime_overrides(HMODULE module);
     u32 patch_host_runtime_modules();
+
+    // The module each host runtime DLL was redirected at, by family index (k_host_runtime_dlls in
+    // loader.cpp). Zero until that name is in the process; a different handle later means the
+    // module was unloaded and loaded again, and its fresh IAT needs the shims.
+    std::atomic<HMODULE> m_host_runtime_patched[k_host_runtime_dll_count] = {};
 
     // Implicit TLS of the title exe, in sludgemu.exe's reserved slot 0 (see loader/tls_reserve.h).
     PeImage* m_tls_image = nullptr;
