@@ -43,8 +43,10 @@ struct WindowState {
     UINT fullscreen_message;
     const Hotkey* overlay_key;
     const Hotkey* settings_key;
-    volatile LONG client_width;
+    volatile LONG client_width;  // real (host) client area, what the presenter scales to
     volatile LONG client_height;
+    volatile LONG guest_width;   // client size the title itself sees (WM_SIZE, GetClientRect)
+    volatile LONG guest_height;
 };
 
 static WindowState g_window;
@@ -202,10 +204,19 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == VK_RETURN)
             return 0; // suppress the Alt+Enter beep
         break;
-    case WM_SIZE:
+    case WM_SIZE: {
         InterlockedExchange(&g_window.client_width, LOWORD(lp));
         InterlockedExchange(&g_window.client_height, HIWORD(lp));
-        break;
+        // Host resizes and fullscreen never reach the title: it keeps its own (console) client
+        // size, which its swap chain, resolve destinations and viewport math are built around.
+        WORD gw = (WORD)g_window.guest_width;
+        WORD gh = (WORD)g_window.guest_height;
+        if (wp == SIZE_MINIMIZED)
+            gw = gh = 0;
+        LOG_I("window", "resize: host client %ux%u, title keeps %ux%u", (u32)g_window.client_width,
+              (u32)g_window.client_height, (u32)gw, (u32)gh);
+        return call_title_proc(hwnd, msg, wp, MAKELPARAM(gw, gh));
+    }
     case WM_GETMINMAXINFO: {
         MINMAXINFO* mmi = (MINMAXINFO*)lp;
         RECT r = {0, 0, MIN_CLIENT_WIDTH, MIN_CLIENT_HEIGHT};
@@ -242,6 +253,17 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return call_title_proc(hwnd, msg, wp, lp);
 }
 
+// The client size the title itself sees: the size it asked for, with the same fallback the host
+// fit uses. The host window may be smaller; the title must never be told so.
+static void guest_client_size(int req_w, int req_h, int* out_w, int* out_h) {
+    if (req_w <= 0 || req_h <= 0 || req_w == CW_USEDEFAULT || req_h == CW_USEDEFAULT) {
+        req_w = 1920;
+        req_h = 1080;
+    }
+    *out_w = req_w;
+    *out_h = req_h;
+}
+
 // Picks a windowed client size: the title's requested size, shrunk (keeping aspect) to fit 85%
 // of the primary monitor's work area.
 static void initial_client_size(int req_w, int req_h, int* out_w, int* out_h) {
@@ -249,10 +271,6 @@ static void initial_client_size(int req_w, int req_h, int* out_w, int* out_h) {
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     int max_w = (work.right - work.left) * 85 / 100;
     int max_h = (work.bottom - work.top) * 85 / 100;
-    if (req_w <= 0 || req_h <= 0 || req_w == CW_USEDEFAULT || req_h == CW_USEDEFAULT) {
-        req_w = 1920;
-        req_h = 1080;
-    }
     f64 scale = 1.0;
     if (req_w > max_w)
         scale = (f64)max_w / req_w;
@@ -272,10 +290,31 @@ static HWND create_window(Create create, DWORD ex_style, Str class_name, Str win
 
     LOG_I("window", "title creates top-level window: style=0x%08lx ex=0x%08lx %dx%d", style, ex_style, w, h);
 
+    int gw, gh;
+    guest_client_size(w, h, &gw, &gh);
     int cw, ch;
-    initial_client_size(w, h, &cw, &ch);
+    initial_client_size(gw, gh, &cw, &ch);
     DWORD new_style = k_windowed_style | (style & WS_VISIBLE);
     DWORD new_ex = (ex_style & ~(WS_EX_TOPMOST | WS_EX_TOOLWINDOW)) | WS_EX_APPWINDOW;
+    // Created at the guest size and hidden, so creation-time messages (WM_SIZE, GetClientRect)
+    // already carry the size the title asked for. The host is fitted right after, and the fit's
+    // WM_SIZE is rewritten for the title (window_proc), which never sees the host size.
+    RECT gr = {0, 0, gw, gh};
+    AdjustWindowRectEx(&gr, new_style, FALSE, new_ex);
+    HWND hwnd = create(new_ex, class_name, window_name, new_style & ~WS_VISIBLE, 0, 0, gr.right - gr.left,
+                       gr.bottom - gr.top, nullptr, menu, instance, param);
+    if (!hwnd) {
+        LOG_E("window", "cannot create the main window (%lu)", GetLastError());
+        return nullptr;
+    }
+    g_window.hwnd = hwnd;
+    g_window.thread_id = GetCurrentThreadId();
+    g_window.guest_width = gw;
+    g_window.guest_height = gh;
+    g_window.title_proc = (WNDPROC)(IsWindowUnicode(hwnd) ? SetWindowLongPtrW : SetWindowLongPtrA)(
+        hwnd, GWLP_WNDPROC, (LONG_PTR)&window_proc);
+    if (g_window.display_name[0])
+        SetWindowTextW(hwnd, g_window.display_name);
     RECT r = {0, 0, cw, ch};
     AdjustWindowRectEx(&r, new_style, FALSE, new_ex);
     int ww = r.right - r.left, wh = r.bottom - r.top;
@@ -283,25 +322,18 @@ static HWND create_window(Create create, DWORD ex_style, Str class_name, Str win
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     int wx = work.left + ((work.right - work.left) - ww) / 2;
     int wy = work.top + ((work.bottom - work.top) - wh) / 2;
-
-    HWND hwnd = create(new_ex, class_name, window_name, new_style, wx, wy, ww, wh, nullptr, menu, instance, param);
-    if (!hwnd) {
-        LOG_E("window", "cannot create the main window (%lu)", GetLastError());
-        return nullptr;
-    }
-    g_window.hwnd = hwnd;
-    g_window.thread_id = GetCurrentThreadId();
-    g_window.title_proc = (WNDPROC)(IsWindowUnicode(hwnd) ? SetWindowLongPtrW : SetWindowLongPtrA)(
-        hwnd, GWLP_WNDPROC, (LONG_PTR)&window_proc);
-    if (g_window.display_name[0])
-        SetWindowTextW(hwnd, g_window.display_name);
+    SetWindowPos(hwnd, nullptr, wx, wy, ww, wh, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     RECT cr;
     GetClientRect(hwnd, &cr);
     g_window.client_width = cr.right;
     g_window.client_height = cr.bottom;
-    LOG_I("window", "main window %p, client %ldx%ld", hwnd, cr.right, cr.bottom);
-    if ((style & WS_VISIBLE) && window_is_fullscreen())
-        apply_fullscreen(true);
+    LOG_I("window", "main window %p, guest client %dx%d, host client %ldx%ld", hwnd, gw, gh, cr.right,
+          cr.bottom);
+    if (style & WS_VISIBLE) {
+        ShowWindow(hwnd, SW_SHOWNORMAL);
+        if (window_is_fullscreen())
+            apply_fullscreen(true);
+    }
     return hwnd;
 }
 
@@ -339,9 +371,24 @@ void window_ensure_visible() {
         ShowWindowAsync(hwnd, SW_SHOWNORMAL);
 }
 
+static BOOL WINAPI hk_GetClientRect(HWND hwnd, LPRECT rect) {
+    if (!rect)
+        return FALSE;
+    // The title's own window reports the guest client size, not the fitted host size.
+    if (hwnd && hwnd == g_window.hwnd) {
+        rect->left = 0;
+        rect->top = 0;
+        rect->right = g_window.guest_width;
+        rect->bottom = g_window.guest_height;
+        return TRUE;
+    }
+    return GetClientRect(hwnd, rect);
+}
+
 const HleExport g_window_overrides[] = {
     HLE_EXPORT_AS(hk_CreateWindowExA, "CreateWindowExA"),
     HLE_EXPORT_AS(hk_CreateWindowExW, "CreateWindowExW"),
     HLE_EXPORT_AS(hk_ShowWindow, "ShowWindow"),
+    HLE_EXPORT_AS(hk_GetClientRect, "GetClientRect"),
 };
 const u32 g_window_override_count = ARRAY_COUNT(g_window_overrides);

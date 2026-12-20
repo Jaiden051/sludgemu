@@ -7,12 +7,15 @@
 // Makes the title's top-level window behave like a native desktop game window: normal resizable
 // frame, sensible initial size, F11 / Alt+Enter borderless fullscreen, closing the window exits.
 //
-// The title keeps rendering at its own (console) resolution; the presenter scales to the window's
-// client area, so resizing never reaches the title's swapchain logic.
+// The title keeps rendering at its own (console) resolution: its messages (WM_SIZE) and
+// GetClientRect report the size it asked for, while the host window is fitted to the work area
+// and the presenter scales to the real client area. Resizing never reaches the title's swapchain
+// logic.
 
 void window_init(const wchar_t* display_name);
 
 HWND window_main();
+// The real (host) client size in pixels: the presenter scales its output to this.
 void window_client_size(u32* width, u32* height);
 // Whether fullscreen is requested (the startup setting, the overlay menu or F11). True also before
 // the title's top-level window exists, so a startup request is observable from the first frame.
