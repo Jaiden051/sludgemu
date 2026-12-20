@@ -74,6 +74,42 @@ static void test_reuse_order() {
     CHECK(!r.order && !r.submissions && !r.count);
 }
 
+// A pool with a ceiling (the page tables' lists): below it nothing waits; at it, with the GPU behind,
+// the wait point is the oldest entry's submission, and once that finished the take reuses that entry.
+static void test_reuse_wait_point() {
+    ReuseOrder r = {};
+    bool created = false;
+    const u32 max_entries = 4;
+    CHECK(reuse_wait_point(&r, 0, max_entries) == 0); // empty
+
+    // GPU stalled at 0: the pool grows to the ceiling without a wait point.
+    u64 number = 1;
+    for (u32 i = 0; i < max_entries; i++) {
+        CHECK(reuse_wait_point(&r, 0, max_entries) == 0);
+        u32 e = reuse_take(&r, 0, &created);
+        CHECK(created);
+        reuse_submitted(&r, e, number++);
+    }
+    CHECK(r.count == max_entries);
+
+    // At the ceiling: wait for the oldest (submission 1); after it, the take reuses entry 0, no growth.
+    CHECK(reuse_wait_point(&r, 0, max_entries) == 1);
+    CHECK(reuse_wait_point(&r, 1, max_entries) == 0);
+    u32 e = reuse_take(&r, 1, &created);
+    CHECK(e == 0 && !created);
+
+    // Taken but not submitted: the oldest is free, nothing to wait for, and the take returns it again.
+    CHECK(reuse_wait_point(&r, 1, max_entries) == 0);
+    CHECK(reuse_take(&r, 1, &created) == e && !created);
+    reuse_submitted(&r, e, number++); // 5
+
+    // The oldest now is entry 1 (submission 2); a higher ceiling never asks for a wait.
+    CHECK(reuse_wait_point(&r, 1, max_entries) == 2);
+    CHECK(reuse_wait_point(&r, 1, max_entries + 1) == 0);
+    CHECK(r.count == max_entries);
+    reuse_free(&r);
+}
+
 static void test_ring_space() {
     RingSpace s;
     ring_space_reset(&s, 1024);
@@ -998,6 +1034,7 @@ static void test_backlog_coalesce_execute() {
 
 void test_submission() {
     test_reuse_order();
+    test_reuse_wait_point();
     test_reuse_drop_oldest();
     test_ring_space();
     test_ring_shrink();

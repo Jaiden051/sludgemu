@@ -42,4 +42,15 @@ inline u32 reuse_capacity(const ReuseOrder* r) {
     return r->capacity;
 }
 
+// For an owner whose queue provably never waits for other work (so waiting on it can't deadlock) and
+// that wants a ceiling on the pool: the submission to wait for before the next take, so that take
+// reuses the oldest entry instead of growing past `max_entries`. 0 while the pool is below the ceiling
+// or its oldest entry is free (finished, or taken and not submitted yet).
+inline u64 reuse_wait_point(const ReuseOrder* r, u64 completed, u32 max_entries) {
+    if (r->count < max_entries)
+        return 0;
+    u64 last = r->submissions[r->order[r->oldest]];
+    return last > completed ? last : 0;
+}
+
 void reuse_free(ReuseOrder* r);

@@ -21,8 +21,9 @@
 //   3. Zero snapshots: a page copied back as zeros takes no buffer (units share one zero page), gets a
 //      private zero-filled one only when dwords go up into it, and gives it back when the page is zeros
 //      again.
-//   4. Twelve independent page uploads can be submitted while the page-table queue is gated. Each
-//      page comes back with its own contents once the gate opens.
+//   4. Twelve independent page uploads can be submitted while the page-table queue is gated; a burst
+//      past the page tables' list ceiling waits for the gate instead of growing the pool. Each page
+//      comes back with its own contents once the gate opens.
 //   5. Partial reach: a tile kept current (and watched) only for the 4 KiB parts bounded views reach, how
 //      it widens, a GPU-written part copied back alone, and the same for an eager unit (last, with the
 //      address directory and eager units made: the cases above run without them).
@@ -243,17 +244,20 @@ static DWORD WINAPI access_thread(void* context) {
 }
 
 extern ID3D12CommandQueue* on_taken_test_pt_queue();
+extern u32 on_taken_test_pt_lists(u32* max_lists);
 
-static constexpr u32 BURST_PAGES = 12; // more than the old eight-list ring
+static constexpr u32 BURST_PAGES = 12;       // more than the old eight-list ring
+static constexpr u32 BURST_PAGES_MAX = 160;  // well above the page tables' list ceiling (checked)
 
 struct PtBurst {
     ID3D12CommandQueue* queue;
     u8* base;
+    u32 pages;
 };
 
 static DWORD WINAPI pt_burst_thread(void* context) {
     auto* burst = (PtBurst*)context;
-    for (u32 i = 0; i < BURST_PAGES; i++) {
+    for (u32 i = 0; i < burst->pages; i++) {
         GpuAddress a = {};
         bool pt = false;
         if (!gpu_translate((u64)(burst->base + i * PAGE_BYTES), PAGE_BYTES, GPU_WRITE, &a, &pt) || !pt) {
@@ -264,6 +268,68 @@ static DWORD WINAPI pt_burst_thread(void* context) {
         gpu_page_tables_submit(burst->queue);
     }
     return 0;
+}
+
+// `pages` independent page uploads from a worker thread while the page tables' queue is gated. With
+// `blocks`, the burst is past the list ceiling: the worker must still be waiting for the gate (instead of
+// growing the pool) when the main thread opens it. False when the setup failed.
+static bool run_pt_burst(ID3D12Device* device, ID3D12CommandQueue* queue, const MemAddressLimits& limits,
+                         u32 pages, bool blocks) {
+    if (pages > BURST_PAGES_MAX)
+        return false;
+    // Initialize every page before the gate: touching an already taken page would wait for copy-back.
+    PtBurst burst = {queue, (u8*)mem_reserve_placeholder(pages * PAGE_BYTES, limits,
+                         MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS | MEM_RANGE_GPU_LOCAL, PAGE_READWRITE, 0), pages};
+    u64 frames[BURST_PAGES_MAX] = {};
+    if (!burst.base || !mem_physical_alloc(pages, frames) || !mem_map_physical(burst.base, pages, frames))
+        return false;
+    for (u32 i = 0; i < pages; i++)
+        memset(burst.base + i * PAGE_BYTES, 0x40 + i, PAGE_BYTES);
+    PageTableUsage before = {};
+    gpu_page_tables_usage(&before);
+    ID3D12Fence* gate = nullptr;
+    if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))))
+        return false;
+    CHECK(SUCCEEDED(on_taken_test_pt_queue()->Wait(gate, 1)));
+    HANDLE worker = CreateThread(nullptr, 0, pt_burst_thread, &burst, 0, nullptr);
+    // A waiting worker holds the page tables lock: nothing here may take it until the gate opens.
+    DWORD early = worker ? WaitForSingleObject(worker, WAIT_MS) : WAIT_FAILED;
+    GpuRetirePoint gated = {};
+    if (blocks) {
+        CHECK(early == WAIT_TIMEOUT); // waiting for the oldest list, behind the gate
+    } else {
+        CHECK(early == WAIT_OBJECT_0);
+        if (early == WAIT_OBJECT_0) {
+            gpu_handed_point(&gated);
+            CHECK(gpu_retire_point_wait(gated, 0) == GpuWaitResult::Timeout);
+        }
+    }
+    // Even on regression, unblock the submitting thread before joining it.
+    CHECK(SUCCEEDED(gate->Signal(1)));
+    if (!worker || WaitForSingleObject(worker, CUT_WAIT_MS) != WAIT_OBJECT_0)
+        return false;
+    DWORD result = 0;
+    CHECK(GetExitCodeThread(worker, &result) && result == 0);
+    CloseHandle(worker);
+    gate->Release();
+    printf("on_taken: gated page-table burst of %u pages: worker %s before the gate opened, %u lists in the pool\n",
+           pages, early == WAIT_OBJECT_0 ? "finished" : "waited", on_taken_test_pt_lists(nullptr));
+    if (blocks)
+        gpu_handed_point(&gated);
+    CHECK(gpu_retire_point_wait(gated, GetTickCount64() + CUT_WAIT_MS) == GpuWaitResult::Complete);
+    for (u32 i = 0; i < pages; i++) {
+        const volatile u32* p = (const volatile u32*)(burst.base + i * PAGE_BYTES);
+        u32 expected = (u8)(0x40u + i) * 0x01010101u;
+        CHECK(p[0] == expected);
+        CHECK(p[PAGE_BYTES / sizeof(u32) - 1] == expected);
+    }
+    PageTableUsage after = {};
+    gpu_page_tables_usage(&after);
+    CHECK(after.downloads == before.downloads + pages);
+    CHECK(mem_map_physical(burst.base, pages, nullptr));
+    CHECK(mem_release(burst.base));
+    mem_physical_free(pages, frames);
+    return true;
 }
 
 // A prepared write of the same page, handed to the queue from its own thread: it must be kept out by the
@@ -3147,51 +3213,19 @@ int main(int argc, char** argv) {
     CHECK(handoff.live[GPU_TILE_DOMAIN_TEXTURE] == 0);
     CHECK(tile_domains_conserve(&handoff));
 
-    // --- a gated page-table upload burst -------------------------------------------------------------
+    // --- gated page-table upload bursts --------------------------------------------------------------
 
-    // Initialize every page before the gate: touching an already taken page would wait for copy-back.
-    PtBurst burst = {queue, (u8*)mem_reserve_placeholder(BURST_PAGES * PAGE_BYTES, limits,
-                         MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS | MEM_RANGE_GPU_LOCAL, PAGE_READWRITE, 0)};
-    u64 burst_frames[BURST_PAGES] = {};
-    if (!burst.base || !mem_physical_alloc(BURST_PAGES, burst_frames) ||
-        !mem_map_physical(burst.base, BURST_PAGES, burst_frames))
+    // Below the list ceiling the submitting thread never waits for the gated queue; past it, it waits
+    // (the pool stops growing) and goes on once the gate opens. Either way every page comes back whole.
+    u32 max_lists = 0;
+    on_taken_test_pt_lists(&max_lists);
+    // Not every flush of the burst takes a list of its own: twice the ceiling in pages is sure to reach it.
+    CHECK(2 * max_lists <= BURST_PAGES_MAX);
+    if (!run_pt_burst(device, queue, limits, BURST_PAGES, false))
         return 1;
-    for (u32 i = 0; i < BURST_PAGES; i++)
-        memset(burst.base + i * PAGE_BYTES, 0x40 + i, PAGE_BYTES);
-    PageTableUsage before_burst = {};
-    gpu_page_tables_usage(&before_burst);
-    ID3D12Fence* gate = nullptr;
-    if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))))
+    if (!run_pt_burst(device, queue, limits, BURST_PAGES_MAX, true))
         return 1;
-    CHECK(SUCCEEDED(on_taken_test_pt_queue()->Wait(gate, 1)));
-    HANDLE worker = CreateThread(nullptr, 0, pt_burst_thread, &burst, 0, nullptr);
-    bool finished = worker && WaitForSingleObject(worker, WAIT_MS) == WAIT_OBJECT_0;
-    CHECK(finished);
-    GpuRetirePoint gated = {};
-    if (finished) {
-        gpu_handed_point(&gated);
-        CHECK(gpu_retire_point_wait(gated, 0) == GpuWaitResult::Timeout);
-    }
-    // Even on regression, unblock the submitting thread before joining it.
-    CHECK(SUCCEEDED(gate->Signal(1)));
-    if (!worker || WaitForSingleObject(worker, CUT_WAIT_MS) != WAIT_OBJECT_0)
-        return 1;
-    DWORD result = 0;
-    CHECK(GetExitCodeThread(worker, &result) && result == 0);
-    CloseHandle(worker);
-    gate->Release();
-    CHECK(gpu_retire_point_wait(gated, GetTickCount64() + CUT_WAIT_MS) == GpuWaitResult::Complete);
-    for (u32 i = 0; i < BURST_PAGES; i++) {
-        const volatile u32* p = (const volatile u32*)(burst.base + i * PAGE_BYTES);
-        CHECK(p[0] == (0x40u + i) * 0x01010101u);
-        CHECK(p[PAGE_BYTES / sizeof(u32) - 1] == (0x40u + i) * 0x01010101u);
-    }
-    PageTableUsage after_burst = {};
-    gpu_page_tables_usage(&after_burst);
-    CHECK(after_burst.downloads == before_burst.downloads + BURST_PAGES);
-    CHECK(mem_map_physical(burst.base, BURST_PAGES, nullptr));
-    CHECK(mem_release(burst.base));
-    mem_physical_free(BURST_PAGES, burst_frames);
+    CHECK(on_taken_test_pt_lists(nullptr) <= max_lists);
 
     // --- removal ------------------------------------------------------------------------------------
 

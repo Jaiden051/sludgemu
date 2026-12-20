@@ -2447,7 +2447,7 @@ static void on_written(u64 base, u64 size, MemWriteKind kind) {
 // --- the page tables' queue --------------------------------------------------------------------------
 
 // Records into `l`, the synchronous download list, once the GPU is done with its last use. Page tables
-// lock held. The pool's lists (chunk, final, pack) never wait: see begin_pooled_list.
+// lock held. The pool's lists (chunk, final, pack) wait only past a ceiling: see begin_pooled_list.
 static bool begin_list(CopyList& l) {
     HRESULT hr;
     if (!l.list) {
@@ -2466,18 +2466,54 @@ static bool begin_list(CopyList& l) {
     return SUCCEEDED(hr);
 }
 
-// Under the page-table lock, grow rather than waiting for a busy allocator. The queue and its fence
-// live for the process. A removed device does not prove that any allocator can be reset.
+// Lists of the pool in flight at most. Under the page-table lock a recording grows the pool rather than
+// waiting for a busy list, so normal frames never wait; this many in flight means the GPU is far behind
+// (or hung on its way to a removal), and growing further would only pile up allocators. Past it the next
+// recording waits for the oldest list, as the fixed ring did at 8. The page tables' queue never waits for
+// anything, so that wait always ends: with the work done, or with a removal.
+#define PT_LISTS_MAX 64
+
+// A removed device completes every fence to UINT64_MAX.
+static bool pt_device_removed() {
+    return g_pt.fence->GetCompletedValue() == UINT64_MAX;
+}
+
+// A list recording page table work, or nullptr when none can be had (out of memory, removed device). The
+// callers then record nothing and leave their work pending for the next flush, as without a list before
+// the pool. Page tables lock held.
 static ID3D12GraphicsCommandList8* begin_pooled_list(u32* entry) {
     u64 completed = g_pt.fence->GetCompletedValue();
-    if (completed == UINT64_MAX) {
-        gpu_device_lost(DXGI_ERROR_DEVICE_REMOVED);
-        FATAL("device removed while recording page table work");
+    u64 wait = completed == UINT64_MAX ? 0 : reuse_wait_point(&g_pt.lists.order, completed, PT_LISTS_MAX);
+    if (wait) {
+        LOG_W_ONCE("gpu", "page tables: %u lists in flight; recording waits for the GPU", g_pt.lists.order.count);
+        gpu_queue_wait(g_pt.slot, wait);
+        completed = g_pt.fence->GetCompletedValue();
     }
-    auto* list = gpu_list_pool_begin(&g_pt.lists, completed, entry);
-    if (!list)
-        FATAL("cannot record page table work before publishing its mappings");
+    if (completed == UINT64_MAX) {
+        // A removed device does not prove that any allocator can be reset: don't try. Reported once.
+        gpu_device_lost(DXGI_ERROR_DEVICE_REMOVED);
+        return nullptr;
+    }
+    ID3D12GraphicsCommandList8* list = gpu_list_pool_begin(&g_pt.lists, completed, entry);
+    if (!list) // the pool logged why
+        LOG_W_ONCE("gpu", "page tables: no command list to record into; the work stays for a later flush");
     return list;
+}
+
+// Closes a list begun by begin_pooled_list. What it recorded is already counted as done (snapshots took
+// the staged values, returns took their slots, the directory and eager tables their state): a failed
+// Close loses it for good, and the mappings that follow would name tiles that never got their contents.
+// That is fatal, unless the device is gone and nothing shows any more. False when the list must not be
+// submitted.
+static bool close_pooled_list(ID3D12GraphicsCommandList8* list, u32 entry, const char* what) {
+    HRESULT hr = list->Close();
+    if (SUCCEEDED(hr))
+        return true;
+    gpu_list_pool_discard(&g_pt.lists, entry); // the next begin makes a fresh pair for the entry
+    if (!gpu_device_lost(hr))
+        FATAL("cannot close the page table %s (0x%08lx): its copies would be lost while the mappings that "
+              "follow name their tiles", what, (unsigned long)hr);
+    return false;
 }
 
 // Maps the heaps of the pool the view doesn't show yet (tiles handed out since). Page tables lock held.
@@ -2682,8 +2718,8 @@ static Array<u64> s_deferred;   // units listed again for the next flush
 static Array<PageRun> s_runs;   // of changed-dword and partial-subpage uploads
 static Array<WorkCandidate> s_candidates;
 static Array<MemWatchTakeOp> s_mem_ops;
-static bool* s_batch_results;
-static u32 s_batch_capacity;
+static bool* s_batch_results; // taken, then watched, per entry of s_mem_ops: process-lifetime scratch
+static u32 s_batch_capacity;  // like the arrays around it (grown, never freed)
 static Array<u16> s_op_masks;     // 4 KiB sub-pages each entry of s_mem_ops takes or watches
 static PageRun s_page_runs[PT_PAGE_MAX_RUNS];
 
@@ -3559,6 +3595,10 @@ static void flush_locked() {
     u64 rem_bytes = total_bytes;
     u32 unviewed[GPU_TILE_MAX_HEAPS];
     u32 unviewed_count = 0;
+    // Once a list can't be begun, the rest of this flush records nothing (one failure per flush, not per
+    // slice): record_upload_slice without a list gives the pages it took back to the CPU and lists their
+    // units again, and the directory, eager tables and returns stay pending, all for the next flush.
+    bool can_record = true;
     if (total_bytes > PT_STAGING_CHUNK || premap) {
         // Large upload bursts stream through <= 32 MiB copy lists so g_pt.staging stays within soft_cap
         // and CPU staging overlaps with GPU PCIe DMA.
@@ -3575,22 +3615,26 @@ static void flush_locked() {
                 break; // final slice shares the last list with directory, returns, and maps
             u32 entry = 0;
             u64 b0 = prof ? prof_now_qpc() : 0;
-            ID3D12GraphicsCommandList8* cl = begin_pooled_list(&entry);
+            ID3D12GraphicsCommandList8* cl = can_record ? begin_pooled_list(&entry) : nullptr;
+            can_record = cl != nullptr;
             if (prof)
                 begin_ticks += prof_now_qpc() - b0;
+            // A promoted page's mapping is applied by this flush whatever happens to its upload: without
+            // a list it would name a tile holding what the pool had. Only a removed device (nothing
+            // shows) gives such pages back like any other.
+            if (!cl && premap && !pt_device_removed())
+                FATAL("cannot record the upload of a page promoted from zeros: its mapping would name a tile "
+                      "whose contents aren't there");
             bool chunk_copied = record_upload_slice(cl, upload_pos, end, slice_bytes,
                                                     prof ? &alloc_ticks : nullptr, prof ? &copy_ticks : nullptr,
-                                                    premap);
-            HRESULT hr = cl->Close();
-            if (FAILED(hr))
-                FATAL("cannot close the page table upload list (0x%08lx): the %llu KiB it carries would be "
-                      "lost", (unsigned long)hr, slice_bytes >> 10);
-            if (premap && slice_bytes && !chunk_copied)
+                                                    premap && cl);
+            bool closed = cl && close_pooled_list(cl, entry, "upload list");
+            if (closed && premap && slice_bytes && !chunk_copied)
                 FATAL("a page promoted from zeros recorded no upload: its mapping would name a tile whose "
                       "contents aren't there");
             // A slice with nothing recorded (no staging memory: the uploads stay listed for the next
             // flush) is left unsubmitted; the next begin takes the same entry again.
-            if (chunk_copied) {
+            if (closed && chunk_copied) {
                 u64 e0 = prof ? prof_now_qpc() : 0;
                 ID3D12CommandList* lists[] = {cl};
                 u64 number = gpu_queue_execute(g_pt.queue, g_pt.slot, 1, lists);
@@ -3614,18 +3658,19 @@ static void flush_locked() {
     u32 returned = 0;
     if (has_list_work) {
         u64 pt_t0 = prof ? prof_now_qpc() : 0;
-        l = begin_pooled_list(&list_entry);
+        l = can_record ? begin_pooled_list(&list_entry) : nullptr;
         u64 pt_t1 = prof ? prof_now_qpc() : 0;
         if (prof)
             begin_ticks += pt_t1 - pt_t0;
+        // With premap every upload went through the chunk loop above: none is left for this list.
         copied = record_upload_slice(l, upload_pos, s_uploads.count, rem_bytes,
-                                     prof ? &alloc_ticks : nullptr, prof ? &copy_ticks : nullptr, premap);
+                                     prof ? &alloc_ticks : nullptr, prof ? &copy_ticks : nullptr, premap && l);
         // The directory takes a second region of the staging ring. Growing the ring for it retires the buffer
         // the units' copies read, so the list holds that buffer until it is submitted.
         units_staging = copied ? g_pt.staging.buffer : nullptr;
         if (units_staging)
             units_staging->AddRef();
-        bool dir_copied = gpu_directory_record(l, &g_pt.staging);
+        bool dir_copied = l && gpu_directory_record(l, &g_pt.staging);
         copied = dir_copied || copied;
         // The eager units' tables (and merges) take a third region: hold the directory's buffer only if
         // distinct.
@@ -3633,13 +3678,13 @@ static void flush_locked() {
             directory_staging = g_pt.staging.buffer;
             directory_staging->AddRef();
         }
-        copied = gpu_eager_record(l, &g_pt.staging) || copied;
-        returned = record_returns(l);
+        copied = (l && gpu_eager_record(l, &g_pt.staging)) || copied;
+        returned = l ? record_returns(l) : 0;
         copied = copied || returned;
-        HRESULT hr = l->Close();
-        if (FAILED(hr))
-            FATAL("cannot close the page table list (0x%08lx): its uploads, directory, returns and eager "
-                  "tables would be lost", (unsigned long)hr);
+        if (l && !close_pooled_list(l, list_entry, "list")) {
+            copied = false; // removed device: nothing to submit
+            returned = 0;
+        }
     }
     u64 pt_t2 = prof ? prof_now_qpc() : 0;
     if (prof) {
@@ -4013,16 +4058,27 @@ static void pack_locked() {
     gpu_handed_point(&handed);
     if (gpu_retire_point_wait(handed, 0) != GpuWaitResult::Complete)
         return;
+    if (s_pack_heaps <= 0)
+        return;
+    // The list first, before the pool reserves a move it couldn't undo: without one (out of memory, removed
+    // device) the pack is skipped and its request stays recorded. The queue is idle, so the pool reuses a
+    // list here and never grows.
+    u32 list_entry = 0;
+    ID3D12GraphicsCommandList8* l = begin_pooled_list(&list_entry);
+    if (!l)
+        return;
     // Consume the request only once this attempt can run: a skipped pack leaves the surplus recorded.
     long heaps = InterlockedExchange(&s_pack_heaps, 0);
-    if (heaps <= 0)
-        return;
     // Under the locks, so one pack runs at a time and the scratch arrays are not shared.
     static u32 old_tiles[GPU_TILE_HEAP_TILES], new_tiles[GPU_TILE_HEAP_TILES];
     static u32 to[GPU_TILE_HEAP_TILES], seg[GPU_TILE_HEAP_TILES], page[GPU_TILE_HEAP_TILES];
     u32 count = 0;
-    if (!gpu_tiles_pack_frame_reads(pack_eligible, old_tiles, new_tiles, &count) || !count)
-        return; // nothing to evacuate now: no repeated scans without new pressure (request consumed)
+    if (heaps <= 0 || !gpu_tiles_pack_frame_reads(pack_eligible, old_tiles, new_tiles, &count) || !count) {
+        // Nothing to evacuate now: no repeated scans without new pressure (request consumed). The empty
+        // list stays unsubmitted; the next begin takes the same entry again.
+        close_pooled_list(l, list_entry, "frame-read tile packing list");
+        return;
+    }
     u32 base = old_tiles[0] / GPU_TILE_HEAP_TILES * GPU_TILE_HEAP_TILES;
     for (u32 i = 0; i < GPU_TILE_HEAP_TILES; i++) {
         to[i] = GPU_NO_TILE;
@@ -4037,8 +4093,6 @@ static void pack_locked() {
         if (seg[old_tiles[i] - base] == GPU_NO_TILE)
             FATAL("a frame-read tile the pool picked has no page-table entry");
     // Both the source and destination heaps are viewed and staying, so the pool views need no change.
-    u32 list_entry = 0;
-    ID3D12GraphicsCommandList8* l = begin_pooled_list(&list_entry);
     for (u32 i = 0; i < count; i++) {
         u32 off = old_tiles[i] - base;
         u64 dst = 0;
@@ -4046,9 +4100,10 @@ static void pack_locked() {
         l->CopyBufferRegion(pool, dst, g_pt.segments[seg[off]].buffer,
                             (u64)page[off] << PT_PAGE_SHIFT, GPU_TILE_SIZE);
     }
-    HRESULT hr = l->Close();
-    if (FAILED(hr))
-        FATAL("cannot close the frame-read tile packing list (0x%08lx)", (unsigned long)hr);
+    // The pool reserved the move already: a lost copy is fatal (close_pooled_list). On a removed device the
+    // entries still name the old tiles, which keep their contents; only the reserved destinations leak.
+    if (!close_pooled_list(l, list_entry, "frame-read tile packing list"))
+        return;
     {
         ID3D12CommandList* lists[] = {l};
         g_pt.last_submission = gpu_queue_execute(g_pt.queue, g_pt.slot, 1, lists);
@@ -4725,6 +4780,16 @@ void gpu_page_tables_usage(PageTableUsage* out) {
 // Test-only: the page tables' own queue, for tests that submit probes on the queue the pool records for.
 ID3D12CommandQueue* on_taken_test_pt_queue() {
     return g_pt.queue;
+}
+
+// Test-only: the lists the page tables' pool holds, and the ceiling it waits at instead of growing.
+u32 on_taken_test_pt_lists(u32* max_lists) {
+    if (max_lists)
+        *max_lists = PT_LISTS_MAX;
+    AcquireSRWLockShared(&g_pt.lock);
+    u32 count = g_pt.lists.order.count;
+    ReleaseSRWLockShared(&g_pt.lock);
+    return count;
 }
 #endif
 
