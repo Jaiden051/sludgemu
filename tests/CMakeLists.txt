@@ -52,6 +52,7 @@ add_executable(sludgemu_tests
     command_fixups_test.cpp
     root_deserializer_test.cpp
     queue_abi_test.cpp
+    command_list_abi_test.cpp
     pixel_link_test.cpp
     game_save_test.cpp
     profile_test.cpp

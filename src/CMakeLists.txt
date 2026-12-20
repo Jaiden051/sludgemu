@@ -160,6 +160,7 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/d3d12/views.cpp
     hle/d3d12/command_allocator.cpp
     hle/d3d12/command_list.h
+    hle/d3d12/command_list_abi.h
     hle/d3d12/command_list.cpp
     hle/d3d12/command_list_work.cpp
     hle/d3d12/command_list_x.cpp

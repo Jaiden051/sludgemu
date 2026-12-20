@@ -12,6 +12,8 @@
 // first starts with the state the list had set (ListState).
 
 #include "hle/d3d12/command_list.h"
+#include "hle/d3d12/command_list_abi.h"
+#include "hle/d3d12/device.h"
 #include "hle/d3d12/views.h"
 
 #include <intrin.h>
@@ -71,6 +73,7 @@ static const ConsoleClass k_list_class = {"ID3D12GraphicsCommandList", k_list_ii
                                           list_destroy};
 
 static void* const* g_list_table = nullptr;
+static void* const* g_list_table_legacy = nullptr;
 
 // --- shared helpers ----------------------------------------------------------------------------------
 
@@ -2240,6 +2243,8 @@ static const ConsoleEntry k_list_impl[] = {
     CONSOLE_ENTRY(148, list_allocate_from_command_allocator_x),
 };
 
+static_assert(ARRAY_COUNT(k_command_list_entries) == k_list_entry_count, "list entry count");
+
 void console_command_list_init() {
     // All sources' entries in one table.
     static ConsoleEntry s_entries[ARRAY_COUNT(k_list_impl) + 128];
@@ -2256,6 +2261,11 @@ void console_command_list_init() {
         mem_add_mapping_listener(on_root_view_mapping_changed);
     g_list_table = console_build_table("ID3D12GraphicsCommandList", k_command_list_entries,
                                        ARRAY_COUNT(k_command_list_entries), s_entries, n);
+    // A title built against the revision before InsertGpuMarker and InsertTimingMarker addresses the
+    // list's other calls two entries earlier (command_list_abi.h).
+    static void* s_legacy[k_list_legacy_entry_count];
+    list_build_legacy_table(g_list_table, s_legacy);
+    g_list_table_legacy = s_legacy;
     D3D12_FEATURE_DATA_D3D12_OPTIONS15 o15 = {};
     g_triangle_fans =
         SUCCEEDED(gpu_device()->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS15, &o15, sizeof(o15))) &&
@@ -2269,8 +2279,9 @@ HRESULT console_create_closed_command_list(ConsoleDevice* device, D3D12_COMMAND_
         return E_NOTIMPL;
     }
     // No segment until the first Reset brings an allocator to record on.
+    void* const* table = list_uses_legacy_table(console_device_sdk_version()) ? g_list_table_legacy : g_list_table;
     ConsoleCommandList* list =
-        (ConsoleCommandList*)console_alloc(sizeof(ConsoleCommandList), &k_list_class, g_list_table, nullptr);
+        (ConsoleCommandList*)console_alloc(sizeof(ConsoleCommandList), &k_list_class, table, nullptr);
     list->type = type;
     list->device = device->desktop;
     list->submitted_slot = GPU_NO_QUEUE;
@@ -2288,8 +2299,9 @@ HRESULT console_create_command_list(ConsoleDevice* device, const ConsoleCommandL
         return E_NOTIMPL;
     }
     // The segments own the desktop lists, so the object itself has no desktop counterpart.
+    void* const* table = list_uses_legacy_table(console_device_sdk_version()) ? g_list_table_legacy : g_list_table;
     ConsoleCommandList* list =
-        (ConsoleCommandList*)console_alloc(sizeof(ConsoleCommandList), &k_list_class, g_list_table, nullptr);
+        (ConsoleCommandList*)console_alloc(sizeof(ConsoleCommandList), &k_list_class, table, nullptr);
     list->type = desc->type;
     list->device = device->desktop;
     list->allocator = allocator;
