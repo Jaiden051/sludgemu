@@ -4325,6 +4325,7 @@ void test_pad_script();
 void test_hid_pad();
 void test_frame_pacing();
 void test_clzero();
+void test_tls_donor();
 
 int main(int argc, char** argv) {
     bool cpu_only = false;
@@ -4441,6 +4442,7 @@ int main(int argc, char** argv) {
     test_hid_pad();
     test_frame_pacing();
     test_clzero();
+    test_tls_donor();
     printf("%s (%d failures)\n", g_failures ? "FAILED" : "passed", g_failures);
     return g_failures;
 }

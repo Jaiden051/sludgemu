@@ -2,8 +2,11 @@
 
 #include <windows.h>
 
+#include <atomic>
+
 #include "common/types.h"
 #include "loader/pe_image.h"
+#include "loader/tls_donor_pool.h"
 
 struct HleModule;
 
@@ -67,6 +70,8 @@ private:
     PeImage* load_image(const wchar_t* path, bool is_main);
     bool bind_imports(PeImage* image);
     bool setup_image_tls(PeImage* image);
+    bool setup_dll_tls(PeImage* image, IMAGE_TLS_DIRECTORY64* tls, const u8* tmpl, u32 tmpl_size,
+                       u32 zero_fill);
     void init_thread_tls();
     void call_tls_callbacks(PeImage* image, DWORD reason);
     void notify_thread(DWORD reason);
@@ -99,6 +104,21 @@ private:
     const u8* m_tls_template = nullptr;
     u32 m_tls_template_size = 0;
     u32 m_tls_zero_fill = 0;
+
+    // Implicit TLS of hand-mapped title DLLs: each template lives in its own native donor slot.
+    struct DllTls {
+        const u8* tmpl;
+        u32 tmpl_size;
+        u32 zero_fill;
+        u32 slot;
+        u32 capacity;
+    };
+    static constexpr u32 k_max_dll_tls = TlsDonorPool::k_max_slots;
+    DllTls m_dll_tls[k_max_dll_tls];
+    // Read by thread attach on other threads, written under m_lock by the DLL's load: release on
+    // publish so a reader that sees the count also sees the entry it names.
+    std::atomic<u32> m_dll_tls_count{0};
+    TlsDonorPool m_tls_donors;
 
     wchar_t* m_cmdline_w = nullptr;
     char* m_cmdline_a = nullptr;

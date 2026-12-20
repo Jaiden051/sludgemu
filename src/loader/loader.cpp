@@ -37,6 +37,18 @@ static bool is_host_runtime_dll(const char* name) {
 void Loader::init(const wchar_t* title_dir) {
     InitializeCriticalSection(&m_lock);
     str_copy_w(m_title_dir, MAX_PATH, title_dir);
+
+    // The staged TLS donor copies live beside sludgemu.exe, resolved here before any title code
+    // runs. They are ordinary DLLs and loading one takes the loader lock, which must not happen
+    // under m_lock (a thread attaching meanwhile would re-enter this loader).
+    wchar_t self[MAX_PATH];
+    if (GetModuleFileNameW(nullptr, self, ARRAY_COUNT(self))) {
+        wchar_t exe_dir[MAX_PATH];
+        path_dir_w(exe_dir, ARRAY_COUNT(exe_dir), self);
+        m_tls_donors.init(exe_dir);
+    } else {
+        LOG_E("loader", "cannot locate the executable directory for the TLS donors (error %lu)", GetLastError());
+    }
     g_title_thread.init();
     g_nt_query_information_thread = (NtQueryInformationThreadFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
                                                                                "NtQueryInformationThread");
@@ -280,25 +292,61 @@ u32 Loader::apply_host_overrides(HMODULE module) {
     return patched;
 }
 
+// A hand-mapped title DLL's implicit TLS goes into its own copy of the native donor DLL: the
+// Windows loader gave that copy a static slot and allocates its per-thread block for us. The DLL's
+// TLS index is pointed at that slot and its template copied into the block.
+bool Loader::setup_dll_tls(PeImage* image, IMAGE_TLS_DIRECTORY64* tls, const u8* tmpl, u32 tmpl_size,
+                           u32 zero_fill) {
+    u32 n = m_dll_tls_count.load(std::memory_order_acquire);
+    if (n >= k_max_dll_tls) {
+        LOG_E("loader", "too many title DLLs with implicit TLS (max %u)", k_max_dll_tls);
+        return false;
+    }
+    u32 slot = 0, capacity = 0;
+    if (!m_tls_donors.acquire(&slot, &capacity)) {
+        LOG_E("loader", "%s has implicit TLS, but no staged TLS donor slot is left", image->name);
+        return false;
+    }
+    if (!tls_template_fits(tmpl_size, zero_fill, capacity)) {
+        LOG_E("loader", "%s needs 0x%x+0x%x bytes of TLS, a donor slot holds 0x%x", image->name, tmpl_size,
+              zero_fill, capacity);
+        return false;
+    }
+    // The DLL's TLS code reads its slot from AddressOfIndex, so point it at the donor's slot and
+    // fill this thread's block where the native loader would have put the template.
+    *(u32*)tls->AddressOfIndex = slot;
+    if (!TlsDonorPool::copy_template(slot, capacity, tmpl, tmpl_size, zero_fill)) {
+        LOG_E("loader", "%s: TLS donor slot %u has no block on this thread", image->name, slot);
+        return false;
+    }
+    DllTls& entry = m_dll_tls[n];
+    entry.tmpl = tmpl;
+    entry.tmpl_size = tmpl_size;
+    entry.zero_fill = zero_fill;
+    entry.slot = slot;
+    entry.capacity = capacity;
+    m_dll_tls_count.store(n + 1, std::memory_order_release); // publish after the entry is complete
+    LOG_I("loader", "%s: TLS template 0x%x bytes (+0x%x zero fill) in donor slot %u", image->name, tmpl_size,
+          zero_fill, slot);
+    return true;
+}
+
 // The title exe's implicit TLS lives in slot 0, which sludgemu.exe reserves for it (see
-// loader/tls_reserve.h), exactly where a native launch would put it. Hand-mapped DLLs can't have
-// implicit TLS; title DLLs that don't import console modules are loaded natively and get it from
-// the OS.
+// loader/tls_reserve.h), exactly where a native launch would put it. Hand-mapped title DLLs get a
+// native donor slot (see setup_dll_tls and loader/tls_donor.cpp); title DLLs that don't import
+// console modules are loaded natively and get TLS from the OS directly.
 bool Loader::setup_image_tls(PeImage* image) {
     const IMAGE_DATA_DIRECTORY& d = image->dir(IMAGE_DIRECTORY_ENTRY_TLS);
     if (!d.Size)
         return true;
-    if (image->is_dll) {
-        LOG_E("loader", "%s has implicit TLS and imports console modules; that combination isn't supported",
-              image->name);
-        return false;
-    }
     IMAGE_TLS_DIRECTORY64* tls = image->at_rva<IMAGE_TLS_DIRECTORY64>(d.VirtualAddress);
     const u8* tmpl = (const u8*)tls->StartAddressOfRawData;
     u32 tmpl_size = (u32)(tls->EndAddressOfRawData - tls->StartAddressOfRawData);
     u32 zero_fill = tls->SizeOfZeroFill;
-    if (tmpl_size + zero_fill > tls_reserve_capacity()) {
-        LOG_E("loader", "%s needs 0x%x bytes of TLS, only 0x%x reserved", image->name, tmpl_size + zero_fill,
+    if (image->is_dll)
+        return setup_dll_tls(image, tls, tmpl, tmpl_size, zero_fill);
+    if (!tls_template_fits(tmpl_size, zero_fill, tls_reserve_capacity())) {
+        LOG_E("loader", "%s needs 0x%x+0x%x bytes of TLS, only 0x%x reserved", image->name, tmpl_size, zero_fill,
               tls_reserve_capacity());
         return false;
     }
@@ -314,11 +362,18 @@ bool Loader::setup_image_tls(PeImage* image) {
 }
 
 void Loader::init_thread_tls() {
-    if (!m_tls_image)
-        return;
-    u8* block = (u8*)tls_reserve_block();
-    memcpy(block, m_tls_template, m_tls_template_size);
-    memset(block + m_tls_template_size, 0, m_tls_zero_fill);
+    if (m_tls_image) {
+        u8* block = (u8*)tls_reserve_block();
+        memcpy(block, m_tls_template, m_tls_template_size);
+        memset(block + m_tls_template_size, 0, m_tls_zero_fill);
+    }
+    u32 n = m_dll_tls_count.load(std::memory_order_acquire);
+    for (u32 i = 0; i < n; i++) {
+        const DllTls& t = m_dll_tls[i];
+        // A new thread's donor block holds the donor's own (empty) template, so the title template
+        // has to be copied in here, as it was on the thread that loaded the DLL.
+        TlsDonorPool::copy_template(t.slot, t.capacity, t.tmpl, t.tmpl_size, t.zero_fill);
+    }
 }
 
 // A title DLL can go through the native loader when everything it imports is a plain host DLL:

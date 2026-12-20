@@ -88,7 +88,15 @@ $requiredDlls = @(
     "dxcompiler.dll",
     "dxil.dll",
     "amd_fidelityfx_loader_dx12.dll",
-    "amd_fidelityfx_upscaler_dx12.dll"
+    "amd_fidelityfx_upscaler_dx12.dll",
+    "sludgemu_tls_donor_0.dll",
+    "sludgemu_tls_donor_1.dll",
+    "sludgemu_tls_donor_2.dll",
+    "sludgemu_tls_donor_3.dll",
+    "sludgemu_tls_donor_4.dll",
+    "sludgemu_tls_donor_5.dll",
+    "sludgemu_tls_donor_6.dll",
+    "sludgemu_tls_donor_7.dll"
 )
 $requiredAgility = @(
     "D3D12Core.dll",

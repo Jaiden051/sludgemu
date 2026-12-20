@@ -83,6 +83,8 @@ set(SLUDGE_RUNTIME_SOURCES
     loader/loader.cpp
     loader/tls_reserve.h
     loader/tls_reserve.cpp
+    loader/tls_donor_pool.h
+    loader/tls_donor_pool.cpp
     loader/stubs.h
     loader/stubs.cpp
     loader/crash.h
@@ -285,6 +287,27 @@ set(SLUDGE_RUNTIME_SOURCES
 )
 add_executable(sludgemu WIN32 main.cpp cpu_check.cpp ${SLUDGE_RUNTIME_SOURCES})
 target_include_directories(sludgemu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
+# Native TLS slot donor for hand-mapped title DLLs (see loader/tls_donor.cpp): an ordinary MSVC DLL
+# loaded natively once per title DLL that needs implicit TLS. /Zc:threadSafeInit- keeps the CRT's
+# own thread_local out of its TLS block, leaving the reserve at the block's start.
+add_library(sludgemu_tls_donor SHARED loader/tls_donor.cpp)
+target_include_directories(sludgemu_tls_donor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_options(sludgemu_tls_donor PRIVATE /Zc:threadSafeInit-)
+target_link_options(sludgemu_tls_donor PRIVATE /EXPORT:_tls_index)
+
+# The Windows loader keys modules by path, so each staged copy of the donor is a separate module
+# with its own static TLS slot. The copies are staged beside sludgemu.exe (and the tests) at build
+# time; copy_if_different keeps the target a no-op when nothing changed.
+set(SLUDGE_TLS_DONOR_SLOTS 8)
+math(EXPR _tls_donor_last "${SLUDGE_TLS_DONOR_SLOTS} - 1")
+set(_tls_donor_stage)
+foreach(_tls_donor_slot RANGE 0 ${_tls_donor_last})
+    list(APPEND _tls_donor_stage COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        $<TARGET_FILE:sludgemu_tls_donor>
+        $<TARGET_FILE_DIR:sludgemu_tls_donor>/sludgemu_tls_donor_${_tls_donor_slot}.dll)
+endforeach()
+add_custom_target(stage_tls_donors ALL ${_tls_donor_stage} DEPENDS sludgemu_tls_donor VERBATIM)
 
 # Absolute paths, for subdirectories that build their own targets from these sources (the integration
 # tests in tests/CMakeLists.txt compile the runtime itself).

@@ -57,6 +57,7 @@ add_executable(sludgemu_tests
     profile_test.cpp
     frame_pacing_test.cpp
     clzero_test.cpp
+    tls_donor_test.cpp
     overlay_test.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/overlay_telemetry.cpp
     ${PROJECT_SOURCE_DIR}/src/common/log.cpp
@@ -108,6 +109,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/gpu/agility.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/indirect_check.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/game_save_store.cpp
+    ${PROJECT_SOURCE_DIR}/src/loader/tls_donor_pool.cpp
 )
 sludge_shader(sludgemu_tests ../src/gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_cs)
 sludge_shader(sludgemu_tests ../src/gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_wide_cs
@@ -130,6 +132,7 @@ sludge_shader(sludgemu_tests shaders/indirect_test.hlsl vs_main vs_6_0 indirect_
 target_include_directories(sludgemu_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${CMAKE_CURRENT_BINARY_DIR} ${PROJECT_BINARY_DIR}/src)
 target_sources(sludgemu_tests PRIVATE ${PROJECT_BINARY_DIR}/src/generated/shader_translator_hash.h)
 add_dependencies(sludgemu_tests sludgemu) # generates shader_translator_hash.h for shader_programs.cpp
+add_dependencies(sludgemu_tests stage_tls_donors) # stages the donor copies the TLS test loads
 target_link_libraries(sludgemu_tests PRIVATE sludge_options sludge_shader opus addrlib agility dxc d3d12 dxgi synchronization
     hid cfgmgr32)
 add_test(NAME memory COMMAND sludgemu_tests)
