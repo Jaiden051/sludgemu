@@ -9,7 +9,13 @@ struct TitleInfo {
     wchar_t dir[MAX_PATH];         // package root
     wchar_t exe_path[MAX_PATH];    // full path to the executable
     wchar_t display_name[256];      // window caption
-    char title_id[16];              // hex string, e.g. "1234ABCD" (empty if unknown)
+    // Guest declarations only. Never register these as the Windows host or use as OAuth credentials.
+    char title_id[9];               // eight uppercase hexadecimal digits, empty if unknown
+    char msa_app_id[256];
+    char package_name[51];
+    char package_publisher[4096];   // Identity Publisher distinguished name, not the display label
+    char resource_id[31];
+    char application_id[65];        // selected Executable Id
     char store_id[32];              // Microsoft Store product id, e.g. "9NL3WWNZLZZN"
     char description[256];          // ShellVisuals Description
     char publisher_display_name[128]; // ShellVisuals PublisherDisplayName

@@ -6,75 +6,160 @@
 #include "common/log.h"
 #include "common/str.h"
 
-// Reads a whole small file into a NUL-terminated heap buffer.
-static char* read_text_file(const wchar_t* path) {
-    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (f == INVALID_HANDLE_VALUE)
-        return nullptr;
-    LARGE_INTEGER size;
-    char* buf = nullptr;
-    if (GetFileSizeEx(f, &size) && size.QuadPart < (LONGLONG)MiB(4)) {
-        buf = (char*)HeapAlloc(GetProcessHeap(), 0, (usize)size.QuadPart + 1);
-        DWORD got = 0;
-        if (buf && ReadFile(f, buf, (DWORD)size.QuadPart, &got, nullptr)) {
-            buf[got] = 0;
-        } else if (buf) {
-            HeapFree(GetProcessHeap(), 0, buf);
-            buf = nullptr;
-        }
-    }
-    CloseHandle(f);
-    return buf;
+#include <shlwapi.h>
+#include <wrl/client.h>
+#include <xmllite.h>
+
+using Microsoft::WRL::ComPtr;
+
+// Never accept a truncated identity. XmlLite handles encoding, entities and comments.
+template <usize N> static bool attribute(IXmlReader* reader, const wchar_t* name, char (&out)[N]) {
+    if (reader->MoveToAttributeByName(name, nullptr) != S_OK)
+        return true;
+    const wchar_t* value = nullptr;
+    bool ok = SUCCEEDED(reader->GetValue(&value, nullptr)) &&
+              WideCharToMultiByte(CP_UTF8, 0, value, -1, out, (int)N, nullptr, nullptr) > 0;
+    reader->MoveToElement();
+    return ok;
 }
 
-// Finds `<tag ` and returns a pointer to it, or nullptr.
-static const char* xml_find_tag(const char* xml, const char* tag) {
-    char needle[64];
-    snprintf(needle, sizeof(needle), "<%s", tag);
-    usize n = strlen(needle);
-    for (const char* p = strstr(xml, needle); p; p = strstr(p + 1, needle)) {
-        char c = p[n];
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '>' || c == '/')
-            return p;
-    }
-    return nullptr;
-}
-
-// Copies attribute `attr` of the tag starting at `tag` (UTF-8). Good enough for the flat,
-// tool-generated config files; not a general XML parser.
-static bool xml_attr(const char* tag, const char* attr, char* out, usize cap) {
-    const char* end = strchr(tag, '>');
-    if (!end)
-        return false;
-    usize alen = strlen(attr);
-    for (const char* p = tag; p + alen + 2 < end; p++) {
-        if ((p[-1] == ' ' || p[-1] == '\t' || p[-1] == '\n' || p[-1] == '\r') &&
-            strncmp(p, attr, alen) == 0 && p[alen] == '=' && p[alen + 1] == '"') {
-            const char* v = p + alen + 2;
-            const char* q = strchr(v, '"');
-            if (!q || q > end)
-                return false;
-            usize len = (usize)(q - v);
-            if (len >= cap)
-                len = cap - 1;
-            memcpy(out, v, len);
-            out[len] = 0;
+// Consume a scalar up to its closing tag. Do not treat nested elements as declarations.
+template <usize N> static bool scalar(IXmlReader* reader, char (&out)[N]) {
+    if (reader->IsEmptyElement())
+        return true;
+    XmlNodeType type;
+    usize used = 0;
+    while (reader->Read(&type) == S_OK) {
+        if (type == XmlNodeType_EndElement) {
+            usize start = strspn(out, " \t\r\n");
+            while (used > start && strchr(" \t\r\n", out[used - 1]))
+                --used;
+            memmove(out, out + start, used - start);
+            out[used - start] = 0;
             return true;
+        }
+        if (type == XmlNodeType_Element)
+            return false;
+        if (type == XmlNodeType_Text || type == XmlNodeType_CDATA) {
+            const wchar_t* value = nullptr;
+            if (FAILED(reader->GetValue(&value, nullptr)))
+                return false;
+            int n = WideCharToMultiByte(CP_UTF8, 0, value, -1, out + used, (int)(N - used), nullptr, nullptr);
+            if (!n)
+                return false;
+            used += n - 1;
         }
     }
     return false;
 }
 
-// Copies the text content of the element starting at `tag` (up to the next '<').
-static bool xml_text(const char* tag, char* out, usize cap) {
-    const char* v = tag ? strchr(tag, '>') : nullptr;
-    if (!v)
+static bool read_config(IStream* file, TitleInfo* out, const wchar_t* selected) {
+    STATSTG stat = {};
+    ComPtr<IXmlReader> xml;
+    if (FAILED(file->Stat(&stat, STATFLAG_NONAME)) || stat.cbSize.QuadPart >= MiB(4) ||
+        FAILED(CreateXmlReader(IID_PPV_ARGS(&xml), nullptr)) ||
+        FAILED(xml->SetProperty(XmlReaderProperty_DtdProcessing, DtdProcessing_Prohibit)) ||
+        FAILED(xml->SetInput(file)))
         return false;
-    usize i = 0;
-    for (v++; i + 1 < cap && *v && *v != '<'; v++)
-        out[i++] = *v;
-    out[i] = 0;
-    return true;
+
+    char display[1024] = {}, override_name[1024] = {};
+    bool identity = false, title = false, msa = false, store = false;
+    enum { Other, Executables, Storage, Machine } parent = Other;
+    XmlNodeType type;
+    HRESULT hr;
+    while ((hr = xml->Read(&type)) == S_OK) {
+        if (type != XmlNodeType_Element)
+            continue;
+        const wchar_t* name = nullptr;
+        UINT depth;
+        if (FAILED(xml->GetDepth(&depth)) || FAILED(xml->GetLocalName(&name, nullptr)))
+            return false;
+        if (depth == 0 && wcscmp(name, L"Game"))
+            return false;
+        const wchar_t* ns = nullptr;
+        if (FAILED(xml->GetNamespaceUri(&ns, nullptr)))
+            return false;
+        if (ns && *ns) {
+            if (depth == 1)
+                parent = Other;
+            continue;
+        }
+        if (depth == 1) {
+            parent = Other;
+            if (!wcscmp(name, L"Identity")) {
+                char version[32] = {};
+                if (identity || !attribute(xml.Get(), L"Name", out->package_name) ||
+                    !attribute(xml.Get(), L"Publisher", out->package_publisher) ||
+                    !attribute(xml.Get(), L"ResourceId", out->resource_id) ||
+                    !attribute(xml.Get(), L"Version", version))
+                    return false;
+                identity = true;
+                unsigned a = 1, b = 0, c = 0, d = 0;
+                char extra;
+                if (version[0] && (sscanf(version, "%5u.%5u.%5u.%5u%c", &a, &b, &c, &d, &extra) != 4 ||
+                                   (a | b | c | d) > 65535))
+                    return false;
+                out->version_major = (u16)a;
+                out->version_minor = (u16)b;
+                out->version_build = (u16)c;
+                out->version_revision = (u16)d;
+            } else if (!wcscmp(name, L"TitleId")) {
+                char id[64] = {};
+                if (title || !scalar(xml.Get(), id))
+                    return false;
+                title = true;
+                if (strlen(id) == 8 && strspn(id, "0123456789abcdefABCDEF") == 8)
+                    snprintf(out->title_id, sizeof(out->title_id), "%08X", (unsigned)strtoul(id, nullptr, 16));
+                else if (id[0])
+                    return false;
+            } else if (!wcscmp(name, L"MSAAppId")) {
+                if (msa || !scalar(xml.Get(), out->msa_app_id))
+                    return false;
+                msa = true;
+            } else if (!wcscmp(name, L"StoreId")) {
+                if (store || !scalar(xml.Get(), out->store_id))
+                    return false;
+                store = true;
+            } else if (!wcscmp(name, L"ShellVisuals")) {
+                attribute(xml.Get(), L"DefaultDisplayName", display);
+                attribute(xml.Get(), L"Description", out->description);
+                attribute(xml.Get(), L"PublisherDisplayName", out->publisher_display_name);
+            } else if (!wcscmp(name, L"ExecutableList")) {
+                parent = Executables;
+            } else if (!wcscmp(name, L"PersistentLocalStorage")) {
+                parent = Storage;
+            } else if (!wcscmp(name, L"VirtualMachine")) {
+                parent = Machine;
+            }
+        }
+        if (depth == 2 && parent == Executables && !wcscmp(name, L"Executable") && !out->exe_path[0]) {
+            char exe[4 * MAX_PATH] = {};
+            wchar_t path[MAX_PATH];
+            if (!attribute(xml.Get(), L"Name", exe) || !str_to_wide(path, MAX_PATH, exe))
+                return false;
+            if (selected && _wcsicmp(selected, path))
+                continue;
+            int n = _snwprintf(out->exe_path, MAX_PATH, L"%s\\%s", out->dir, path);
+            if (n < 0 || n >= MAX_PATH || !attribute(xml.Get(), L"Id", out->application_id))
+                return false;
+            attribute(xml.Get(), L"OverrideDisplayName", override_name);
+        } else if (depth == 2 && parent == Storage && !wcscmp(name, L"SizeMB")) {
+            char size[32] = {};
+            if (!scalar(xml.Get(), size))
+                return false;
+            out->pls_quota = strtoull(size, nullptr, 10) << 20;
+        } else if (depth == 2 && parent == Machine &&
+                   (!wcscmp(name, L"XboxAnacondaTitleMemory") || !wcscmp(name, L"XboxLockhartTitleMemory"))) {
+            bool& advanced = !wcscmp(name, L"XboxAnacondaTitleMemory") ? out->advanced_memory_series_x
+                                                                      : out->advanced_memory_series_s;
+            char mode[32] = {};
+            if (!scalar(xml.Get(), mode))
+                return false;
+            advanced = !_stricmp(mode, "Advanced");
+        }
+    }
+    str_to_wide(out->display_name, ARRAY_COUNT(out->display_name), override_name[0] ? override_name : display);
+    return hr == S_FALSE;
 }
 
 static void set_error(wchar_t* error, usize cap, const wchar_t* fmt, const wchar_t* arg) {
@@ -90,7 +175,8 @@ bool title_resolve(const wchar_t* path, TitleInfo* out, wchar_t* error, usize er
     memset(out, 0, sizeof(*out));
 
     wchar_t full[MAX_PATH];
-    if (!GetFullPathNameW(path, MAX_PATH, full, nullptr)) {
+    DWORD length = GetFullPathNameW(path, MAX_PATH, full, nullptr);
+    if (!length || length >= MAX_PATH) {
         set_error(error, error_cap, L"Invalid path: %s", path);
         return false;
     }
@@ -110,73 +196,36 @@ bool title_resolve(const wchar_t* path, TitleInfo* out, wchar_t* error, usize er
         path_dir_w(out->dir, MAX_PATH, full);
 
     wchar_t config_path[MAX_PATH];
-    _snwprintf(config_path, MAX_PATH, L"%s\\MicrosoftGame.Config", out->dir);
-    config_path[MAX_PATH - 1] = 0;
-    char* config = read_text_file(config_path);
-
-    char exe_name[MAX_PATH] = {};
-    char display[512] = {};
-    if (config) {
-        if (const char* exe_tag = xml_find_tag(config, "Executable")) {
-            xml_attr(exe_tag, "Name", exe_name, sizeof(exe_name));
-            xml_attr(exe_tag, "OverrideDisplayName", display, sizeof(display));
+    int n = _snwprintf(config_path, MAX_PATH, L"%s\\MicrosoftGame.Config", out->dir);
+    if (n < 0 || n >= MAX_PATH) {
+        set_error(error, error_cap, L"Package path too long:\n%s", out->dir);
+        return false;
+    }
+    ComPtr<IStream> file;
+    HRESULT hr = SHCreateStreamOnFileEx(config_path, STGM_READ | STGM_SHARE_DENY_WRITE, 0, FALSE, nullptr, &file);
+    if (SUCCEEDED(hr)) {
+        if (!read_config(file.Get(), out, is_dir ? nullptr : path_file_name_w(full))) {
+            set_error(error, error_cap, L"Invalid MicrosoftGame.Config:\n%s", config_path);
+            return false;
         }
-        if (const char* sv = xml_find_tag(config, "ShellVisuals")) {
-            if (!display[0])
-                xml_attr(sv, "DefaultDisplayName", display, sizeof(display));
-            xml_attr(sv, "Description", out->description, sizeof(out->description));
-            xml_attr(sv, "PublisherDisplayName", out->publisher_display_name, sizeof(out->publisher_display_name));
-        }
-        xml_text(xml_find_tag(config, "TitleId"), out->title_id, sizeof(out->title_id));
-        xml_text(xml_find_tag(config, "StoreId"), out->store_id, sizeof(out->store_id));
-        if (const char* id_tag = xml_find_tag(config, "Identity")) {
-            char ver[64] = {};
-            if (xml_attr(id_tag, "Version", ver, sizeof(ver))) {
-                unsigned a = 0, b = 0, c = 0, d = 0;
-                if (sscanf(ver, "%u.%u.%u.%u", &a, &b, &c, &d) >= 1) {
-                    out->version_major = (u16)a;
-                    out->version_minor = (u16)b;
-                    out->version_build = (u16)c;
-                    out->version_revision = (u16)d;
-                }
-            }
-        }
-        char mode[32];
-        if (xml_text(xml_find_tag(config, "XboxAnacondaTitleMemory"), mode, sizeof(mode)))
-            out->advanced_memory_series_x = _stricmp(mode, "Advanced") == 0;
-        if (xml_text(xml_find_tag(config, "XboxLockhartTitleMemory"), mode, sizeof(mode)))
-            out->advanced_memory_series_s = _stricmp(mode, "Advanced") == 0;
-        if (const char* pls = xml_find_tag(config, "PersistentLocalStorage")) {
-            char size_mb[32];
-            if (xml_text(xml_find_tag(pls, "SizeMB"), size_mb, sizeof(size_mb)))
-                out->pls_quota = strtoull(size_mb, nullptr, 10) << 20;
-        }
-        HeapFree(GetProcessHeap(), 0, config);
+    } else if (hr != HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) && hr != STG_E_FILENOTFOUND) {
+        set_error(error, error_cap, L"Cannot read MicrosoftGame.Config:\n%s", config_path);
+        return false;
     } else {
         LOG_W("title", "no MicrosoftGame.Config in package directory");
     }
-
-    if (is_dir) {
-        if (!exe_name[0]) {
-            set_error(error, error_cap, L"No executable listed in MicrosoftGame.Config in:\n%s", out->dir);
-            return false;
-        }
-        wchar_t wexe[MAX_PATH];
-        str_to_wide(wexe, MAX_PATH, exe_name);
-        _snwprintf(out->exe_path, MAX_PATH, L"%s\\%s", out->dir, wexe);
-        out->exe_path[MAX_PATH - 1] = 0;
-    } else {
+    if (!is_dir)
         str_copy_w(out->exe_path, MAX_PATH, full);
+    if (!out->exe_path[0]) {
+        set_error(error, error_cap, L"No executable listed in MicrosoftGame.Config in:\n%s", out->dir);
+        return false;
     }
-
     if (GetFileAttributesW(out->exe_path) == INVALID_FILE_ATTRIBUTES) {
         set_error(error, error_cap, L"Title executable not found:\n%s", out->exe_path);
         return false;
     }
 
-    if (display[0])
-        str_to_wide(out->display_name, ARRAY_COUNT(out->display_name), display);
-    else
+    if (!out->display_name[0])
         str_copy_w(out->display_name, ARRAY_COUNT(out->display_name), path_file_name_w(out->exe_path));
     return true;
 }

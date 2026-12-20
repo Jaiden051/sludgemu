@@ -3,6 +3,7 @@
 #include "hle/xgameruntime/runtime_api.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "common/log.h"
@@ -10,6 +11,15 @@
 #include "core/title.h"
 
 namespace {
+
+static HRESULT WINAPI XGameGetXboxTitleId(RuntimeSelf, u32* title_id) {
+    if (!title_id)
+        return E_INVALIDARG;
+    if (!g_title.title_id[0])
+        return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+    *title_id = (u32)strtoul(g_title.title_id, nullptr, 16);
+    return S_OK;
+}
 
 enum PackageKind : u32 {
     PACKAGE_KIND_GAME = 0,
@@ -224,6 +234,19 @@ static HRESULT WINAPI XPackageGetPackageKind(RuntimeSelf, const char* package_id
 } // namespace
 
 // --- interface tables ----------------------------------------------------------------------------
+
+static const GUID k_XGame_provider = {
+    0x973a344e, 0x24bf, 0x4d0f, {0x84, 0x57, 0x56, 0xc5, 0x34, 0x89, 0x2b, 0x29}};
+static const GUID k_XGame_iids[] = {
+    {0x2549f142, 0x6419, 0x4a06, {0x97, 0xb5, 0x93, 0x1a, 0xab, 0x7c, 0x2f, 0x34}},
+};
+static const RuntimeMethod k_XGame_methods[] = {
+    {3, "XGameGetXboxTitleId", (void*)&XGameGetXboxTitleId},
+    {4, "XLaunchNewGame", nullptr},
+    {5, "XLaunchRestartOnCrash", nullptr},
+};
+extern const RuntimeApi g_runtime_api_XGame =
+    RUNTIME_API("XGame", &k_XGame_provider, k_XGame_iids, k_XGame_methods);
 
 static const GUID k_XPackage_provider = {
     0xaf406016, 0xe850, 0x4aa8, {0xa8, 0x8d, 0x2f, 0x3d, 0xcb, 0x9d, 0xac, 0x7e}};

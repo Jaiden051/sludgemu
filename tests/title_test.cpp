@@ -1,0 +1,92 @@
+#include "core/title.h"
+#include "runtime_test.h"
+#include "test.h"
+
+extern const RuntimeApi g_runtime_api_XGame;
+extern const RuntimeApi g_runtime_api_XPackage;
+
+namespace {
+struct Details {
+    const char* package;
+    u16 version[4];
+    u32 kind;
+    const char* display;
+    const char* description;
+    const char* publisher;
+    const char* store;
+    bool installing;
+    u32 index, count;
+    bool restricted;
+    const char* title;
+};
+
+static bool CALLBACK inspect(void* context, const Details* d) {
+    *(bool*)context = true;
+    CHECK(!strcmp(d->title, "00ABCDEF"));
+    CHECK(!strcmp(d->store, "TESTPRODUCT1"));
+    CHECK(!strcmp(d->display, "Second & Final"));
+    CHECK(!strcmp(d->publisher, "Studio"));
+    CHECK(d->version[0] == 1 && d->version[1] == 2 && d->version[2] == 3 && d->version[3] == 65535);
+    return false;
+}
+
+static bool put(const wchar_t* path, const char* content) {
+    FILE* f = _wfopen(path, L"wb");
+    if (!f)
+        return false;
+    bool ok = fputs(content, f) >= 0;
+    return !fclose(f) && ok;
+}
+} // namespace
+
+void test_title() {
+    using GetId = HRESULT(WINAPI*)(RuntimeSelf, u32*);
+    using Enumerate = HRESULT(WINAPI*)(RuntimeSelf, u32, u32, void*, decltype(&inspect));
+    auto get_id = runtime_method<GetId>(g_runtime_api_XGame, 3);
+    auto enumerate = runtime_method<Enumerate>(g_runtime_api_XPackage, 39);
+    wchar_t temp[MAX_PATH], dir[MAX_PATH], first[MAX_PATH], second[MAX_PATH], config[MAX_PATH];
+    if (!GetTempPathW(MAX_PATH, temp) || !GetTempFileNameW(temp, L"smu", 0, dir) ||
+        !DeleteFileW(dir) || !CreateDirectoryW(dir, nullptr)) {
+        CHECK(false);
+        return;
+    }
+    swprintf_s(first, L"%s\\first.exe", dir);
+    swprintf_s(second, L"%s\\second.exe", dir);
+    swprintf_s(config, L"%s\\MicrosoftGame.Config", dir);
+    TitleInfo previous = g_title;
+    CHECK(put(first, "") && put(second, ""));
+    CHECK(title_resolve(second, &g_title, nullptr, 0));
+    u32 id = 42;
+    CHECK(get_id(nullptr, &id) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) && id == 42);
+    CHECK(get_id(nullptr, nullptr) == E_INVALIDARG);
+    CHECK(put(config,
+        "<Game xmlns:ext='urn:test'><!--<TitleId>11111111</TitleId>--><ext:TitleId>22222222</ext:TitleId>"
+        "<Identity Publisher='CN=Studio &amp; Co' Name='Sample.Game' Version='1.2.3.65535' ResourceId='Main'/>"
+        "<TitleId> 00abcDef </TitleId><MSAAppId>0000123456789012</MSAAppId><StoreId>TESTPRODUCT1</StoreId>"
+        "<ShellVisuals PublisherDisplayName='Studio' DefaultDisplayName='Default'/><ExecutableList>"
+        "<Executable Name='first.exe' Id='First'/><Executable Name='SECOND.exe' Id='Second' "
+        "OverrideDisplayName='Second &amp; Final'/></ExecutableList>"
+        "<VirtualMachine><XboxAnacondaTitleMemory>Advanced</XboxAnacondaTitleMemory></VirtualMachine>"
+        "<PersistentLocalStorage><SizeMB>12</SizeMB></PersistentLocalStorage></Game>"));
+    CHECK(title_resolve(dir, &g_title, nullptr, 0));
+    CHECK(!wcscmp(g_title.exe_path, first) && !strcmp(g_title.application_id, "First"));
+    CHECK(title_resolve(second, &g_title, nullptr, 0));
+    CHECK(!strcmp(g_title.application_id, "Second") && !strcmp(g_title.msa_app_id, "0000123456789012"));
+    CHECK(!strcmp(g_title.package_publisher, "CN=Studio & Co"));
+    CHECK(!strcmp(g_title.package_name, "Sample.Game") && !strcmp(g_title.resource_id, "Main"));
+    CHECK(g_title.advanced_memory_series_x && !g_title.advanced_memory_series_s && g_title.pls_quota == MiB(12));
+    CHECK(get_id(nullptr, &id) == S_OK && id == 0xabcdef);
+    bool seen = false;
+    CHECK(enumerate(nullptr, 0, 0, &seen, inspect) == S_OK && seen);
+    CHECK(put(config, "<Game><TitleId>ABCD123X</TitleId></Game>"));
+    CHECK(!title_resolve(second, &g_title, nullptr, 0));
+    CHECK(put(config, "<Game><TitleId>11111111</TitleId><TitleId>22222222</TitleId></Game>"));
+    CHECK(!title_resolve(second, &g_title, nullptr, 0));
+    CHECK(put(config, "<Game><Identity Name='Bare'/><ExecutableList>"
+                      "<Executable Name='first.exe' Id='First'/></ExecutableList></Game>"));
+    CHECK(title_resolve(second, &g_title, nullptr, 0));
+    CHECK(!g_title.application_id[0] && !g_title.msa_app_id[0] && g_title.version_major == 1);
+    CHECK(get_id(nullptr, &id) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
+    g_title = previous;
+    CHECK(DeleteFileW(config) && DeleteFileW(first) && DeleteFileW(second) && RemoveDirectoryW(dir));
+}

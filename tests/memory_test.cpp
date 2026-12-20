@@ -4308,6 +4308,7 @@ void test_page_write();
 void test_rt_standin();
 void test_view_records();
 void test_game_save();
+void test_title();
 void test_placed_targets();
 void test_sync_span_index();
 void test_depth_twins();
@@ -4432,6 +4433,7 @@ int main(int argc, char** argv) {
     }
     test_view_records();
     test_game_save();
+    test_title();
     test_profile();
     test_overlay();
     test_placed_targets();

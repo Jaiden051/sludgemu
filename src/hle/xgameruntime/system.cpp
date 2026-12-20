@@ -13,19 +13,6 @@
 #include "hle/xgameruntime/display_timeout.h"
 #include "hle/xgameruntime/launch.h"
 
-// --- XGame ---------------------------------------------------------------------------------------
-
-static HRESULT WINAPI XGameGetXboxTitleId(RuntimeSelf, u32* title_id) {
-    if (!title_id)
-        return E_INVALIDARG;
-    if (!g_title.title_id[0]) {
-        LOG_W("xgr", "XGameGetXboxTitleId: the package does not declare a title id");
-        return E_FAIL;
-    }
-    *title_id = (u32)strtoul(g_title.title_id, nullptr, 16);
-    return S_OK;
-}
-
 // --- display -------------------------------------------------------------------------------------
 
 enum HdrModeResult : u32 {
@@ -282,19 +269,6 @@ static const RuntimeMethod k_XSystemAnalytics_methods[] = {
 };
 extern const RuntimeApi g_runtime_api_XSystemAnalytics = RUNTIME_API(
     "XSystemAnalytics", &k_XSystemAnalytics_provider, k_XSystemAnalytics_iids, k_XSystemAnalytics_methods);
-
-static const GUID k_XGame_provider = {
-    0x973a344e, 0x24bf, 0x4d0f, {0x84, 0x57, 0x56, 0xc5, 0x34, 0x89, 0x2b, 0x29}};
-static const GUID k_XGame_iids[] = {
-    {0x2549f142, 0x6419, 0x4a06, {0x97, 0xb5, 0x93, 0x1a, 0xab, 0x7c, 0x2f, 0x34}},
-};
-static const RuntimeMethod k_XGame_methods[] = {
-    {3, "XGameGetXboxTitleId", (void*)&XGameGetXboxTitleId},
-    {4, "XLaunchNewGame", nullptr},
-    {5, "XLaunchRestartOnCrash", nullptr},
-};
-extern const RuntimeApi g_runtime_api_XGame =
-    RUNTIME_API("XGame", &k_XGame_provider, k_XGame_iids, k_XGame_methods);
 
 static const GUID k_XLaunch_provider = {
     0x1b339674, 0x328d, 0x4283, {0xa2, 0x00, 0x31, 0x71, 0xf1, 0x8d, 0x36, 0x39}};

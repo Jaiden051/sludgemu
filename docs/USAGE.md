@@ -77,6 +77,13 @@ Xbox profile consent. Neither authorizes a title or supplies request signatures.
 native sign-in. Choose **Use my offline saves for this launch** to play as the
 original local player. See [launcher accounts](../launcher/README.md#accounts).
 
+The runtime reads guest identity from the package's `MicrosoftGame.Config`, not
+from the launcher's cached library entry. `TitleId` is eight hexadecimal digits.
+The guest's package identity, executable ID and `MSAAppId` are not Windows host
+registration. Do not copy the guest configuration beside the emulator. A missing
+host title ID (`0x80070490` from `XGameGetXboxTitleId`) is a local lookup failure,
+not a server denial or a check of whether you own the game.
+
 For an Xbox-enabled product you control, associate the Windows host with its
 Partner Center product using the MicrosoftGame.config Editor's Store Association
 Wizard. Verify the registered `TitleId`, `MSAAppId`, identity and publisher, and
