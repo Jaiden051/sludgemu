@@ -777,13 +777,12 @@ static HRESULT WINAPI XUserRegisterForChangeEvent(RuntimeSelf, TaskQueue* queue,
 }
 
 static void unwatch(Watch kind, u64 token) {
-    if (kind == Watch::Port) {
-        const LocalNetwork* api;
-        local_network(&api); // already initialized by registration
+    const LocalNetwork* api;
+    local_network(&api); // already initialized by registration
+    if (kind == Watch::Port)
         api->unwatch(token);
-    } else {
-        g_account.native.unwatch_network(token);
-    }
+    else
+        api->unwatch_network(token);
 }
 
 static bool unregister_change(RegistrationToken token, bool wait, Watch kind) {
@@ -861,14 +860,12 @@ static HRESULT watch_changes(TaskQueue* queue, void* context, NetworkChanged* ca
         return hr;
     *token = id.value;
     u64 native = 0;
-    if (port) {
-        const LocalNetwork* api;
-        hr = local_network(&api);
-        if (SUCCEEDED(hr))
-            hr = api->watch((void*)id.value, port_changed, &native);
-    } else if (g_account.native_session()) {
-        hr = g_account.native.watch_network((void*)id.value, network_changed, &native);
-    } else {
+    const LocalNetwork* api;
+    hr = local_network(&api);
+    if (SUCCEEDED(hr)) {
+        hr = port ? api->watch((void*)id.value, port_changed, &native)
+                  : api->watch_network((void*)id.value, network_changed, &native);
+    } else if (!port && hr == E_NOTIMPL) {
         network_changed((void*)id.value, &offline_hint);
         return S_OK;
     }

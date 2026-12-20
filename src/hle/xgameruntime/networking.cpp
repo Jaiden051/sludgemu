@@ -109,8 +109,13 @@ static HRESULT WINAPI verify_certificate(RuntimeSelf, void* request, const void*
 static HRESULT WINAPI get_connectivity(RuntimeSelf, NetworkHint* hint) {
     if (!hint)
         return E_INVALIDARG;
-    if (g_account.native_session())
-        return g_account.native.connectivity(hint);
+    // Device reachability is independent of Xbox sign-in. It grants no service privileges.
+    const LocalNetwork* api;
+    HRESULT hr = local_network(&api);
+    if (SUCCEEDED(hr))
+        return api->connectivity(hint);
+    if (hr != E_NOTIMPL)
+        return hr;
     *hint = offline_hint;
     return S_OK;
 }

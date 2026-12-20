@@ -72,6 +72,11 @@ Saves are partitioned by XUID, with no migration of existing saves and no
 cloud sync. Sign-in does not imply online play; online compatibility is not
 claimed.
 
+Offline here means no Xbox service session, not a network firewall. With the
+Windows GDK provider, games see the device's actual network connectivity even
+without Xbox sign-in. This lets games that support unauthenticated LAN play
+check for connectivity. Games can still require their own online sessions.
+
 With the optional Windows GDK provider installed, a guest can query its preferred
 local UDP port, subscribe to port changes, and use the runtime's TCP queue settings
 and statistics without signing in. Windows can report an unlimited receive queue

@@ -22,6 +22,12 @@ struct AccountRequest {
     u64 xuid;
 };
 
+struct NetworkHint {
+    u32 level, cost, interface_type;
+    bool initialized, approaching_limit, over_limit, roaming;
+};
+using NetworkChanged = void CALLBACK(void*, const NetworkHint*);
+
 // Process-local networking is available without user handles, credentials or a title ID.
 using PortChanged = void CALLBACK(void*, u16);
 struct LocalNetwork {
@@ -31,16 +37,14 @@ struct LocalNetwork {
     HRESULT (*query)(u32, u64*);
     HRESULT (*set)(u32, u64);
     HRESULT (*statistics)(u32, void*);
+    HRESULT (*connectivity)(NetworkHint*);
+    HRESULT (*watch_network)(void*, NetworkChanged*, u64*);
+    void (*unwatch_network)(u64);
 };
 using NetworkInit = HRESULT (*)(LocalNetwork*, usize);
 
 struct AccountOperation;
 using AccountCompletion = void (*)(void* context, HRESULT status, usize bytes);
-struct NetworkHint {
-    u32 level, cost, interface_type;
-    bool initialized, approaching_limit, over_limit, roaming;
-};
-using NetworkChanged = void CALLBACK(void*, const NetworkHint*);
 enum class SignInStage { Guest, Provider, Initialize, HostTitle, TitleMismatch, User, UserMismatch, Events };
 struct HostAccount {
     u64 xuid;
@@ -49,7 +53,6 @@ struct HostAccount {
     HRESULT (*guest)(AccountUser*, bool*);
     HRESULT (*gamertag)(AccountUser*, u32, usize, char*, usize*);
     HRESULT (*privilege)(AccountUser*, u32, u32, bool*, u32*);
-    HRESULT (*connectivity)(void*);
     HRESULT (*start)(const AccountRequest&, AccountCompletion, void*, AccountOperation**);
     HRESULT (*result)(AccountOperation*, usize, void*, void**);
     void (*cancel)(AccountOperation*);
@@ -68,8 +71,6 @@ struct HostAccount {
     HRESULT (*deferral)(void**);
     void (*close_deferral)(void*);
     HRESULT (*verify_certificate)(void*, const void*);
-    HRESULT (*watch_network)(void*, NetworkChanged*, u64*);
-    void (*unwatch_network)(u64);
     SignInStage stage; // failure context only; the HRESULT alone does not identify the failing API
     HRESULT (*sandbox)(usize, char*, usize*);
 };

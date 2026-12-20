@@ -430,9 +430,8 @@ int test_account_fixture(bool wait_for_signout) {
     return g_failures ? 1 : 0;
 }
 
-static void CALLBACK count_offline(void* context, const NetworkHint* hint) {
-    CHECK(hint && hint->initialized && hint->level == 1);
-    ++*(int*)context;
+static void CALLBACK record_hint(void* context, const NetworkHint* hint) {
+    *(NetworkHint*)context = *hint;
 }
 
 static void test_network_policy(TaskQueue* queue) {
@@ -445,16 +444,31 @@ static void test_network_policy(TaskQueue* queue) {
     auto subscribe = runtime_method<SubscribeHint>(api, 16);
     auto remove = runtime_method<Unsubscribe>(api, 17);
     NetworkHint hint = {};
-    CHECK(runtime_method<GetHint>(api, 15)(nullptr, &hint) == S_OK && hint.initialized && hint.level == 1);
-    int delivered = 0;
+    auto get = runtime_method<GetHint>(api, 15);
+    CHECK(get(nullptr, nullptr) == E_INVALIDARG);
+    CHECK(get(nullptr, &hint) == S_OK);
+    const LocalNetwork* provider;
+    HRESULT status = local_network(&provider);
+    NetworkHint actual = offline_hint;
+    if (SUCCEEDED(status))
+        CHECK(provider->connectivity(&actual) == S_OK);
+    else
+        CHECK(status == E_NOTIMPL);
+    CHECK(hint.level == actual.level && hint.initialized == actual.initialized && hint.cost == actual.cost);
+    NetworkHint delivered = {UINT32_MAX}, suppressed = {UINT32_MAX};
     u64 live = 0, canceled = 0;
-    CHECK(subscribe(nullptr, queue, &delivered, count_offline, &live) == S_OK);
-    CHECK(subscribe(nullptr, queue, &delivered, count_offline, &canceled) == S_OK);
+    CHECK(subscribe(nullptr, queue, &delivered, record_hint, &live) == S_OK);
+    CHECK(subscribe(nullptr, queue, &suppressed, record_hint, &canceled) == S_OK);
     CHECK(remove(nullptr, canceled, true));
-    CHECK(!delivered);
-    run_port(queue, TASK_PORT_COMPLETION);
-    run_port(queue, TASK_PORT_COMPLETION);
-    CHECK(delivered == 1 && remove(nullptr, live, true));
+    CHECK(delivered.level == UINT32_MAX);
+    auto dispatch = xtask_queue<FnQueueDispatch>(16);
+    CHECK(dispatch(nullptr, queue, TASK_PORT_COMPLETION, 3000));
+    if (delivered.level == UINT32_MAX)
+        CHECK(dispatch(nullptr, queue, TASK_PORT_COMPLETION, 3000));
+    CHECK(remove(nullptr, live, true));
+    while (dispatch(nullptr, queue, TASK_PORT_COMPLETION, 0)) {}
+    CHECK(suppressed.level == UINT32_MAX && delivered.level == actual.level);
+    CHECK(delivered.initialized == actual.initialized && delivered.interface_type == actual.interface_type);
     XAsyncBlock block = {};
     block.queue = queue;
     HRESULT offline = HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE);
@@ -499,6 +513,9 @@ int test_network_fixture() {
     u16 port = 0, received = 0;
     CHECK(query(nullptr, nullptr) == E_INVALIDARG);
     CHECK(query(nullptr, &port) == S_OK && port != 0);
+    extern bool test_local_datagrams(u16 port);
+    if (port)
+        CHECK(test_local_datagrams(port));
     if (g_failures)
         return 1;
     TaskQueue* queue = nullptr;

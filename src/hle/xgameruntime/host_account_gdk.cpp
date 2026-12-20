@@ -38,6 +38,23 @@ extern "C" __declspec(dllexport) HRESULT sludge_local_network(LocalNetwork* api,
             static_assert(sizeof(XNetworkingStatisticsBuffer) == 5 * sizeof(u64));
             return XNetworkingQueryStatistics((XNetworkingStatisticsType)key, (XNetworkingStatisticsBuffer*)buffer);
         },
+        [](NetworkHint* hint) {
+            static_assert(sizeof(NetworkHint) == sizeof(XNetworkingConnectivityHint));
+            XNetworkingConnectivityHint current = {};
+            HRESULT status = XNetworkingGetConnectivityHint(&current);
+            if (SUCCEEDED(status))
+                memcpy(hint, &current, sizeof(current));
+            return status;
+        },
+        [](void* context, NetworkChanged* callback, u64* token) {
+            XTaskQueueRegistrationToken registration = {};
+            HRESULT status = XNetworkingRegisterConnectivityHintChanged(nullptr, context,
+                (XNetworkingConnectivityHintChangedCallback*)callback, &registration);
+            if (SUCCEEDED(status))
+                *token = registration.token;
+            return status;
+        },
+        [](u64 token) { XNetworkingUnregisterConnectivityHintChanged({token}, false); },
     };
     return S_OK;
 }
@@ -385,10 +402,6 @@ extern "C" __declspec(dllexport) HRESULT sludge_account_sign_in(u32 expected, Ho
             return XUserCheckPrivilege(pin.get(), (XUserPrivilegeOptions)flags, (XUserPrivilege)privilege,
                                        has, (XUserPrivilegeDenyReason*)reason);
         },
-        [](void* hint) {
-            static_assert(sizeof(XNetworkingConnectivityHint) == 16);
-            return XNetworkingGetConnectivityHint((XNetworkingConnectivityHint*)hint);
-        },
         start, result, [](AccountOperation* op) { XAsyncCancel(&op->async); }, release, shutdown_account,
         [](AccountUser* key) { return Pin(key).get() != nullptr; },
         duplicate, close_user,
@@ -407,16 +420,6 @@ extern "C" __declspec(dllexport) HRESULT sludge_account_sign_in(u32 expected, Ho
         [](void* request, const void* info) {
             return XNetworkingVerifyServerCertificate(request, (const XNetworkingSecurityInformation*)info);
         },
-        [](void* context, NetworkChanged* callback, u64* token) {
-            static_assert(sizeof(NetworkHint) == sizeof(XNetworkingConnectivityHint));
-            XTaskQueueRegistrationToken registration_token = {};
-            HRESULT status = XNetworkingRegisterConnectivityHintChanged(nullptr, context,
-                (XNetworkingConnectivityHintChangedCallback*)callback, &registration_token);
-            if (SUCCEEDED(status))
-                *token = registration_token.token;
-            return status;
-        },
-        [](u64 token) { XNetworkingUnregisterConnectivityHintChanged({token}, false); },
         SignInStage::User, XSystemGetXboxLiveSandboxId,
     };
     return S_OK;
