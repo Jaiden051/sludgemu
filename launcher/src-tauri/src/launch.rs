@@ -208,6 +208,7 @@ pub fn launch_blocking(
     entry: &TitleEntry,
     profile: &Profile,
     hotkeys: &Hotkeys,
+    xbox_sign_in: bool,
 ) -> Result<u32, String> {
     validate_profile(profile)?;
     validate_hotkeys(hotkeys)?;
@@ -215,6 +216,13 @@ pub fn launch_blocking(
     let title_exe = resolve_launch_target(entry)?;
     let args = build_args(profile, &title_exe.display().to_string());
     let mut command = Command::new(&exe);
+    if xbox_sign_in {
+        if !exe.with_file_name("sludgemu_account.dll").is_file() {
+            return Err("Native Xbox sign-in requires the optional Windows GDK account DLL.".into());
+        }
+        // One explicit launch only. No browser profile or credential crosses this boundary.
+        command.arg("--xbox-sign-in");
+    }
     command.args(&args);
     for (key, value) in build_env(profile).into_iter().chain(build_hotkey_env(hotkeys)) {
         command.env(key, value);

@@ -158,6 +158,13 @@ if (-not (Test-Path $LauncherExe -PathType Leaf)) {
 
 Copy-Item $LauncherExe (Join-Path $resolvedOut "sludgemu-launcher.exe")
 Copy-Item (Join-Path $NativeDir "sludgemu.exe") (Join-Path $resolvedOut "sludgemu.exe")
+if (Test-Path (Join-Path $NativeDir "account\SludgeMu.Account.exe") -PathType Leaf) {
+    $accountOut = Join-Path $resolvedOut "account"
+    New-Item -ItemType Directory -Force $accountOut | Out-Null
+    foreach ($extension in @("exe", "dll", "deps.json", "runtimeconfig.json")) {
+        Copy-Item (Join-Path $NativeDir "account\SludgeMu.Account.$extension") $accountOut -ErrorAction Stop
+    }
+}
 foreach ($dll in $requiredDlls) {
     Copy-Item (Join-Path $NativeDir $dll) $resolvedOut
 }

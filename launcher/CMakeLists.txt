@@ -43,3 +43,28 @@ add_custom_command(OUTPUT "${bin_dir}/sludgemu-launcher.exe"
     COMMENT "Copying launcher next to sludgemu.exe"
     VERBATIM)
 add_custom_target(sludgemu-launcher DEPENDS "${bin_dir}/sludgemu-launcher.exe")
+
+# Optional, isolated desktop broker. Its absence never prevents offline launches.
+find_program(DOTNET_EXECUTABLE dotnet)
+if(DOTNET_EXECUTABLE)
+    execute_process(COMMAND "${DOTNET_EXECUTABLE}" --version OUTPUT_VARIABLE dotnet_version
+        OUTPUT_STRIP_TRAILING_WHITESPACE)
+endif()
+if(dotnet_version VERSION_GREATER_EQUAL 10)
+    set(broker_dir "${PROJECT_SOURCE_DIR}/account")
+    set(broker_output "${bin_dir}/account")
+    set(broker_files)
+    foreach(ext exe dll deps.json runtimeconfig.json)
+        list(APPEND broker_files "${broker_output}/SludgeMu.Account.${ext}")
+    endforeach()
+    add_custom_command(OUTPUT ${broker_files}
+        COMMAND "${DOTNET_EXECUTABLE}" publish "${broker_dir}/SludgeMu.Account.csproj"
+            --configuration Release --no-self-contained --artifacts-path "${CMAKE_CURRENT_BINARY_DIR}/account"
+            --output "${broker_output}" -p:DebugType=None
+        DEPENDS "${broker_dir}/SludgeMu.Account.csproj" "${broker_dir}/OAuth.cs" "${broker_dir}/Program.cs"
+        COMMENT "Publishing Microsoft account broker" VERBATIM)
+    add_custom_target(launcher-account DEPENDS ${broker_files})
+    add_dependencies(sludgemu-launcher launcher-account)
+else()
+    message(STATUS "Launcher Microsoft sign-in unavailable: .NET 10 SDK or newer required")
+endif()

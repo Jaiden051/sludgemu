@@ -1,3 +1,4 @@
+mod account;
 mod artwork;
 mod config;
 mod diag;
@@ -180,7 +181,7 @@ async fn preview_launch(
 }
 
 #[tauri::command]
-async fn launch_title(app: tauri::AppHandle, id: String) -> Result<LaunchOut, String> {
+async fn launch_title(app: tauri::AppHandle, id: String, xbox_sign_in: bool) -> Result<LaunchOut, String> {
     validate_id(&id)?;
     let pid = tauri::async_runtime::spawn_blocking(move || {
         let (entry, profile, hotkeys) = config::with_config(&app, false, |cfg| {
@@ -192,7 +193,7 @@ async fn launch_title(app: tauri::AppHandle, id: String) -> Result<LaunchOut, St
                 .unwrap_or_else(|| cfg.defaults.clone());
             Ok((entry, profile, cfg.hotkeys.clone()))
         })?;
-        launch::launch_blocking(&entry, &profile, &hotkeys)
+        launch::launch_blocking(&entry, &profile, &hotkeys, xbox_sign_in)
     })
     .await
     .map_err(|e| format!("Launch failed: {}", e))??;
@@ -267,6 +268,8 @@ pub struct LaunchOut {
 pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
+            account::account_action,
+            account::cancel_account,
             get_state,
             add_title_from_picker,
             remove_title,

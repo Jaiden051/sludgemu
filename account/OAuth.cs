@@ -76,7 +76,7 @@ internal static class OAuth
         }
     }
 
-    internal static async Task<JsonElement> SignIn(string scope)
+    internal static async Task<JsonElement> SignIn(string scope, CancellationToken cancel)
     {
         string verifier = Base64Url(RandomNumberGenerator.GetBytes(32));
         string state = Base64Url(RandomNumberGenerator.GetBytes(32));
@@ -89,25 +89,27 @@ internal static class OAuth
             ["scope"] = scope, ["redirect_uri"] = redirect, ["prompt"] = "select_account",
             ["state"] = state, ["code_challenge"] = Challenge(verifier), ["code_challenge_method"] = "S256"
         });
+        cancel.ThrowIfCancellationRequested();
         using var browser = Process.Start(new ProcessStartInfo(Authority + "authorize?" + await query.ReadAsStringAsync()) {
             UseShellExecute = true
         });
-        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        timeout.CancelAfter(TimeSpan.FromMinutes(5));
         string code = await Listen(listener, host, state, timeout.Token);
         listener.Stop();
         if (code.Length == 0) throw new AccountError("Authorization declined or unavailable. Check application permissions.");
         return await Exchange(scope, new() { ["grant_type"] = "authorization_code", ["code"] = code,
-            ["redirect_uri"] = redirect, ["code_verifier"] = verifier });
+            ["redirect_uri"] = redirect, ["code_verifier"] = verifier }, cancel);
     }
 
     internal static Task<JsonElement> Refresh(string refresh, string scope) =>
         Exchange(scope, new() { ["grant_type"] = "refresh_token", ["refresh_token"] = refresh });
 
-    static async Task<JsonElement> Exchange(string scope, Dictionary<string, string> fields)
+    static async Task<JsonElement> Exchange(string scope, Dictionary<string, string> fields, CancellationToken cancel = default)
     {
         fields["client_id"] = ClientId;
         fields["scope"] = scope;
-        using var response = await Http.PostAsync(Authority + "token", new FormUrlEncodedContent(fields));
+        using var response = await Http.PostAsync(Authority + "token", new FormUrlEncodedContent(fields), cancel);
         var result = await response.Content.ReadFromJsonAsync<JsonElement>();
         if (!response.IsSuccessStatusCode) {
             string? error = result.TryGetProperty("error", out var kind) ? kind.GetString() : null;

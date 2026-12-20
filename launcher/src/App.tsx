@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  CircleUserRound,
   FolderOpen,
   Library,
   LoaderCircle,
@@ -37,10 +38,11 @@ import { AddGameDialog, GameDialog, ManageDialog, TechDialog } from "@/component
 import { GameSettingsPage } from "@/components/GameSettingsPage";
 import type { ConfirmState } from "@/components/GameSettingsPage";
 import { SettingsPage } from "@/components/SettingsPage";
+import { AccountsPage, useAccount } from "@/components/AccountsPage";
 import { VirtualGrid } from "@/components/VirtualGrid";
 import { DiagnosticsPanel } from "@/components/DiagnosticsPanel";
 
-type Tab = "library" | "settings" | "diagnostics";
+type Tab = "library" | "settings" | "diagnostics" | "accounts";
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -66,6 +68,7 @@ export function App() {
   const [confirmDialog, setConfirmDialog] = useState<ConfirmState | null>(null);
   const [removeTarget, setRemoveTarget] = useState<TitleEntry | null>(null);
   const [formDirty, setFormDirty] = useState(false);
+  const account = useAccount();
 
   useEffect(() => {
     getState()
@@ -170,14 +173,14 @@ export function App() {
     }
   };
 
-  const handleLaunch = async (id: string, draft: Profile) => {
+  const handleLaunch = async (id: string, draft: Profile, xboxSignIn = false) => {
     const entry = state?.titles.find((t) => t.id === id);
     if (!entry) return;
     setLaunching(entry);
     try {
       const saved = state?.profiles[id] ?? state?.defaults;
       if (saved && !sameProfile(draft, saved)) await saveProfile(id, draft);
-      await launchTitle(id);
+      await launchTitle(id, xboxSignIn);
       await getCurrentWindow().close();
     } catch (e) {
       setLaunching(null);
@@ -248,6 +251,7 @@ export function App() {
             </span>
           </div>
           {navButton("library", "Library", Library)}
+          {navButton("accounts", "Accounts", CircleUserRound)}
           {navButton("settings", "Settings", SettingsIcon)}
           <div className="flex-1" />
           {hasTitles ? (
@@ -377,6 +381,9 @@ export function App() {
                     )}
                   </>
                 )
+              ) : tab === "accounts" ? (
+                <AccountsPage account={account} titles={state.titles} launching={launching !== null}
+                  onNativeLaunch={(id) => void handleLaunch(id, state.profiles[id] ?? state.defaults, true)} />
               ) : tab === "settings" ? (
                 <SettingsPage
                   defaults={state.defaults}

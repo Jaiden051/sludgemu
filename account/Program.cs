@@ -114,6 +114,19 @@ internal static class Broker
         return ParseProfile(await response.Content.ReadFromJsonAsync<JsonElement>());
     }
 
+    // Hand the webview only a bounded inline image, never a remote URL, token or clickable scheme.
+    static async Task<string> Gamerpic(string url)
+    {
+        using var response = await OAuth.Http.GetAsync(url);
+        if (!response.IsSuccessStatusCode) return "";
+        string? type = response.Content.Headers.ContentType?.MediaType;
+        if (type is not ("image/jpeg" or "image/png")) return "";
+        return $"data:{type};base64," + Convert.ToBase64String(await response.Content.ReadAsByteArrayAsync());
+    }
+
+    static readonly CancellationTokenSource Cancel = new();
+    static string Picture = "";
+
     // One active account. Switching replaces it only after Microsoft has verified the new identity.
     // Never combine Microsoft Graph and Xbox scopes, or associate accounts based on display names.
     static async Task Run(string action, string path)
@@ -125,15 +138,16 @@ internal static class Broker
             if (action != "restore") throw new AccountError("Sign in with Microsoft first.");
             return;
         }
-        var token = login ? await OAuth.SignIn(OAuth.Microsoft) : await OAuth.Refresh(old!.Refresh, OAuth.Microsoft);
+        var token = login ? await OAuth.SignIn(OAuth.Microsoft, Cancel.Token) : await OAuth.Refresh(old!.Refresh, OAuth.Microsoft);
         var profile = await Me(token);
         if (old != null && old.Id != profile.Id) throw new AccountError("Microsoft account changed. Sign in again.");
         var session = new Session(profile.Id, RefreshValue(token, old?.Refresh), old?.XboxRefresh);
+        Cancel.Token.ThrowIfCancellationRequested();
         if (session != old) Vault.Save(path, session);
         Name = profile.Name;
         if (action != "xbox" && session.XboxRefresh == null) return;
         try {
-            var xbox = action == "xbox" ? await OAuth.SignIn(OAuth.Xbox) : await OAuth.Refresh(session.XboxRefresh!, OAuth.Xbox);
+            var xbox = action == "xbox" ? await OAuth.SignIn(OAuth.Xbox, Cancel.Token) : await OAuth.Refresh(session.XboxRefresh!, OAuth.Xbox);
             string refresh = RefreshValue(xbox, action == "xbox" ? null : session.XboxRefresh);
             if (action == "xbox") {
                 // Prove the second picker selected the same user using the pre-consented Graph resource.
@@ -141,10 +155,10 @@ internal static class Broker
                 if (check.Id != profile.Id) throw new AccountError("Different account selected. Choose the same Microsoft account for Xbox.");
             }
             var identity = await XboxMe(xbox);
+            Cancel.Token.ThrowIfCancellationRequested();
             if (refresh != session.XboxRefresh) Vault.Save(path, session with { XboxRefresh = refresh });
             Xbox = identity;
-            if (action == "picture" && identity.Picture != null)
-                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(identity.Picture) { UseShellExecute = true })?.Dispose();
+            if (identity.Picture != null) Picture = await Gamerpic(identity.Picture);
         } catch (AccountError ex) { Error = "Xbox: " + ex.Message; }
     }
 
@@ -154,7 +168,15 @@ internal static class Broker
 
     public static async Task<int> Main(string[] args)
     {
-        if (args is not ["restore" or "signin" or "signout" or "xbox" or "picture"]) return 2;
+        if (args is not ["restore" or "signin" or "signout" or "xbox"]) return 2;
+        if (args[0] is "signin" or "xbox" && Console.IsInputRedirected) {
+            // A newline means Cancel. EOF means the launcher exited during interactive consent.
+            new Thread(() => {
+                try { Console.ReadLine(); }
+                catch (IOException) { }
+                Cancel.Cancel();
+            }) { IsBackground = true }.Start();
+        }
         try {
             string dir = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData, Environment.SpecialFolderOption.DoNotVerify);
             if (!Path.IsPathFullyQualified(dir)) throw new IOException();
@@ -164,7 +186,7 @@ internal static class Broker
             using var guard = new FileStream(path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
             await Run(args[0], path);
         } catch (AccountError ex) { Error = ex.Message; }
-          catch (OperationCanceledException) { Error = "Sign-in or network request timed out."; }
+          catch (OperationCanceledException) { Error = Cancel.IsCancellationRequested ? "Sign-in canceled." : "Sign-in or network request timed out."; }
           catch (HttpRequestException) { Error = "Cannot reach the account service. Check your connection."; }
           catch (CryptographicException) { Error = "Cannot unlock this Windows session. Sign out to clear it."; }
           catch (IOException) { Error = "Account storage is busy or unavailable."; }
@@ -175,7 +197,10 @@ internal static class Broker
           }
         // Bounded UTF-8 fields on a private pipe. No token, response body, address or exception details.
         Console.OutputEncoding = new UTF8Encoding(false);
-        Console.Write($"SM1\n{Field(Name)}\n{Field(Xbox?.Tag ?? "")}\n{Xbox?.Xuid ?? 0}\n{(Xbox?.Picture != null ? 1 : 0)}\n{Field(Error)}\n");
+        Console.Write(JsonSerializer.Serialize(new {
+            name = Field(Name), tag = Field(Xbox?.Tag ?? ""), xuid = Xbox?.Xuid.ToString() ?? "",
+            picture = Picture, error = Field(Error)
+        }));
         return Error.Length == 0 ? 0 : 1;
     }
 }

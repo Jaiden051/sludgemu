@@ -2,7 +2,7 @@
 
 A separate desktop launcher for sludgemu (`sludgemu-launcher.exe`, Tauri 2 +
 React + TypeScript + Vite + Tailwind CSS v4). It is fully independent of the
-native runtime: it only starts `sludgemu.exe` as a child process.
+native runtime: it starts `sludgemu.exe` as a child process.
 
 ## Run modes
 
@@ -10,8 +10,33 @@ native runtime: it only starts `sludgemu.exe` as a child process.
 - `sludgemu.exe` with **any argument** has the original direct behavior,
   unchanged: same option parsing, environment, logging, profiling, helper
   processes and exit codes. Automation is unaffected.
-- The launcher always invokes `sludgemu.exe` with a title path first, so it
+- The launcher always invokes `sludgemu.exe` with a title path, so it
   can never recurse into the launcher branch.
+
+## Accounts
+
+Open **Accounts → Sign in with Microsoft** and finish in the system browser.
+**Switch account** replaces the saved session after a successful login.
+**Sign out** removes this PC's saved session, not browser cookies or server
+consent. The launcher restores the session on startup and refreshes it while
+open. Refresh grants are protected for the current Windows user with DPAPI
+under `%LOCALAPPDATA%\\sludgemu\\accounts`, not in `launcher.json`.
+Only run trusted software: DPAPI does not isolate processes running as you.
+
+**Connect Xbox** requests a separate grant. Select the same Microsoft account.
+Gamertag, gamerpic and XUID depend on Xbox service authorization and availability.
+Neither login changes a game's saves or user. Library play remains offline.
+For a trusted game, **Launch with Xbox sign-in** explicitly opts into the
+[separate Windows GDK flow](../docs/USAGE.md#xbox-sign-in) for one launch.
+
+The optional `account` folder is built by CMake with .NET SDK 10 or later
+and needs the .NET 10 Desktop Runtime. For standalone launcher development,
+publish `../account/SludgeMu.Account.csproj` beside the launcher in an `account`
+subfolder. The registration is a public mobile/desktop client with personal
+Microsoft accounts enabled and `http://localhost` as the redirect. It needs
+delegated Microsoft Graph `User.Read` and `offline_access` consent, not a
+client secret. Xbox uses `XboxLive.signin` and `XboxLive.offline_access` in a
+separate request. Graph consent does not grant Xbox service access.
 
 ## What it does
 

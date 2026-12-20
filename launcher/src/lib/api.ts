@@ -65,8 +65,25 @@ export function previewLaunch(id: string, profile: Profile): Promise<LaunchPrevi
   return call("preview_launch", { id, profile }) as Promise<LaunchPreview>;
 }
 
-export function launchTitle(id: string): Promise<{ pid: number }> {
-  return call("launch_title", { id }) as Promise<{ pid: number }>;
+export function launchTitle(id: string, xboxSignIn: boolean): Promise<{ pid: number }> {
+  return call("launch_title", { id, xboxSignIn }) as Promise<{ pid: number }>;
+}
+
+export type AccountAction = "restore" | "signin" | "signout" | "xbox";
+export interface AccountProfile {
+  name: string;
+  tag: string;
+  xuid: string;
+  picture: string;
+  error: string;
+}
+
+export function accountAction(action: AccountAction): Promise<AccountProfile> {
+  return call("account_action", { action }) as Promise<AccountProfile>;
+}
+
+export function cancelAccount(): Promise<void> {
+  return call("cancel_account") as Promise<void>;
 }
 
 export function getArtwork(id: string): Promise<Artwork | null> {

@@ -70,10 +70,11 @@ claimed.
 
 For an authorized launch the title can request account selection through
 XUser. Changing the selected user doesn't move open saves to the new account.
-A launcher browser login would require a separately registered application,
-a registered redirect URI and approval for the requested Xbox services.
-That consent would identify a launcher profile only; it cannot authorize
-a title or supply that title's request signatures.
+**Launcher → Accounts** offers a separate Microsoft browser login and optional
+Xbox profile consent. Neither authorizes a title or supplies request signatures.
+**Launch with Xbox sign-in** requests the same one-launch GDK flow as
+`--xbox-sign-in`. Regular Library launches stay offline regardless of the
+launcher account. See [launcher accounts](../launcher/README.md#accounts).
 
 ## Environment variables
 
