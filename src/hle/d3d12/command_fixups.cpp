@@ -26,6 +26,72 @@ D3D12_BARRIER_SYNC console_barrier_sync(D3D12_BARRIER_SYNC sync, D3D12_BARRIER_A
     return sync;
 }
 
+// The shading stages, as the individual bits ALL_SHADING stands for.
+#define SYNC_SHADING_STAGES                                                                            \
+    (D3D12_BARRIER_SYNC_VERTEX_SHADING | D3D12_BARRIER_SYNC_PIXEL_SHADING |                              \
+     D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING |                         \
+     D3D12_BARRIER_SYNC_RAYTRACING)
+
+// The stages desktop allows an access to be used in, as sync bits.
+static u32 sync_stages_for_access(u32 access) {
+    if (access == D3D12_BARRIER_ACCESS_COMMON || (access & D3D12_BARRIER_ACCESS_NO_ACCESS))
+        return D3D12_BARRIER_SYNC_ALL; // every stage may use these
+    u32 allowed = 0;
+    if (access & D3D12_BARRIER_ACCESS_VERTEX_BUFFER)
+        allowed |= D3D12_BARRIER_SYNC_DRAW;
+    if (access & D3D12_BARRIER_ACCESS_CONSTANT_BUFFER)
+        allowed |= D3D12_BARRIER_SYNC_DRAW | SYNC_SHADING_STAGES;
+    if (access & D3D12_BARRIER_ACCESS_INDEX_BUFFER)
+        allowed |= D3D12_BARRIER_SYNC_INDEX_INPUT;
+    if (access & D3D12_BARRIER_ACCESS_RENDER_TARGET)
+        allowed |= D3D12_BARRIER_SYNC_RENDER_TARGET;
+    if (access & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS)
+        allowed |= SYNC_SHADING_STAGES | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW;
+    if (access & (D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ))
+        allowed |= D3D12_BARRIER_SYNC_DEPTH_STENCIL;
+    if (access & D3D12_BARRIER_ACCESS_SHADER_RESOURCE)
+        allowed |= SYNC_SHADING_STAGES;
+    if (access & D3D12_BARRIER_ACCESS_STREAM_OUTPUT)
+        allowed |= D3D12_BARRIER_SYNC_VERTEX_SHADING;
+    if (access & D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT)
+        allowed |= D3D12_BARRIER_SYNC_EXECUTE_INDIRECT;
+    if (access & (D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_COPY_SOURCE))
+        allowed |= D3D12_BARRIER_SYNC_COPY;
+    if (access & (D3D12_BARRIER_ACCESS_RESOLVE_DEST | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE))
+        allowed |= D3D12_BARRIER_SYNC_RESOLVE;
+    if (access & D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ)
+        allowed |= D3D12_BARRIER_SYNC_RAYTRACING;
+    if (access & D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE)
+        allowed |= D3D12_BARRIER_SYNC_RAYTRACING | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE |
+                   D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE;
+    if (access & D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE)
+        allowed |= D3D12_BARRIER_SYNC_PIXEL_SHADING;
+    return allowed;
+}
+
+D3D12_BARRIER_SYNC console_barrier_sync_access(D3D12_BARRIER_SYNC sync, D3D12_BARRIER_ACCESS access) {
+    if (sync == D3D12_BARRIER_SYNC_NONE)
+        return sync; // nothing waits, which is only valid next to NO_ACCESS or a filled-in layout
+    if ((u32)sync & (u32)D3D12_BARRIER_SYNC_ALL)
+        return sync; // waits for everything, compatible with every access
+    const u32 allowed = sync_stages_for_access((u32)access);
+    if (allowed == (u32)D3D12_BARRIER_SYNC_ALL)
+        return sync; // COMMON and NO_ACCESS take any sync
+    u32 want = (u32)sync;
+    // ALL_SHADING names the shading stages as a group; desktop wants the ones this access uses.
+    if (want & (u32)D3D12_BARRIER_SYNC_ALL_SHADING)
+        want = (want & ~(u32)D3D12_BARRIER_SYNC_ALL_SHADING) | (u32)SYNC_SHADING_STAGES;
+    u32 out = want & allowed;
+    // A sync naming only stages this access can't be used in (an index buffer state on a texture)
+    // still has to wait for the stages that do use it: wait for all of them.
+    if (!out)
+        out = allowed;
+    // All the shading stages at once are the ALL_SHADING shorthand; write them that way.
+    if ((out & (u32)SYNC_SHADING_STAGES) == (u32)SYNC_SHADING_STAGES)
+        out = (out & ~(u32)SYNC_SHADING_STAGES) | (u32)D3D12_BARRIER_SYNC_ALL_SHADING;
+    return (D3D12_BARRIER_SYNC)out;
+}
+
 void console_barrier_before_injected_read(D3D12_TEXTURE_BARRIER* barrier) {
     if (barrier->SyncAfter == D3D12_BARRIER_SYNC_NONE) {
         barrier->SyncAfter = D3D12_BARRIER_SYNC_ALL;

@@ -29,6 +29,10 @@ bool console_flush_needs_barrier(u32 flush_flags);
 // Normalizes desktop sync masks after widening accesses for our translated commands. A deliberate
 // NONE/NO_ACCESS pair, e.g. at a submission boundary, remains intact.
 D3D12_BARRIER_SYNC console_barrier_sync(D3D12_BARRIER_SYNC sync, D3D12_BARRIER_ACCESS access);
+// The sync a barrier can name for its (resource-narrowed) access. Desktop validates that pairing and
+// refuses the whole command list when it is broken, which console states on a resource type that can't
+// have them (an index buffer state on a texture) produce. Idempotent, and NONE and ALL stay as they are.
+D3D12_BARRIER_SYNC console_barrier_sync_access(D3D12_BARRIER_SYNC sync, D3D12_BARRIER_ACCESS access);
 // An injected texture read follows in this submission, so its preceding barrier can't promise NONE.
 void console_barrier_before_injected_read(D3D12_TEXTURE_BARRIER* barrier);
 // Layout- and queue-scoped sync and access for replacing NONE on a texture barrier without widening
