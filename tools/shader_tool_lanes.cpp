@@ -1,7 +1,10 @@
-// shader_tool lane-diff: wave64 compute programs translated both ways (two console lanes per desktop thread on
-// desktop waves of 32, and console lanes on desktop waves of 64), each run by an IR interpreter over the same
-// synthetic memory; what the two translations store must agree. The two-lane mapping is what devices without
-// 64-lane waves run, so a difference is a bug they alone see.
+// shader_tool lane-diff: wave64 compute programs translated both ways (two console lanes per desktop thread
+// on desktop waves of 32, and console lanes on desktop waves of 64), each run by an IR interpreter over the
+// same synthetic memory; what the two translations store must agree. The two-lane mapping is what devices
+// without 64-lane waves run, so a difference is a bug they alone see. With --flat, every compute program (of
+// any wave size, two lanes per thread where it has 64) is translated flat and with its branches instead (see
+// emit_flat): both must store the same, and the wave instructions each run counts how much of the code
+// the waves stepped through (--work: the lane instructions a run may take before it counts as runaway).
 //
 // The interpreter runs a desktop group the way the hardware does: each wave in lockstep with an active mask,
 // divergent branches split the mask and the lanes meet again at the branch's immediate post-dominator, wave
@@ -480,7 +483,8 @@ struct Run {
     u64* phi_tmp;   // max_phis
     Wave* wave;
     Memory mem;
-    u64 work; // lane instructions
+    u64 work;      // lane instructions
+    u64 wave_work; // wave instructions (what a GPU issues), branches left out
     u64 work_limit;
     bool failed;
     char why[160];
@@ -1473,6 +1477,7 @@ static void wave_dxop(Run& r, Wave& w, u64 mask, const IrInstView& in) {
 
 static void exec_inst(Run& r, Wave& w, u64 mask, const IrInstView& in) {
     const LaneProgram& p = *r.p;
+    r.wave_work++;
     if (in.opcode == IR_OP_DXOP && is_wave_op(in.aux)) {
         wave_dxop(r, w, mask, in);
         r.work += __popcnt64(mask);
@@ -1700,6 +1705,7 @@ static bool run_group(Run& r, const LaneProgram& p, u32 wave_lanes, const u32 nu
     r.threads = numthreads[0] * numthreads[1] * numthreads[2];
     r.waves = (r.threads + wave_lanes - 1) / wave_lanes;
     r.work = 0;
+    r.wave_work = 0;
     r.work_limit = work_limit;
     r.failed = false;
     r.why[0] = 0;
@@ -1806,6 +1812,7 @@ int lane_diff_command(int argc, char** argv) {
     const char* only = nullptr;
     bool verbose = false;
     bool graphics = false; // pixel and vertex shaders: the same translation run in waves of 32 and of 64
+    bool flat = false;     // compute programs: the default lowering against one that is never flat
     u32 group[3] = {1, 0, 0};
     u64 work_limit = 40000000;
     for (int i = 3; i < argc; i++) {
@@ -1815,6 +1822,10 @@ int lane_diff_command(int argc, char** argv) {
             only = argv[++i];
         else if (strcmp(argv[i], "--graphics") == 0)
             graphics = true;
+        else if (strcmp(argv[i], "--flat") == 0)
+            flat = true;
+        else if (strcmp(argv[i], "--work") == 0 && i + 1 < argc)
+            work_limit = strtoull(argv[++i], nullptr, 10);
         else if (strcmp(argv[i], "--group") == 0 && i + 3 < argc) {
             for (u32 k = 0; k < 3; k++)
                 group[k] = (u32)atoi(argv[++i]);
@@ -1843,15 +1854,25 @@ int lane_diff_command(int argc, char** argv) {
         if (!shader_tool_load_dump(dir, key, &info, &code, &size))
             continue;
         bool wanted = graphics ? info.stage == SHADER_PIXEL || info.stage == SHADER_VERTEX
-                               : info.stage == SHADER_COMPUTE && info.wave_size == 64;
+                               : info.stage == SHADER_COMPUTE && (flat || info.wave_size == 64);
         if (!wanted) {
             free(code);
             continue;
         }
         n.programs++;
-        bool ok = shader_translate_ir(code, size, info, target_two, two, &desc_two, &out);
-        if (ok)
-            ok = shader_translate_ir(code, size, info, target_wide, wide, &desc_wide, &out);
+        bool ok;
+        if (flat) { // both with two lanes per thread where the program has 64; "two" is the flat one
+            IrTranslateOptions flat_options = {}, branchy = {};
+            flat_options.flat = IR_FLAT_ALWAYS;
+            branchy.flat = IR_FLAT_NEVER;
+            ok = shader_translate_ir(code, size, info, target_two, two, &desc_two, &out, &flat_options);
+            if (ok)
+                ok = shader_translate_ir(code, size, info, target_two, wide, &desc_wide, &out, &branchy);
+        } else {
+            ok = shader_translate_ir(code, size, info, target_two, two, &desc_two, &out);
+            if (ok)
+                ok = shader_translate_ir(code, size, info, target_wide, wide, &desc_wide, &out);
+        }
         free(code);
         if (graphics && ok) { // graphics translations don't depend on the wave size: 256 threads (64 quads)
             desc_two.desc.numthreads[0] = desc_wide.desc.numthreads[0] = 256;
@@ -1859,7 +1880,7 @@ int lane_diff_command(int argc, char** argv) {
             desc_two.desc.numthreads[2] = desc_wide.desc.numthreads[2] = 1;
             desc_wide.desc.wave_size = 64;
         }
-        if (!ok || desc_wide.desc.wave_size != 64) {
+        if (!ok || (!flat && desc_wide.desc.wave_size != 64)) {
             n.untranslated++;
             if (verbose)
                 printf("%s: not translated both ways (%s)\n", key, ok ? "no wave64 translation" : out.error);
@@ -1870,7 +1891,7 @@ int lane_diff_command(int argc, char** argv) {
         program_init(pb, wide);
         static Run ra, rb;
         bool a_ok = run_group(ra, pa, 32, desc_two.desc.numthreads, group, work_limit);
-        bool b_ok = run_group(rb, pb, 64, desc_wide.desc.numthreads, group, work_limit);
+        bool b_ok = run_group(rb, pb, flat ? 32 : 64, desc_wide.desc.numthreads, group, work_limit);
         if (!a_ok || !b_ok) {
             bool away = (!a_ok && strcmp(ra.why, "ran away") == 0) || (!b_ok && strcmp(rb.why, "ran away") == 0);
             if (away)
@@ -1906,8 +1927,11 @@ int lane_diff_command(int argc, char** argv) {
                 if (!ra.mem.count)
                     n.nothing_stored++;
                 n.same++;
-                if (verbose)
-                    printf("%s: same (%u dwords stored)\n", key, ra.mem.count);
+                if (verbose || (flat && desc_two.insts_final != desc_wide.insts_final))
+                    printf("%s: same (%u dwords stored; %u / %u instructions, %llu / %llu wave instructions "
+                           "run)\n",
+                           key, ra.mem.count, desc_two.insts_final, desc_wide.insts_final,
+                           (unsigned long long)ra.wave_work, (unsigned long long)rb.wave_work);
             }
         }
         run_free(ra, pa);
@@ -1921,6 +1945,10 @@ int lane_diff_command(int argc, char** argv) {
     ir_destroy(wide);
     printf("lane-diff: %u %s programs: %u the same (%u stored nothing), %u differ, %u not translated "
            "both ways, %u not run, %u ran away\n",
-           n.programs, graphics ? "pixel and vertex" : "wave64 compute", n.same, n.nothing_stored, n.different, n.untranslated, n.unrun, n.ran_away);
+           n.programs,
+           graphics ? "pixel and vertex"
+           : flat   ? "compute"
+                    : "wave64 compute",
+           n.same, n.nothing_stored, n.different, n.untranslated, n.unrun, n.ran_away);
     return n.different ? 1 : 0;
 }

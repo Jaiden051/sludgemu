@@ -413,8 +413,20 @@ static bool has_side_effects(const Inst& in) {
 
 typedef u32 (*IdHash)(const IrModule* m, u32 id);
 
+// A table past this many slots that the last program filled to less than an eighth (it grew for a larger
+// one before) is released when cleared rather than zeroed: a module reused after a very large program
+// would otherwise zero tens of megabytes for every small one after it. One that was needed is kept (and
+// zeroed), so that a large program built twice doesn't grow it again.
+#define IR_TABLE_KEEP_SLOTS (1u << 16)
+
+static bool table_oversized(u32 slots, u32 used) {
+    return slots > IR_TABLE_KEEP_SLOTS && used < slots / 8;
+}
+
 static void table_clear(IdTable& t) {
-    if (t.slots.count)
+    if (table_oversized(t.slots.count, t.used))
+        t.slots.release();
+    else if (t.slots.count)
         memset(t.slots.data, 0, (usize)t.slots.count * sizeof(u32));
     t.used = 0;
 }
@@ -454,7 +466,9 @@ static u64 def_key(IrVar var, IrBlock block) {
 }
 
 static void defs_clear(DefMap& d) {
-    if (d.slots.count)
+    if (table_oversized(d.slots.count, d.used))
+        d.slots.release();
+    else if (d.slots.count)
         memset(d.slots.data, 0, (usize)d.slots.count * sizeof(DefSlot));
     d.used = 0;
 }

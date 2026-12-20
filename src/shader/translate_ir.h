@@ -37,6 +37,12 @@ struct IrShaderDesc {
     u32 insts_final;
 };
 
+enum IrFlatChoice : u8 {
+    IR_FLAT_BY_COST,
+    IR_FLAT_NEVER,
+    IR_FLAT_ALWAYS,
+};
+
 // Development options (shader_tool's coverage reports, tests).
 struct IrTranslateOptions {
     // Memory instructions keep their sources alive and give their destinations unknown values instead of
@@ -46,6 +52,12 @@ struct IrTranslateOptions {
     // For programs lowered in precise mode (dxil_lowering_set_precise). The IR folds only what holds for
     // every value (signed zeros, NaNs and infinities kept) whatever this says.
     bool precise;
+    // Whether a compute program is built flat (see emit_flat): by what its branches would cost the driver
+    // (the default), never or always, so that tools can compare the two lowerings.
+    IrFlatChoice flat;
+    // With IR_FLAT_BY_COST: the most blocks times instructions a compute program keeps its branches with
+    // (0: BRANCHY_MAX_COST, see emit_flat).
+    u64 branchy_max_cost;
 };
 
 // Translates `code` to `ir` (reset first, optimized on success) and `desc`. `out` gets what the pipeline

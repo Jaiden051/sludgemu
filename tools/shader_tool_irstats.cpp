@@ -1,6 +1,6 @@
 // shader_tool ir-stats: what the optimized IR of runtime dump programs is made of, inside and outside loops.
 //
-//   shader_tool ir-stats <dir> [-o <csv>] [-l] [key ...]
+//   shader_tool ir-stats <dir> [-o <csv>] [-l] [-b | -f] [key ...]
 //
 // Every program of the dump (or only the keys named) through the IR front end and ir_optimize; per program,
 // its instructions by category (phis, integer and float arithmetic, compares, selects by type, casts,
@@ -10,7 +10,8 @@
 // instruction), so a loop-invariant code motion pass could run them once before the loop. Also counted:
 // switches on a value a dominating switch already branched on. A total line sums the programs; -o writes
 // a CSV row per program; -l lists each loop: its blocks, its instructions, and those in the blocks every
-// iteration runs.
+// iteration runs. -b builds every program with its branches, -f every compute program it can flat (see
+// emit_flat), to compare the two lowerings. The CSV also has each program's blocks and translation time.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -448,12 +449,13 @@ static void add_stats(ProgramStats* sum, const ProgramStats& s) {
 
 int ir_stats_command(int argc, char** argv, const ShaderTarget& target) {
     if (argc < 3) {
-        fprintf(stderr, "usage: shader_tool ir-stats <dir> [-o <csv>] [-l] [key ...]\n");
+        fprintf(stderr, "usage: shader_tool ir-stats <dir> [-o <csv>] [-l] [-b | -f] [key ...]\n");
         return 1;
     }
     const char* dir = argv[2];
     const char* csv_path = nullptr;
     bool list_loops = false;
+    IrTranslateOptions options = {};
     char** keys = (char**)malloc(sizeof(char*) * (usize)(argc + 1));
     u32 key_count = 0;
     for (int i = 3; i < argc; i++) {
@@ -461,6 +463,10 @@ int ir_stats_command(int argc, char** argv, const ShaderTarget& target) {
             csv_path = argv[++i];
         else if (!strcmp(argv[i], "-l"))
             list_loops = true;
+        else if (!strcmp(argv[i], "-b"))
+            options.flat = IR_FLAT_NEVER;
+        else if (!strcmp(argv[i], "-f"))
+            options.flat = IR_FLAT_ALWAYS;
         else
             keys[key_count++] = argv[i];
     }
@@ -487,7 +493,8 @@ int ir_stats_command(int argc, char** argv, const ShaderTarget& target) {
     FILE* csv = csv_path ? fopen(csv_path, "w") : nullptr;
     if (csv) {
         fprintf(csv, "key,stage,total,in_loop,invariant,invariant_one_entry,invariant_one_exit,loops,"
-                     "single_entry_loops,single_exit_loops,max_depth,repeated_switches,reducible");
+                     "single_entry_loops,single_exit_loops,max_depth,repeated_switches,reducible,blocks,"
+                     "translate_ms");
         for (u32 w = 0; w < 3; w++)
             for (u32 c = 0; c < STAT_COUNT; c++)
                 fprintf(csv, ",%s%s", w == 0 ? "" : w == 1 ? "loop_" : "inv_", k_stat_names[c]);
@@ -512,7 +519,12 @@ int ir_stats_command(int argc, char** argv, const ShaderTarget& target) {
             fprintf(stderr, "%s: cannot load\n", key);
             continue;
         }
-        bool ok = shader_translate_ir(code, size, info, target, ir, &desc, &out);
+        LARGE_INTEGER t0, t1, freq;
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&t0);
+        bool ok = shader_translate_ir(code, size, info, target, ir, &desc, &out, &options);
+        QueryPerformanceCounter(&t1);
+        f64 translate_ms = (f64)(t1.QuadPart - t0.QuadPart) * 1000.0 / (f64)freq.QuadPart;
         free(code);
         if (!ok) {
             if (listed)
@@ -530,9 +542,10 @@ int ir_stats_command(int argc, char** argv, const ShaderTarget& target) {
         add_stats(&sum, s);
         programs++;
         if (csv) {
-            fprintf(csv, "%s,%s,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%d", key, stage, s.total, s.loop_total,
+            fprintf(csv, "%s,%s,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%d,%u,%.3f", key, stage, s.total, s.loop_total,
                     s.invariant_total, s.invariant_one_entry, s.invariant_one_exit, s.loops,
-                    s.single_entry_loops, s.single_exit_loops, s.max_depth, s.repeated_switches, s.reducible);
+                    s.single_entry_loops, s.single_exit_loops, s.max_depth, s.repeated_switches, s.reducible,
+                    s.blocks, translate_ms);
             for (u32 w = 0; w < 3; w++) {
                 const u32* v = w == 0 ? s.all : w == 1 ? s.in_loop : s.invariant;
                 for (u32 c = 0; c < STAT_COUNT; c++)

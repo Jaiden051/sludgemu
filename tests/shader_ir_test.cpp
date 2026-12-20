@@ -2306,6 +2306,68 @@ static void test_pool_release() {
     after.release();
 }
 
+// Large: 100,000 constants and as many distinct additions (both tables well past 64K slots), and a variable
+// written in many blocks (the definition map too).
+static void build_large_program(IrModule* m) {
+    begin(m);
+    IrVar v = ir_var(m, IR_I32);
+    IrVal tid = thread_id(m, 0);
+    ir_var_write(m, v, tid);
+    for (u32 i = 1; i <= 100000; i++) {
+        IrVal sum = ir_binop(m, IR_ADD, tid, ir_const_i32(m, i * 7));
+        if (i % 64 == 0) { // a new block every so often, the variable written there
+            IrBlock next = ir_block(m);
+            ir_br(m, next);
+            ir_seal(m, next);
+            ir_set_block(m, next);
+        }
+        ir_var_write(m, v, ir_binop(m, IR_XOR, ir_var_read(m, v), sum));
+    }
+    ir_store(m, ir_array(m, IR_ARRAY_GROUPSHARED, 1), ir_const_i32(m, 0), ir_var_read(m, v));
+    ir_ret(m);
+}
+
+static void build_small_program(IrModule* m) {
+    begin(m);
+    IrVal tid = thread_id(m, 0);
+    IrVal a = ir_binop(m, IR_ADD, tid, ir_const_i32(m, 5));
+    IrVal b = ir_binop(m, IR_ADD, tid, ir_const_i32(m, 5)); // numbered into a
+    ir_store(m, ir_array(m, IR_ARRAY_GROUPSHARED, 1), ir_const_i32(m, 0), ir_binop(m, IR_MUL, a, b));
+    ir_ret(m);
+}
+
+// Verifies and optimizes the module built, and dumps it to `t`.
+static void optimized_dump(IrModule* m, Text* t) {
+    CHECK(verifies(m));
+    ir_optimize(m);
+    CHECK(verifies(m));
+    t->clear();
+    ir_dump(m, t);
+}
+
+// A module reused after a very large program releases the tables that program grew instead of zeroing them
+// for every small one after it (see table_clear); what it builds must not depend on that.
+static void test_table_reuse() {
+    IrModule* m = g_m;
+    ir_release_pools(m);
+    Text small_fresh = {}, large_fresh = {}, t = {};
+    build_small_program(m);
+    optimized_dump(m, &small_fresh);
+    build_large_program(m);
+    optimized_dump(m, &large_fresh);
+    for (u32 round = 0; round < 2; round++) { // grown tables zeroed, then released
+        build_small_program(m);
+        optimized_dump(m, &t);
+        CHECK(t.length == small_fresh.length && !strcmp(t.data, small_fresh.data));
+    }
+    build_large_program(m); // grown again
+    optimized_dump(m, &t);
+    CHECK(t.length == large_fresh.length && !strcmp(t.data, large_fresh.data));
+    small_fresh.release();
+    large_fresh.release();
+    t.release();
+}
+
 static void test_speed() {
     measure_speed(90, 0x57A1647ull, "straight");
     measure_speed(0, 0xFA57C0DEull, "branchy");
@@ -2329,6 +2391,7 @@ void test_shader_ir() {
     test_cfg_cleanup();
     test_loop_invariants();
     test_pool_release();
+    test_table_reuse();
     test_speed();
     ir_destroy(g_m);
     g_m = nullptr;
