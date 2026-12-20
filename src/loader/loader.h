@@ -98,6 +98,8 @@ private:
 
     bool can_load_natively(const wchar_t* path) const;
     u32 apply_host_overrides(HMODULE module);
+    u32 apply_host_runtime_overrides(HMODULE module);
+    u32 patch_host_runtime_modules();
 
     // Implicit TLS of the title exe, in sludgemu.exe's reserved slot 0 (see loader/tls_reserve.h).
     PeImage* m_tls_image = nullptr;

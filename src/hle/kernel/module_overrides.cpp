@@ -198,6 +198,35 @@ static DWORD WINAPI hk_GetModuleFileNameA(HMODULE h, LPSTR out, DWORD size) {
 static LPSTR WINAPI hk_GetCommandLineA() { return (LPSTR)g_loader.command_line_a(); }
 static LPWSTR WINAPI hk_GetCommandLineW() { return (LPWSTR)g_loader.command_line_w(); }
 
+// The host VC++ runtime handles title objects: __ExceptionPtrCopyException asks
+// RtlPcToFileHeader for the image base of the thrown object's ThrowInfo and then applies its
+// CatchableTypeArray RVA to what comes back. Native RtlPcToFileHeader only knows modules the
+// Windows loader mapped; for a hand-mapped title image it returns base 0 and the CRT reads an
+// unrelocated RVA (an access violation near null). Answer for images our loader mapped and
+// leave everything else to the native function.
+typedef void*(WINAPI* RtlPcToFileHeaderFn)(void* pc, void** base);
+static RtlPcToFileHeaderFn g_real_rtl_pc_to_file_header = nullptr;
+
+void module_overrides_init() {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll)
+        g_real_rtl_pc_to_file_header = (RtlPcToFileHeaderFn)GetProcAddress(ntdll, "RtlPcToFileHeader");
+}
+
+static void* WINAPI hk_RtlPcToFileHeader(void* pc, void** base) {
+    if (PeImage* image = g_loader.find_containing(pc)) {
+        if (base)
+            *base = image->base;
+        return image->base;
+    }
+    if (!g_real_rtl_pc_to_file_header) {
+        if (base)
+            *base = nullptr;
+        return nullptr;
+    }
+    return g_real_rtl_pc_to_file_header(pc, base);
+}
+
 const HleExport g_module_overrides[] = {
     HLE_EXPORT_AS(hk_LoadLibraryExW, "LoadLibraryExW"),
     HLE_EXPORT_AS(hk_LoadLibraryExA, "LoadLibraryExA"),
@@ -213,3 +242,10 @@ const HleExport g_module_overrides[] = {
     HLE_EXPORT_AS(hk_GetCommandLineW, "GetCommandLineW"),
 };
 const u32 g_module_override_count = ARRAY_COUNT(g_module_overrides);
+
+// Installed into the host runtime modules' own IATs, where host CRT code calls through them.
+// Only overrides that forward what they don't handle belong here: the module is host code.
+const HleExport g_host_runtime_overrides[] = {
+    HLE_EXPORT_AS(hk_RtlPcToFileHeader, "RtlPcToFileHeader"),
+};
+const u32 g_host_runtime_override_count = ARRAY_COUNT(g_host_runtime_overrides);

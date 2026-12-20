@@ -28,6 +28,12 @@ static const OverrideTable k_override_tables[] = {
     {g_module_overrides, &g_module_override_count}, {g_window_overrides, &g_window_override_count},
     {g_memory_overrides, &g_memory_override_count}, {g_cpu_overrides, &g_cpu_override_count},
     {g_file_overrides, &g_file_override_count},     {g_registry_overrides, &g_registry_override_count},
+    {g_host_runtime_overrides, &g_host_runtime_override_count},
+};
+
+// Installed into host modules themselves, so only the interoperability shims qualify.
+static const OverrideTable k_host_runtime_tables[] = {
+    {g_host_runtime_overrides, &g_host_runtime_override_count},
 };
 
 static const HleModule* const k_modules[] = {
@@ -49,6 +55,7 @@ static HleHandle g_handles[ARRAY_COUNT(k_modules)];
 
 void hle_init() {
     cpu_overrides_init();
+    module_overrides_init();
     xgameruntime_init();
     for (u32 i = 0; i < ARRAY_COUNT(k_modules); i++) {
         g_handles[i].magic = HLE_HANDLE_MAGIC;
@@ -76,17 +83,25 @@ void* hle_find_export(const HleModule* module, const char* name, u16 ordinal) {
     return nullptr;
 }
 
-void* hle_find_host_override(const char* fn_name) {
+static void* find_in_tables(const OverrideTable* tables, u32 table_count, const char* fn_name) {
     if (!fn_name)
         return nullptr;
-    for (u32 t = 0; t < ARRAY_COUNT(k_override_tables); t++) {
-        const OverrideTable& table = k_override_tables[t];
+    for (u32 t = 0; t < table_count; t++) {
+        const OverrideTable& table = tables[t];
         for (u32 i = 0; i < *table.count; i++) {
             if (strcmp(table.exports[i].name, fn_name) == 0)
                 return table.exports[i].fn;
         }
     }
     return nullptr;
+}
+
+void* hle_find_host_override(const char* fn_name) {
+    return find_in_tables(k_override_tables, ARRAY_COUNT(k_override_tables), fn_name);
+}
+
+void* hle_find_host_runtime_override(const char* fn_name) {
+    return find_in_tables(k_host_runtime_tables, ARRAY_COUNT(k_host_runtime_tables), fn_name);
 }
 
 HMODULE hle_module_handle(const HleModule* module) {

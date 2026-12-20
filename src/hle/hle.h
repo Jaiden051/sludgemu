@@ -37,6 +37,10 @@ void* hle_find_export(const HleModule* module, const char* name, u16 ordinal);
 // Looked up by function name for imports that resolve to host DLLs.
 void* hle_find_host_override(const char* fn_name);
 
+// The subset of host overrides safe to install into host modules' own IATs: they forward what
+// they don't handle to the native implementation.
+void* hle_find_host_runtime_override(const char* fn_name);
+
 // Fake HMODULE values handed to the title for HLE modules.
 HMODULE hle_module_handle(const HleModule* module);
 const HleModule* hle_module_from_handle(HMODULE handle);

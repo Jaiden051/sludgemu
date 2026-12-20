@@ -22,3 +22,10 @@ extern const u32 g_registry_override_count;
 extern const HleExport g_cpu_overrides[];
 extern const u32 g_cpu_override_count;
 void cpu_overrides_init();
+
+// Host runtime interoperability: functions the host VC++ runtime (loaded from System32) must call
+// through us because they act on title images the native loader never mapped. Applied to host
+// modules' IATs, not just to title imports, so they must forward anything they don't handle.
+extern const HleExport g_host_runtime_overrides[];
+extern const u32 g_host_runtime_override_count;
+void module_overrides_init();

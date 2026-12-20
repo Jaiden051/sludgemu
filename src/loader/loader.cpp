@@ -174,6 +174,9 @@ ModuleRef Loader::open_module(const char* dll_name) {
                       (void*)ref.host, patched);
             }
             remember_host_module(ref.host, name);
+            // A native load may have pulled in host runtime DLLs as dependencies.
+            if (u32 runtime_patched = patch_host_runtime_modules())
+                LOG_I("loader", "host runtime: %u interoperability imports redirected", runtime_patched);
             return ref;
         }
         LOG_E("loader", "%s: native load failed (%lu)", name, GetLastError());
@@ -184,6 +187,10 @@ ModuleRef Loader::open_module(const char* dll_name) {
     if (ref.host) {
         ref.kind = MODULE_HOST;
         remember_host_module(ref.host, name);
+        if (is_host_runtime_dll(name)) {
+            if (u32 runtime_patched = patch_host_runtime_modules())
+                LOG_I("loader", "host runtime: %u interoperability imports redirected", runtime_patched);
+        }
         return ref;
     }
     LOG_E("loader", "module %s not found anywhere (error %lu)", name, GetLastError());
@@ -261,7 +268,7 @@ bool Loader::bind_imports(PeImage* image) {
 // title DLL gets the same host-function overrides as hand-mapped images: its IAT entries for
 // overridden functions are redirected after the native loader has bound them. (Its DllMain has
 // run by then; the overrides that matter, such as LoadLibrary for runtime DLLs, are used later.)
-u32 Loader::apply_host_overrides(HMODULE module) {
+static u32 patch_imports(HMODULE module, void* (*find_override)(const char*)) {
     u8* base = (u8*)module;
     IMAGE_NT_HEADERS64* nt = (IMAGE_NT_HEADERS64*)(base + ((IMAGE_DOS_HEADER*)base)->e_lfanew);
     const IMAGE_DATA_DIRECTORY& d = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
@@ -279,7 +286,7 @@ u32 Loader::apply_host_overrides(HMODULE module) {
                 continue;
             const char* fn_name =
                 (const char*)((IMAGE_IMPORT_BY_NAME*)(base + lookup->u1.AddressOfData))->Name;
-            void* fn = hle_find_host_override(fn_name);
+            void* fn = find_override(fn_name);
             if (!fn)
                 continue;
             DWORD old_protect;
@@ -329,6 +336,32 @@ bool Loader::setup_dll_tls(PeImage* image, IMAGE_TLS_DIRECTORY64* tls, const u8*
     LOG_I("loader", "%s: TLS template 0x%x bytes (+0x%x zero fill) in donor slot %u", image->name, tmpl_size,
           zero_fill, slot);
     return true;
+}
+
+u32 Loader::apply_host_overrides(HMODULE module) { return patch_imports(module, hle_find_host_override); }
+
+// The host runtime DLLs are host code acting on title objects (the CRT copying a title exception,
+// for one), so only the interoperability shims go into their IATs: those forward anything they
+// don't handle to the native function.
+u32 Loader::apply_host_runtime_overrides(HMODULE module) {
+    return patch_imports(module, hle_find_host_runtime_override);
+}
+
+// The runtime DLLs import each other, so the native loader can pull some of them in as
+// dependencies before any goes through open_module. Patch the whole family that is in the
+// process, not just the module the title asked for.
+u32 Loader::patch_host_runtime_modules() {
+    u32 patched = 0;
+    for (u32 i = 0; i < ARRAY_COUNT(k_host_runtime_dlls); i++) {
+        wchar_t wname[64];
+        str_to_wide(wname, ARRAY_COUNT(wname), k_host_runtime_dlls[i]);
+        HMODULE h = GetModuleHandleW(wname);
+        if (!h)
+            continue;
+        remember_host_module(h, k_host_runtime_dlls[i]);
+        patched += apply_host_runtime_overrides(h);
+    }
+    return patched;
 }
 
 // The title exe's implicit TLS lives in slot 0, which sludgemu.exe reserves for it (see
