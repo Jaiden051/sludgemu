@@ -248,12 +248,13 @@ static void test_user_events(TaskQueue* queue) {
 static void test_offline_fallback() {
     // Invalid IDs must fail before loading a provider. No sign-in UI in automated tests.
     const wchar_t* missing = L"Z:\\<invalid>\\missing";
-    CHECK(xuser_sign_in(missing, "") == E_INVALIDARG);
+    SignInStage stage = SignInStage::User;
+    CHECK(xuser_sign_in(missing, "", 0, &stage) == E_INVALIDARG && stage == SignInStage::Guest);
     CHECK(xuser_sign_in(missing, "0") == E_INVALIDARG);
     CHECK(xuser_sign_in(missing, "1234junk") == E_INVALIDARG);
     CHECK(xuser_sign_in(missing, "100000000") == E_INVALIDARG);
-    HRESULT hr = xuser_sign_in(missing, "0x1234ABCD");
-    CHECK(FAILED(hr) && hr != E_INVALIDARG);
+    HRESULT hr = xuser_sign_in(missing, "0x1234ABCD", 0, &stage);
+    CHECK(FAILED(hr) && hr != E_INVALIDARG && stage == SignInStage::Provider);
     SaveOwner owner;
     CHECK(xuser_save_owner(nullptr, &owner) == S_OK && !wcscmp(owner.folder, L"0009000000000001"));
 }

@@ -29,6 +29,7 @@ struct NetworkHint {
     bool initialized, approaching_limit, over_limit, roaming;
 };
 using NetworkChanged = void CALLBACK(void*, const NetworkHint*);
+enum class SignInStage { Guest, Provider, Initialize, HostTitle, TitleMismatch, User, UserMismatch, Events };
 struct HostAccount {
     u64 xuid;
     HRESULT (*state)(AccountUser*, u32*);
@@ -57,6 +58,8 @@ struct HostAccount {
     HRESULT (*verify_certificate)(void*, const void*);
     HRESULT (*watch_network)(void*, NetworkChanged*, u64*);
     void (*unwatch_network)(u64);
+    SignInStage stage; // failure context only; the HRESULT alone does not identify the failing API
+    HRESULT (*sandbox)(usize, char*, usize*);
 };
 using AccountChange = void (*)(u64 local_id, u32 event);
 using AccountSignIn = HRESULT (*)(u32 title_id, HostAccount* account, usize size, AccountChange change, u64 selected);

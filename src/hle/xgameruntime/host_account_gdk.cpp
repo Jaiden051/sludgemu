@@ -6,6 +6,7 @@
 #include <XGameErr.h>
 #include <XGameRuntimeInit.h>
 #include <XNetworking.h>
+#include <XSystem.h>
 #include <stdlib.h>
 
 // Keep the launch user alive until the first guest selection takes ownership. Other users
@@ -281,18 +282,26 @@ extern "C" __declspec(dllexport) HRESULT sludge_account_sign_in(u32 expected, Ho
                                                                usize size, AccountChange change, u64 selected) {
     if (!expected || !account || size != sizeof(HostAccount) || !change)
         return E_INVALIDARG;
+    account->stage = SignInStage::Initialize;
     HRESULT hr = XGameRuntimeInitialize();
     if (FAILED(hr))
         return hr;
     u32 actual = 0;
+    // This lookup reads local host configuration, not service authorization. Never initialize
+    // the Windows runtime with the guest's configuration, even when the IDs match.
+    account->stage = SignInStage::HostTitle;
     hr = XGameGetXboxTitleId(&actual);
-    if (SUCCEEDED(hr) && actual != expected)
+    if (SUCCEEDED(hr) && actual != expected) {
+        account->stage = SignInStage::TitleMismatch;
         hr = E_ACCESSDENIED;
-    // Only the runtime can authenticate the host application. Never supply guest configuration
-    // to the host runtime or ask the user to sign in under an unrelated application identity.
+    }
+    if (FAILED(hr)) {
+        XGameRuntimeUninitialize();
+        return hr;
+    }
+    account->stage = SignInStage::User;
     XAsyncBlock add = {};
-    if (SUCCEEDED(hr))
-        hr = selected ? XUserAddByIdWithUiAsync(selected, &add) : XUserAddAsync(XUserAddOptions::None, &add);
+    hr = selected ? XUserAddByIdWithUiAsync(selected, &add) : XUserAddAsync(XUserAddOptions::None, &add);
     if (SUCCEEDED(hr))
         hr = XAsyncGetStatus(&add, true);
     if (SUCCEEDED(hr))
@@ -301,17 +310,20 @@ extern "C" __declspec(dllexport) HRESULT sludge_account_sign_in(u32 expected, Ho
     XUserLocalId local_id = {};
     if (SUCCEEDED(hr))
         hr = XUserGetId(launch_user, &id);
-    if (SUCCEEDED(hr) && selected && selected != id)
+    if (SUCCEEDED(hr) && (!id || (selected && selected != id))) {
+        account->stage = SignInStage::UserMismatch;
         hr = E_ACCESSDENIED;
+    }
     if (SUCCEEDED(hr))
         hr = XUserGetLocalId(launch_user, &local_id);
     if (SUCCEEDED(hr)) {
+        account->stage = SignInStage::Events;
         user_changed = change;
         hr = XUserRegisterForChangeEvent(nullptr, nullptr, changed, &registration);
     }
-    if (FAILED(hr) || !id) {
+    if (FAILED(hr)) {
         shutdown_account();
-        return FAILED(hr) ? hr : E_ACCESSDENIED;
+        return hr;
     }
     linked_user = selected;
     *account = {
@@ -372,6 +384,7 @@ extern "C" __declspec(dllexport) HRESULT sludge_account_sign_in(u32 expected, Ho
             return status;
         },
         [](u64 token) { XNetworkingUnregisterConnectivityHintChanged({token}, false); },
+        SignInStage::User, XSystemGetXboxLiveSandboxId,
     };
     return S_OK;
 }

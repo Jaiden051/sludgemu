@@ -23,7 +23,7 @@ struct AccountProvider {
 extern AccountProvider g_account;
 bool xuser_read_profile(HANDLE pipe);
 bool xuser_read_selector(HANDLE pipe, u64* selected);
-HRESULT xuser_sign_in(const wchar_t* exe_dir, const char* title_id, u64 selected = 0);
+HRESULT xuser_sign_in(const wchar_t* exe_dir, const char* title_id, u64 selected = 0, SignInStage* failure = nullptr);
 struct TaskQueue;
 constexpr NetworkHint offline_hint = {1, 0, 0, true}; // initialized, no connectivity, unknown cost
 HRESULT network_subscribe(TaskQueue* queue, void* context, NetworkChanged* callback, u64* token);

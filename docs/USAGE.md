@@ -54,9 +54,13 @@ cmake --build --preset vs2026-release --target sludgemu
 .\build\vs2026\bin\RelWithDebInfo\sludgemu.exe --console --xbox-sign-in "C:\Games\Example"
 ```
 
-The Windows Gaming Runtime must already recognize the host executable as an
-authorized application with the same title ID as the guest. Installing the SDK
-or signing into the Xbox app alone does not provide that identity. SludgeMu
+The Windows host must be configured for a product you are authorized to run,
+with the same Xbox title ID as the guest. A direct launch can read the host's
+adjacent `MicrosoftGame.config` without WDApp registration. Registering a loose
+build enables shell activation, not service authorization. A matching local ID
+is only a prerequisite: user sign-in, sandbox access and service token issuance
+are separate checks. Installing the SDK or signing into the Xbox app alone
+does not provide that identity. SludgeMu
 does not register the guest's package or copy its configuration to the host.
 Only run trusted titles: the title runs in the same process and can access the
 signed-in account, and crash dumps from such a run are sensitive.

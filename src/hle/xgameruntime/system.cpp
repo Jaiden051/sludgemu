@@ -12,6 +12,7 @@
 #include "gpu/presenter.h"
 #include "hle/xgameruntime/display_timeout.h"
 #include "hle/xgameruntime/launch.h"
+#include "hle/xgameruntime/user.h"
 
 // --- display -------------------------------------------------------------------------------------
 
@@ -176,13 +177,15 @@ static SystemAnalyticsInfo* WINAPI XSystemGetAnalyticsInfo(RuntimeSelf, SystemAn
     return ret;
 }
 
-// Retail consoles are in the retail Xbox services sandbox, which titles check before going online.
+// Only a native session has a host sandbox. The emulated offline console defaults to retail.
 static HRESULT WINAPI XSystemGetXboxLiveSandboxId(RuntimeSelf, usize size, char* sandbox, usize* used) {
     static const char k_retail[] = "RETAIL";
     if (!sandbox)
         return E_INVALIDARG;
-    if (size < sizeof(k_retail))
+    if (size < 16) // XSystemXboxLiveSandboxIdMaxBytes, even for shorter sandbox names
         return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
+    if (g_account.native_session())
+        return g_account.native.sandbox(size, sandbox, used);
     memcpy(sandbox, k_retail, sizeof(k_retail));
     if (used)
         *used = sizeof(k_retail);

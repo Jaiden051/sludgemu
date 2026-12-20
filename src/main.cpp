@@ -359,20 +359,27 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     LOG_I("main", "title: %s (title id %s)", narrow, title.title_id[0] ? title.title_id : "unknown");
 
     if (opt.xbox_sign_in) {
-        HRESULT hr = xuser_sign_in(self_dir, title.title_id, selected);
+        SignInStage stage;
+        HRESULT hr = xuser_sign_in(self_dir, title.title_id, selected, &stage);
         if (FAILED(hr)) {
-            const wchar_t* reason = L"Windows could not sign in the selected Xbox user.";
-            if (hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND))
-                reason = L"Windows could not find the Xbox identity. Check the host application's "
-                         L"registered title ID. Signing into the Xbox app alone is not sufficient.";
-            else if (hr == HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND))
-                reason = L"Install the matching sludgemu_account.dll and Windows Gaming Runtime.";
-            else if (hr == (HRESULT)0x89245104L && selected)
-                reason = L"Sign into the Xbox app with the same account as the launcher.";
-            else if (hr == E_ACCESSDENIED)
-                reason = L"Access denied. The host must be authorized for the requested title ID.";
-            else if (hr == E_INVALIDARG)
-                reason = L"Check the title ID and that the account DLL matches this build.";
+            const wchar_t* reason = L"Windows could not sign in the Xbox user. Check the account and sandbox.";
+            switch (stage) {
+            case SignInStage::Guest: reason = L"The guest requires a valid Xbox title ID."; break;
+            case SignInStage::Provider: reason = L"Check the matching sludgemu_account.dll and Gaming Runtime."; break;
+            case SignInStage::Initialize: reason = L"Windows Gaming Runtime initialization failed."; break;
+            case SignInStage::HostTitle:
+                reason = hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND)
+                    ? L"No Xbox title ID is configured for the Windows host. No user sign-in was attempted."
+                    : L"Windows could not read the host Xbox title ID. No user sign-in was attempted.";
+                break;
+            case SignInStage::TitleMismatch: reason = L"Host and guest Xbox title IDs differ. Sign-in stopped."; break;
+            case SignInStage::User:
+                if (hr == (HRESULT)0x89245104L && selected)
+                    reason = L"Sign into the Xbox app with the same account as the launcher.";
+                break;
+            case SignInStage::UserMismatch: reason = L"Windows did not return the required Xbox user."; break;
+            case SignInStage::Events: reason = L"Windows could not register Xbox user change notifications."; break;
+            }
             _snwprintf(error, ARRAY_COUNT(error), L"Xbox sign-in failed (0x%08lX).\n%s\n\n"
                        L"To play offline, launch without --xbox-sign-in.", (unsigned long)hr, reason);
             error_box(L"%s", error);

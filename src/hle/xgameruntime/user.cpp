@@ -121,7 +121,9 @@ static u64 g_pad_user = LOCAL_USER_LOCAL_ID;
 static SRWLOCK g_change_lock = SRWLOCK_INIT;
 static void associate_pad(u64 local_id, u64 removing = 0);
 
-HRESULT xuser_sign_in(const wchar_t* exe_dir, const char* title_id, u64 selected) {
+HRESULT xuser_sign_in(const wchar_t* exe_dir, const char* title_id, u64 selected, SignInStage* failure) {
+    if (failure)
+        *failure = SignInStage::Guest;
     if (g_account.kind != AccountKind::Offline)
         return HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED);
     if (!_strnicmp(title_id, "0x", 2))
@@ -133,6 +135,8 @@ HRESULT xuser_sign_in(const wchar_t* exe_dir, const char* title_id, u64 selected
     if (!expected)
         return E_INVALIDARG;
 
+    if (failure)
+        *failure = SignInStage::Provider;
     wchar_t path[MAX_PATH];
     int n = _snwprintf(path, ARRAY_COUNT(path), L"%s\\sludgemu_account.dll", exe_dir);
     if (n < 0 || (usize)n >= ARRAY_COUNT(path))
@@ -142,13 +146,17 @@ HRESULT xuser_sign_in(const wchar_t* exe_dir, const char* title_id, u64 selected
         return HRESULT_FROM_WIN32(GetLastError());
     auto sign_in = (AccountSignIn)GetProcAddress(module, "sludge_account_sign_in");
     HostAccount account = {};
+    account.stage = SignInStage::Provider;
     HRESULT hr = sign_in ? sign_in(expected, &account, sizeof(account), xuser_notify_change, selected)
                          : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
     if (SUCCEEDED(hr) && account.xuid == LOCAL_USER_XUID) {
         account.shutdown();
+        account.stage = SignInStage::UserMismatch;
         hr = E_ACCESSDENIED;
     }
     if (FAILED(hr)) {
+        if (failure)
+            *failure = account.stage;
         FreeLibrary(module);
         return hr;
     }
