@@ -17,6 +17,7 @@
 
 #include "common/log.h"
 #include "hle/xgameruntime/task_queue.h"
+#include "hle/xgameruntime/user.h"
 
 #define ASYNC_SIGNATURE 0x43535941u // "AYSC"
 
@@ -43,6 +44,8 @@ struct AsyncState {
     TaskQueue* queue;
     XAsyncCompletionRoutine* completion; // captured at completion, before the status is published
     usize result_size;
+    AccountOperation* account_op;
+    volatile LONG account_phase;
 };
 
 // Guards AsyncInternal::state against concurrent cleanup in XAsyncCancel, the only API that may
@@ -59,6 +62,8 @@ static void state_add_ref(AsyncState* s) {
 
 static void state_release(AsyncState* s) {
     if (InterlockedDecrement(&s->refs) == 0) {
+        if (s->account_op)
+            g_host_account.release(s->account_op);
         task_queue_release(s->queue);
         free(s);
     }
@@ -159,6 +164,10 @@ HRESULT WINAPI XAsyncBegin(RuntimeSelf, XAsyncBlock* block, void* context, const
         return E_INVALIDARG;
 
     AsyncState* s = (AsyncState*)calloc(1, sizeof(AsyncState));
+    if (!s) {
+        task_queue_release(queue);
+        return E_OUTOFMEMORY;
+    }
     s->refs = 1;
     s->block = block;
     s->provider = provider;
@@ -167,20 +176,66 @@ HRESULT WINAPI XAsyncBegin(RuntimeSelf, XAsyncBlock* block, void* context, const
     s->identity_name = identity_name;
     s->queue = queue;
 
+    AcquireSRWLockExclusive(&g_state_lock);
     in->state = s;
     in->status = E_PENDING;
     in->signature = ASYNC_SIGNATURE;
+    ReleaseSRWLockExclusive(&g_state_lock);
 
     HRESULT hr;
     call_provider(s, XASYNC_OP_BEGIN, 0, nullptr, &hr);
     if (FAILED(hr)) {
         // The operation never started: no cleanup, no completion callback.
+        AcquireSRWLockExclusive(&g_state_lock);
         in->state = nullptr;
         in->status = hr;
+        ReleaseSRWLockExclusive(&g_state_lock);
         state_release(s);
         return hr;
     }
     return S_OK;
+}
+
+// Pin the operation, not the guest block. After cancellation the title can reuse the block
+// immediately; a late native completion must only observe the old state's completion gate.
+static void account_completed(void* context, HRESULT status, usize bytes) {
+    auto* s = (AsyncState*)context;
+    complete(s, status, bytes);
+    state_release(s);
+}
+
+enum : LONG { ACCOUNT_STARTING, ACCOUNT_STARTED, ACCOUNT_CANCEL_REQUESTED };
+
+static void cancel_account(AsyncState* s) {
+    if (!s->completing)
+        g_host_account.cancel(s->account_op);
+    complete(s, E_ABORT, 0);
+}
+
+static HRESULT CALLBACK account_provider(XAsyncOp op, const XAsyncProviderData* data) {
+    if (op == XASYNC_OP_BEGIN) {
+        auto* request = (const AccountRequest*)data->context;
+        AsyncState* s = pending_state(data->async);
+        s->context = s;
+        state_add_ref(s); // submission: completion can run inline before start returns
+        state_add_ref(s); // host completion
+        HRESULT hr = g_host_account.start(*request, account_completed, s, &s->account_op);
+        if (FAILED(hr))
+            state_release(s); // no host callback
+        else if (InterlockedCompareExchange(&s->account_phase, ACCOUNT_STARTED, ACCOUNT_STARTING) ==
+                 ACCOUNT_CANCEL_REQUESTED)
+            cancel_account(s);
+        state_release(s);
+        return hr;
+    }
+    auto* s = (AsyncState*)data->context;
+    if (op == XASYNC_OP_GET_RESULT)
+        return g_host_account.result(s->account_op, data->buffer_size, data->buffer);
+    return S_OK;
+}
+
+HRESULT async_begin_account(XAsyncBlock* block, const void* identity, const AccountRequest& request) {
+    return XAsyncBegin(nullptr, block, (void*)&request, identity, "host account", account_provider);
 }
 
 HRESULT WINAPI XAsyncSchedule(RuntimeSelf, XAsyncBlock* block, u32 delay_ms) {
@@ -272,6 +327,13 @@ void WINAPI XAsyncCancel(RuntimeSelf, XAsyncBlock* block) {
     ReleaseSRWLockShared(&g_state_lock);
     if (!s)
         return;
+    if (s->provider == account_provider) {
+        // Never forward cancellation into an uninitialized or partially submitted native block.
+        if (InterlockedExchange(&s->account_phase, ACCOUNT_CANCEL_REQUESTED) == ACCOUNT_STARTED)
+            cancel_account(s);
+        state_release(s);
+        return;
+    }
     if (!s->completing)
         call_provider(s, XASYNC_OP_CANCEL, 0, nullptr, nullptr);
     complete(s, E_ABORT, 0); // no-op if the provider completed it already

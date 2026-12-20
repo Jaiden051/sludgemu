@@ -102,6 +102,14 @@ void test_game_save() {
     SaveChange first[] = {put("checkpoint", "one"), put("stats", "s1"), put("extra", "x")};
     CHECK(save_submit(dir, "Player", "Story", first, 3) == S_OK);
     CHECK(blob_is(dir, "Player", "checkpoint", "one"));
+    // A different sign-in must neither inherit nor overwrite the offline checkpoint.
+    wchar_t other_root[SAVE_PATH_MAX], other_dir[SAVE_PATH_MAX];
+    CHECK(save_open_provider(saves, 0x0009000000000002ull, "", other_root, SAVE_PATH_MAX));
+    save_container_dir(other_root, "Player", other_dir, SAVE_PATH_MAX);
+    CHECK(save_container_read(other_dir, "Player", &c) == S_FALSE);
+    SaveChange separate = put("checkpoint", "other");
+    CHECK(save_submit(other_dir, "Player", "Story", &separate, 1) == S_OK);
+    CHECK(blob_is(dir, "Player", "checkpoint", "one"));
     SaveChange second[3] = {put("checkpoint", "two"), {}, put("new", "n")};
     second[1].name = (char*)"extra";
     second[1].erase = true;

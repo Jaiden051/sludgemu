@@ -10,6 +10,9 @@
 
 struct TaskQueue;
 struct XAsyncBlock;
+struct AccountRequest;
+
+HRESULT async_begin_account(XAsyncBlock* block, const void* identity, const AccountRequest& request);
 
 typedef void CALLBACK XAsyncCompletionRoutine(XAsyncBlock* block);
 typedef HRESULT CALLBACK XAsyncWork(XAsyncBlock* block);

@@ -3,6 +3,7 @@
 //   sludgemu.exe [options] <package dir | title exe> [-- title arguments]
 //
 //   --console          open a console window with the live log
+//   --xbox-sign-in     use the official PC runtime for a trusted title with matching host identity
 //   --log-level=LEVEL  trace | debug | info | warn | error   (default: info)
 //   --break-on-stub    break into the debugger when an unimplemented import is called
 //   --gpu-debug        enable the D3D12 debug layer (and device removal reports)
@@ -47,6 +48,7 @@
 #include "gpu/warm_pool.h"
 #include "hle/fidelityfx/fidelityfx.h"
 #include "hle/hle.h"
+#include "hle/xgameruntime/user.h"
 #include "hle/xmem/xmem.h"
 #include "loader/crash.h"
 #include "loader/loader.h"
@@ -55,6 +57,7 @@
 
 struct Options {
     bool console;
+    bool xbox_sign_in;
     bool break_on_stub;
     bool gpu_debug;
     bool gpu_dred;
@@ -145,6 +148,8 @@ static bool parse_options(int argc, wchar_t** argv, Options* opt) {
         }
         if (wcscmp(a, L"--console") == 0) {
             opt->console = true;
+        } else if (wcscmp(a, L"--xbox-sign-in") == 0) {
+            opt->xbox_sign_in = true;
         } else if (wcsncmp(a, L"--upscaler=", 11) == 0) {
             const wchar_t* mode = a + 11;
             if (wcscmp(mode, L"fsr") != 0 && wcscmp(mode, L"dlss") != 0) {
@@ -333,6 +338,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     str_to_narrow(narrow, sizeof(narrow), title.display_name);
     LOG_I("main", "title: %s (title id %s)", narrow, title.title_id[0] ? title.title_id : "unknown");
 
+    if (opt.xbox_sign_in) {
+        HRESULT hr = xuser_sign_in(self_dir, title.title_id);
+        if (FAILED(hr))
+            LOG_W("xgr", "Xbox sign-in unavailable (0x%08lx); starting offline", (unsigned long)hr);
+        else
+            LOG_I("xgr", "using the signed-in Windows Gaming Runtime account");
+    }
     SetCurrentDirectoryW(title.dir);
     host_timer_init();
     crash_install(dump_path);

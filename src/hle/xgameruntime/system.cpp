@@ -12,6 +12,7 @@
 #include "gpu/presenter.h"
 #include "hle/xgameruntime/display_timeout.h"
 #include "hle/xgameruntime/launch.h"
+#include "hle/xgameruntime/user.h"
 
 // --- XGame ---------------------------------------------------------------------------------------
 
@@ -268,10 +269,12 @@ struct NetworkingConnectivityHint {
 
 static_assert(sizeof(NetworkingConnectivityHint) == 16, "NetworkingConnectivityHint size mismatch");
 
-// Report an initialized offline network so titles don't stall on Xbox Live authentication.
+// Only a session connected to the host runtime can report its connectivity.
 static HRESULT WINAPI XNetworkingGetConnectivityHint(RuntimeSelf, NetworkingConnectivityHint* hint) {
     if (!hint)
         return E_INVALIDARG;
+    if (g_host_account.xuid)
+        return g_host_account.connectivity(hint);
     memset(hint, 0, sizeof(*hint));
     hint->connectivity_level = 1; // None
     hint->network_initialized = true;

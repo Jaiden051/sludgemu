@@ -443,3 +443,13 @@ target_compile_options(sludgemu PRIVATE /Zc:threadSafeInit-)
 # can be mapped at its preferred base and addresses match the disassembler.
 target_link_options(sludgemu PRIVATE /BASE:0x7FF600000000 /DYNAMICBASE /HIGHENTROPYVA /LARGEADDRESSAWARE
     /INCREMENTAL:NO) # incremental linking pads section contributions, including the TLS reserve
+
+# Optional Windows GDK account sign-in host, loaded only when --xbox-sign-in is passed.
+set(SLUDGE_GRDK "" CACHE PATH "Path to the Windows GDK GRDK/GameKit directory")
+if(SLUDGE_GRDK)
+    add_library(sludgemu_account SHARED hle/xgameruntime/host_account_gdk.cpp)
+    target_include_directories(sludgemu_account PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${SLUDGE_GRDK}/Include)
+    target_link_libraries(sludgemu_account PRIVATE sludge_options ${SLUDGE_GRDK}/Lib/amd64/xgameruntime.lib)
+    target_link_directories(sludgemu_account PRIVATE ${SLUDGE_GRDK}/Lib/amd64)
+    add_dependencies(sludgemu sludgemu_account)
+endif()

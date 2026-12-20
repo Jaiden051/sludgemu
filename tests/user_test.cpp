@@ -154,6 +154,13 @@ static void test_token(u16 async_slot, u16 size_slot, u16 result_slot, TaskQueue
     block.queue = queue;
     block.callback = on_complete;
 
+    using Picture = HRESULT(WINAPI*)(RuntimeSelf, void*, u32, XAsyncBlock*);
+    using Resolve = HRESULT(WINAPI*)(RuntimeSelf, void*, const Char*, XAsyncBlock*);
+    CHECK(xuser<Picture>(16)(nullptr, user, 4, &block) == E_INVALIDARG);
+    CHECK(xuser<Picture>(16)(nullptr, user, 0, &block) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
+    CHECK(xuser<Resolve>(sizeof(Char) == 1 ? 29 : 31)(nullptr, user, url, &block) ==
+          HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE));
+
     // Requests that can't be described are refused before the operation starts.
     CHECK(start(nullptr, user, 0, method_name, url, 1, nullptr, 0, nullptr, &block) == E_INVALIDARG);
     CHECK(start(nullptr, user, 0, method_name, url, 0, nullptr, 1, nullptr, &block) == E_INVALIDARG);
@@ -197,6 +204,51 @@ static void test_token(u16 async_slot, u16 size_slot, u16 result_slot, TaskQueue
     close(nullptr, user);
 }
 
+using Change = void CALLBACK(void*, u64, u32);
+using Subscribe = HRESULT(WINAPI*)(RuntimeSelf, TaskQueue*, void*, Change*, u64*);
+using Unsubscribe = bool(WINAPI*)(RuntimeSelf, u64, bool);
+
+struct Listener {
+    u64 token;
+    u32 received;
+};
+
+static void CALLBACK on_change(void* context, u64 local_id, u32 event) {
+    auto* listener = (Listener*)context;
+    CHECK(local_id == 1);
+    listener->received = event;
+    CHECK(!xuser<Unsubscribe>(34)(nullptr, listener->token, false));
+}
+
+static void test_user_events(TaskQueue* queue) {
+    Listener first = {}, removed = {};
+    auto subscribe = xuser<Subscribe>(33);
+    auto unsubscribe = xuser<Unsubscribe>(34);
+    CHECK(subscribe(nullptr, queue, &first, on_change, &first.token) == S_OK);
+    CHECK(subscribe(nullptr, queue, &removed, on_change, &removed.token) == S_OK);
+    xuser_notify_change(3); // gamertag
+    CHECK(!first.received && !removed.received);
+    CHECK(unsubscribe(nullptr, removed.token, true));
+    run_port(queue, TASK_PORT_COMPLETION);
+    run_port(queue, TASK_PORT_COMPLETION);
+    CHECK(first.received == 3 && !removed.received);
+    CHECK(unsubscribe(nullptr, first.token, false));
+    xuser_notify_change(2);
+    CHECK(!xtask_queue<FnQueueDispatch>(16)(nullptr, queue, TASK_PORT_COMPLETION, 0));
+}
+
+static void test_offline_fallback() {
+    // Invalid IDs must fail before loading a provider. No sign-in UI in automated tests.
+    const wchar_t* missing = L"Z:\\<invalid>\\missing";
+    CHECK(xuser_sign_in(missing, "") == E_INVALIDARG);
+    CHECK(xuser_sign_in(missing, "0") == E_INVALIDARG);
+    CHECK(xuser_sign_in(missing, "1234junk") == E_INVALIDARG);
+    CHECK(xuser_sign_in(missing, "100000000") == E_INVALIDARG);
+    HRESULT hr = xuser_sign_in(missing, "0x1234ABCD");
+    CHECK(FAILED(hr) && hr != E_INVALIDARG);
+    CHECK(xuser_session_id() == LOCAL_USER_XUID);
+}
+
 void test_user() {
     FnQueueCreate create = xtask_queue<FnQueueCreate>(12);
     FnQueueClose close_queue = xtask_queue<FnQueueClose>(17);
@@ -206,6 +258,8 @@ void test_user() {
     if (!queue)
         return;
 
+    test_offline_fallback();
+    test_user_events(queue);
     test_find_user();
     test_add_by_id(queue);
     test_privileges(queue);

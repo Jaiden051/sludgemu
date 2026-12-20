@@ -101,7 +101,7 @@ static HRESULT open_provider(const char* config, SaveProvider** out) {
     if (!p)
         return E_OUTOFMEMORY;
     SavesLock lock;
-    if (!save_open_provider(prefixed, LOCAL_USER_XUID, config, p->root, SAVE_PATH_MAX)) {
+    if (!save_open_provider(prefixed, xuser_session_id(), config, p->root, SAVE_PATH_MAX)) {
         free(p);
         return E_SAVE_NO_ACCESS;
     }

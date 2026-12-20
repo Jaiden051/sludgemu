@@ -37,6 +37,34 @@ otherwise (override with `--model=`).
 | `--dump-threads-after=SECONDS` | Log every thread's backtrace every `SECONDS` seconds (hang diagnosis) |
 | `--watch-write=SPEC` | Log every write to an 8-byte-aligned location: `module.dll+0xRVA`, `0xADDRESS`, or `ldrentry:N` (the Nth, 1-based, entry of the native loader's load-order module list) |
 | `--trace-exec=SPEC[,SPEC...]` | Log registers when up to 3 code locations execute; each is `module.dll+0xRVA` or `0xADDRESS` |
+| `--xbox-sign-in` | Opt in, for this launch only, to the official Windows Xbox sign-in (see [Xbox sign-in](#xbox-sign-in)) |
+
+## Xbox sign-in
+
+SludgeMu starts offline by default and never signs in unless you pass
+`--xbox-sign-in`; the opt-in applies to that launch only.
+
+The sign-in support lives in a separate `sludgemu_account.dll` that must sit
+next to `sludgemu.exe`. The normal build and launcher package do not include
+it. To build it locally, pass the local Windows GDK to CMake:
+
+```powershell
+cmake --preset vs2026 -DSLUDGE_GRDK="C:\path\to\GRDK\GameKit"
+cmake --build --preset vs2026-release --target sludgemu
+.\build\vs2026\bin\RelWithDebInfo\sludgemu.exe --console --xbox-sign-in "C:\Games\Example"
+```
+
+The Windows Gaming Runtime must already recognize the host executable as an
+authorized application with the same title ID as the guest. Installing the SDK
+or signing into the Xbox app alone does not provide that identity. SludgeMu
+does not register the guest's package or copy its configuration to the host.
+Only run trusted titles: the title runs in the same process and can access the
+signed-in account, and crash dumps from such a run are sensitive.
+
+If the DLL or sign-in is unavailable, sludgemu logs a warning and starts
+offline. Saves are partitioned by XUID, with no migration of existing saves
+and no cloud sync. Sign-in does not imply online play; online compatibility is
+not claimed.
 
 ## Environment variables
 

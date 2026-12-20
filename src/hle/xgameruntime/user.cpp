@@ -4,11 +4,14 @@
 
 #include <mmdeviceapi.h>
 
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "common/log.h"
 #include "hle/input/gameinput.h"
 #include "hle/xgameruntime/async.h"
+#include "hle/xgameruntime/task_queue.h"
 #include "hle/xgameruntime/user.h"
 
 // --- audio endpoints -------------------------------------------------------------------------------
@@ -109,9 +112,46 @@ static bool WINAPI XUserUnregisterForDefaultAudioEndpointUtf16Changed(RuntimeSel
 
 // --- the local user ----------------------------------------------------------------------------------
 //
-// One user is signed in for the whole session, as on a console with an account that signs in
-// automatically: adding the default user always succeeds, silently. It has no Xbox network
-// identity, so its ID only has to be stable and non-zero, and its gamertag is a neutral name.
+// Only a startup opt-in can change the session identity. An expired host sign-in must never
+// switch a running title (or its saves) to the offline profile.
+HostAccount g_host_account = {};
+
+HRESULT xuser_sign_in(const wchar_t* exe_dir, const char* title_id) {
+    if (g_host_account.xuid)
+        return HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED);
+    if (!_strnicmp(title_id, "0x", 2))
+        title_id += 2;
+    usize digits = strspn(title_id, "0123456789abcdefABCDEF");
+    if (!digits || digits > 8 || title_id[digits])
+        return E_INVALIDARG;
+    u32 expected = (u32)strtoul(title_id, nullptr, 16);
+    if (!expected)
+        return E_INVALIDARG;
+
+    wchar_t path[MAX_PATH];
+    int n = _snwprintf(path, ARRAY_COUNT(path), L"%s\\sludgemu_account.dll", exe_dir);
+    if (n < 0 || (usize)n >= ARRAY_COUNT(path))
+        return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
+    HMODULE module = LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module)
+        return HRESULT_FROM_WIN32(GetLastError());
+    auto sign_in = (AccountSignIn)GetProcAddress(module, "sludge_account_sign_in");
+    HostAccount account = {};
+    HRESULT hr = sign_in ? sign_in(expected, &account, sizeof(account), xuser_notify_change)
+                         : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    if (SUCCEEDED(hr) && account.xuid == LOCAL_USER_XUID) {
+        account.shutdown();
+        hr = E_ACCESSDENIED;
+    }
+    if (FAILED(hr)) {
+        FreeLibrary(module);
+        return hr;
+    }
+    // Like the process queue, the host session lives until ExitProcess. Native completions may
+    // still reference the DLL after the guest releases its last handle.
+    g_host_account = account;
+    return S_OK;
+}
 
 #define E_GAMEUSER_USER_NOT_FOUND ((HRESULT)0x89245104L)
 #define E_GAMEUSER_FAILED_TO_RESOLVE ((HRESULT)0x89245107L)
@@ -173,6 +213,14 @@ static HRESULT CALLBACK add_user_provider(XAsyncOp op, const XAsyncProviderData*
     case XASYNC_OP_DO_WORK:
         if (!data->context)
             return E_GAMEUSER_USER_NOT_FOUND;
+        if (g_host_account.xuid) {
+            u32 state;
+            HRESULT hr = g_host_account.state(&state);
+            if (FAILED(hr))
+                return hr;
+            if (state != USER_SIGNED_IN)
+                return E_GAMEUSER_USER_NOT_FOUND;
+        }
         XAsyncComplete(nullptr, data->async, S_OK, sizeof(UserHandle));
         return S_OK;
     case XASYNC_OP_GET_RESULT:
@@ -197,7 +245,7 @@ static HRESULT WINAPI XUserAddResult(RuntimeSelf, XAsyncBlock* async, UserHandle
 
 static HRESULT WINAPI XUserAddByIdWithUiAsync(RuntimeSelf, u64 id, XAsyncBlock* async) {
     // An invite names a specific account. Never substitute the default user for another XUID.
-    UserHandle user = id == LOCAL_USER_XUID ? &g_local_user : nullptr;
+    UserHandle user = id == xuser_session_id() ? &g_local_user : nullptr;
     return XAsyncBegin(nullptr, async, user, k_add_by_id_identity, k_add_by_id_identity, add_user_provider);
 }
 
@@ -231,14 +279,14 @@ static HRESULT WINAPI XUserFindUserByLocalId(RuntimeSelf, UserLocalId id, UserHa
 static HRESULT WINAPI XUserGetId(RuntimeSelf, UserHandle user, u64* id) {
     if (user != &g_local_user || !id)
         return E_INVALIDARG;
-    *id = LOCAL_USER_XUID;
+    *id = xuser_session_id();
     return S_OK;
 }
 
 static HRESULT WINAPI XUserFindUserById(RuntimeSelf, u64 id, UserHandle* user) {
     if (!user)
         return E_INVALIDARG;
-    if (id != LOCAL_USER_XUID)
+    if (id != xuser_session_id())
         return E_GAMEUSER_USER_NOT_FOUND;
     *user = duplicate_user();
     return S_OK;
@@ -247,6 +295,8 @@ static HRESULT WINAPI XUserFindUserById(RuntimeSelf, u64 id, UserHandle* user) {
 static HRESULT WINAPI XUserGetIsGuest(RuntimeSelf, UserHandle user, bool* guest) {
     if (user != &g_local_user || !guest)
         return E_INVALIDARG;
+    if (g_host_account.xuid)
+        return g_host_account.guest(guest);
     *guest = false;
     return S_OK;
 }
@@ -254,15 +304,19 @@ static HRESULT WINAPI XUserGetIsGuest(RuntimeSelf, UserHandle user, bool* guest)
 static HRESULT WINAPI XUserGetState(RuntimeSelf, UserHandle user, u32* state) {
     if (user != &g_local_user || !state)
         return E_INVALIDARG;
+    if (g_host_account.xuid)
+        return g_host_account.state(state);
     *state = USER_SIGNED_IN;
     return S_OK;
 }
 
-// Every gamertag component is the same short name: it has no suffix to separate.
+// Only the offline gamertag is a single short name without a suffix.
 static HRESULT WINAPI XUserGetGamertag(RuntimeSelf, UserHandle user, u32 component, usize size,
                                        char* gamertag, usize* used) {
     if (user != &g_local_user || !gamertag || component > 3)
         return E_INVALIDARG;
+    if (g_host_account.xuid)
+        return g_host_account.gamertag(component, size, gamertag, used);
     const char* name = component == 2 ? "" : LOCAL_USER_GAMERTAG; // the modern suffix is empty
     usize bytes = strlen(name) + 1;
     if (size < bytes)
@@ -276,12 +330,13 @@ static HRESULT WINAPI XUserGetGamertag(RuntimeSelf, UserHandle user, u32 compone
 static HRESULT WINAPI XUserGetAgeGroup(RuntimeSelf, UserHandle user, u32* group) {
     if (user != &g_local_user || !group)
         return E_INVALIDARG;
+    if (g_host_account.xuid)
+        return g_host_account.age(group);
     *group = USER_AGE_ADULT;
     return S_OK;
 }
 
-// Privileges come from the network account, not the local save profile. There is no cached
-// decision for this profile, so don't invent an entitlement or a parental restriction.
+// Only the network account can decide privileges. There is no cached decision for offline saves.
 static bool valid_privilege_request(UserHandle user, u32 options, u32 privilege) {
     constexpr u32 all_users = 1;
     return (user == &g_local_user || (!user && options == all_users)) && options <= all_users &&
@@ -292,6 +347,8 @@ static HRESULT WINAPI XUserCheckPrivilege(RuntimeSelf, UserHandle user, u32 opti
                                           u32* deny_reason) {
     if (!has || !valid_privilege_request(user, options, privilege))
         return E_INVALIDARG;
+    if (g_host_account.xuid)
+        return g_host_account.privilege(options, privilege, has, deny_reason);
     *has = false;
     if (deny_reason)
         *deny_reason = 0xffffffffu; // Unknown
@@ -306,10 +363,13 @@ static HRESULT WINAPI XUserResolvePrivilegeWithUiAsync(RuntimeSelf, UserHandle u
                                                        u32 privilege, XAsyncBlock* async) {
     if (!valid_privilege_request(user, options, privilege))
         return E_INVALIDARG;
+    if (g_host_account.xuid)
+        return async_begin_account(async, (void*)&XUserResolvePrivilegeWithUiAsync,
+                                   {AccountCall::ResolvePrivilege, options, privilege});
     return XAsyncRun(nullptr, async, resolve_privilege);
 }
 
-static HRESULT WINAPI XUserResolvePrivilegeWithUiResult(RuntimeSelf, XAsyncBlock* async) {
+static HRESULT WINAPI resolve_ui_result(RuntimeSelf, XAsyncBlock* async) {
     return XAsyncGetStatus(nullptr, async, false);
 }
 
@@ -348,6 +408,11 @@ static HRESULT WINAPI XUserGetTokenAndSignatureAsync(RuntimeSelf, UserHandle use
         if (!headers[i].name || !headers[i].value)
             return E_INVALIDARG;
     }
+    if (g_host_account.xuid) {
+        auto call = sizeof(Char) == 1 ? AccountCall::Token : AccountCall::TokenWide;
+        return async_begin_account(async, (void*)&XUserGetTokenAndSignatureAsync<Char>,
+                                   {call, options, 0, method, url, header_count, headers, body_size, body});
+    }
     return XAsyncBegin(nullptr, async, nullptr, (void*)&XUserGetTokenAndSignatureAsync<Char>,
                        "XUserGetTokenAndSignatureAsync", token_provider);
 }
@@ -365,18 +430,162 @@ static HRESULT WINAPI XUserGetTokenAndSignatureResult(RuntimeSelf, XAsyncBlock* 
     return hr;
 }
 
-// The user never changes, so registered callbacks are never called.
-static HRESULT WINAPI XUserRegisterForChangeEvent(RuntimeSelf, void* queue, void* context, void* callback,
-                                                  RegistrationToken* token) {
+static HRESULT WINAPI XUserGetGamerPictureAsync(RuntimeSelf, UserHandle user, u32 size, XAsyncBlock* async) {
+    if (user != &g_local_user || !async || size > 3)
+        return E_INVALIDARG;
+    if (!g_host_account.xuid)
+        return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+    return async_begin_account(async, (void*)&XUserGetGamerPictureAsync, {AccountCall::Picture, size});
+}
+
+static HRESULT WINAPI XUserGetGamerPictureResult(RuntimeSelf, XAsyncBlock* async, usize size,
+                                                 void* buffer, usize* used) {
+    if (!buffer)
+        return E_INVALIDARG;
+    return XAsyncGetResult(nullptr, async, (void*)&XUserGetGamerPictureAsync, size, buffer, used);
+}
+
+template <typename Char>
+static HRESULT WINAPI XUserResolveIssueWithUiAsync(RuntimeSelf, UserHandle user, const Char* url,
+                                                   XAsyncBlock* async) {
+    if (user != &g_local_user || !async)
+        return E_INVALIDARG;
+    if (!g_host_account.xuid)
+        return HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE);
+    auto call = sizeof(Char) == 1 ? AccountCall::ResolveIssue : AccountCall::ResolveIssueWide;
+    return async_begin_account(async, (void*)&XUserResolveIssueWithUiAsync<Char>, {call, 0, 0, nullptr, url});
+}
+
+// Queued events carry the token, not a pointer to title data. Unregister can retire a subscription
+// without waiting for a manual port to drain. Only callbacks already executing keep it alive.
+using ChangeCallback = void CALLBACK(void*, UserLocalId, u32);
+struct ActiveChange {
+    ActiveChange* next;
+    DWORD thread;
+};
+struct Subscription {
+    Subscription* next;
+    u64 token;
+    TaskQueue* queue;
+    void* context;
+    ChangeCallback* callback;
+    ActiveChange* running;
+};
+struct ChangeDelivery {
+    ChangeDelivery* next;
+    TaskQueue* queue;
+    u64 token;
+    u32 event;
+};
+static SRWLOCK g_change_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE g_change_idle = CONDITION_VARIABLE_INIT;
+static Subscription* g_changes;
+static u64 g_next_change;
+
+static Subscription** find_change(u64 token) {
+    Subscription** link = &g_changes;
+    while (*link && (*link)->token != token)
+        link = &(*link)->next;
+    return link;
+}
+
+static void retire_change(Subscription** link) {
+    Subscription* sub = *link;
+    *link = sub->next;
+    task_queue_release(sub->queue);
+    free(sub);
+    WakeAllConditionVariable(&g_change_idle);
+}
+
+static void CALLBACK deliver_change(void* context, bool canceled) {
+    ChangeDelivery delivery = *(ChangeDelivery*)context;
+    free(context);
+    if (canceled)
+        return;
+    AcquireSRWLockExclusive(&g_change_lock);
+    Subscription* sub = *find_change(delivery.token);
+    if (sub && sub->callback) {
+        ChangeCallback* callback = sub->callback;
+        ActiveChange active = {sub->running, GetCurrentThreadId()};
+        sub->running = &active;
+        ReleaseSRWLockExclusive(&g_change_lock);
+        callback(sub->context, {LOCAL_USER_LOCAL_ID}, delivery.event);
+        AcquireSRWLockExclusive(&g_change_lock);
+        ActiveChange** link = &sub->running;
+        while (*link != &active)
+            link = &(*link)->next;
+        *link = active.next;
+        if (!sub->running && !sub->callback)
+            retire_change(find_change(delivery.token));
+    }
+    ReleaseSRWLockExclusive(&g_change_lock);
+}
+
+void xuser_notify_change(u32 event) {
+    // Snapshot the targets under the lock, then submit outside it: dispatch may be immediate.
+    ChangeDelivery* pending = nullptr;
+    AcquireSRWLockShared(&g_change_lock);
+    for (Subscription* sub = g_changes; sub; sub = sub->next) {
+        if (!sub->callback)
+            continue;
+        auto* p = (ChangeDelivery*)malloc(sizeof(ChangeDelivery));
+        if (!p)
+            FATAL("out of memory dispatching a user change");
+        *p = {pending, task_queue_acquire(sub->queue), sub->token, event};
+        pending = p;
+    }
+    ReleaseSRWLockShared(&g_change_lock);
+    while (pending) {
+        ChangeDelivery* p = pending;
+        pending = p->next;
+        TaskQueue* queue = p->queue;
+        if (FAILED(task_queue_submit(queue, TASK_PORT_COMPLETION, 0, p, deliver_change)))
+            free(p);
+        task_queue_release(queue);
+    }
+}
+
+static HRESULT WINAPI XUserRegisterForChangeEvent(RuntimeSelf, TaskQueue* queue, void* context,
+                                                  ChangeCallback* callback, RegistrationToken* token) {
     if (!callback || !token)
         return E_INVALIDARG;
-    static volatile LONG64 next = 0;
-    token->value = (u64)InterlockedIncrement64(&next);
+    TaskQueue* target = task_queue_acquire(queue);
+    if (!target)
+        return E_INVALIDARG;
+    Subscription* sub = (Subscription*)malloc(sizeof(Subscription));
+    if (!sub) {
+        task_queue_release(target);
+        return E_OUTOFMEMORY;
+    }
+    AcquireSRWLockExclusive(&g_change_lock);
+    *sub = {g_changes, ++g_next_change, target, context, callback, nullptr};
+    g_changes = sub;
+    token->value = sub->token;
+    ReleaseSRWLockExclusive(&g_change_lock);
     return S_OK;
 }
 
 static bool WINAPI XUserUnregisterForChangeEvent(RuntimeSelf, RegistrationToken token, bool wait) {
-    return true;
+    AcquireSRWLockExclusive(&g_change_lock);
+    Subscription** link = find_change(token.value);
+    bool done = true;
+    if (*link) {
+        (*link)->callback = nullptr;
+        for (auto* active = (*link)->running; active; active = active->next) {
+            if (active->thread == GetCurrentThreadId())
+                wait = false; // a callback cannot join itself
+        }
+        if (!(*link)->running) {
+            retire_change(link);
+        } else if (wait) {
+            while (*find_change(token.value))
+                SleepConditionVariableSRW(&g_change_idle, &g_change_lock, INFINITE, 0);
+        } else {
+            done = false;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_change_lock);
+    return done;
 }
 
 // --- device association --------------------------------------------------------------------------
@@ -473,23 +682,23 @@ static const RuntimeMethod k_XUser_methods[] = {
     {12, "XUserFindUserById", (void*)&XUserFindUserById},
     {13, "XUserGetIsGuest", (void*)&XUserGetIsGuest},
     {14, "XUserGetState", (void*)&XUserGetState},
-    {16, "XUserGetGamerPictureAsync", nullptr},
-    {17, "XUserGetGamerPictureResultSize", nullptr},
-    {18, "XUserGetGamerPictureResult", nullptr},
+    {16, "XUserGetGamerPictureAsync", (void*)&XUserGetGamerPictureAsync},
+    {17, "XUserGetGamerPictureResultSize", (void*)&XAsyncGetResultSize},
+    {18, "XUserGetGamerPictureResult", (void*)&XUserGetGamerPictureResult},
     {19, "XUserGetAgeGroup", (void*)&XUserGetAgeGroup},
     {20, "XUserCheckPrivilege", (void*)&XUserCheckPrivilege},
     {21, "XUserResolvePrivilegeWithUiAsync", (void*)&XUserResolvePrivilegeWithUiAsync},
-    {22, "XUserResolvePrivilegeWithUiResult", (void*)&XUserResolvePrivilegeWithUiResult},
+    {22, "XUserResolvePrivilegeWithUiResult", (void*)&resolve_ui_result},
     {23, "XUserGetTokenAndSignatureAsync", (void*)&XUserGetTokenAndSignatureAsync<char>},
     {24, "XUserGetTokenAndSignatureResultSize", (void*)&XAsyncGetResultSize},
     {25, "XUserGetTokenAndSignatureResult", (void*)&XUserGetTokenAndSignatureResult<char>},
     {26, "XUserGetTokenAndSignatureUtf16Async", (void*)&XUserGetTokenAndSignatureAsync<wchar_t>},
     {27, "XUserGetTokenAndSignatureUtf16ResultSize", (void*)&XAsyncGetResultSize},
     {28, "XUserGetTokenAndSignatureUtf16Result", (void*)&XUserGetTokenAndSignatureResult<wchar_t>},
-    {29, "XUserResolveIssueWithUiAsync", nullptr},
-    {30, "XUserResolveIssueWithUiResult", nullptr},
-    {31, "XUserResolveIssueWithUiUtf16Async", nullptr},
-    {32, "XUserResolveIssueWithUiUtf16Result", nullptr},
+    {29, "XUserResolveIssueWithUiAsync", (void*)&XUserResolveIssueWithUiAsync<char>},
+    {30, "XUserResolveIssueWithUiResult", (void*)&resolve_ui_result},
+    {31, "XUserResolveIssueWithUiUtf16Async", (void*)&XUserResolveIssueWithUiAsync<wchar_t>},
+    {32, "XUserResolveIssueWithUiUtf16Result", (void*)&resolve_ui_result},
     {33, "XUserRegisterForChangeEvent", (void*)&XUserRegisterForChangeEvent},
     {34, "XUserUnregisterForChangeEvent", (void*)&XUserUnregisterForChangeEvent},
     {35, "XUserGetSignOutDeferral", nullptr},
