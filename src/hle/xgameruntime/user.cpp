@@ -493,10 +493,12 @@ static HRESULT WINAPI XUserCheckPrivilege(RuntimeSelf, UserHandle user, u32 opti
     *has = false;
     if (deny_reason)
         *deny_reason = 0xffffffffu; // Unknown
+    LOG_W_ONCE("xgr", "XUserCheckPrivilege: privileges need Xbox sign-in; denied offline");
     return HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE);
 }
 
 static HRESULT CALLBACK resolve_privilege(XAsyncBlock*) {
+    LOG_W_ONCE("xgr", "XUserResolvePrivilegeWithUiAsync: privileges need Xbox sign-in; not resolved offline");
     return E_GAMEUSER_FAILED_TO_RESOLVE;
 }
 
@@ -528,6 +530,7 @@ static HRESULT CALLBACK token_provider(XAsyncOp op, const XAsyncProviderData* da
     case XASYNC_OP_BEGIN:
         return XAsyncSchedule(nullptr, data->async, 0);
     case XASYNC_OP_DO_WORK:
+        LOG_W_ONCE("xgr", "XUserGetTokenAndSignatureAsync: tokens need Xbox sign-in; refused offline");
         return E_GAMEUSER_FAILED_TO_GET_TOKEN;
     default:
         return S_OK;
@@ -624,8 +627,10 @@ static HRESULT WINAPI XUserResolveIssueWithUiAsync(RuntimeSelf, UserHandle user,
                                                    XAsyncBlock* async) {
     if (!xuser_is_local(user) || !async)
         return E_INVALIDARG;
-    if (!g_account.native_session())
+    if (!g_account.native_session()) {
+        LOG_W_ONCE("xgr", "XUserResolveIssueWithUiAsync: needs Xbox sign-in; refused offline");
         return HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE);
+    }
     auto call = sizeof(Char) == 1 ? AccountCall::ResolveIssue : AccountCall::ResolveIssueWide;
     AccountRequest request = {call, 0, 0, nullptr, url};
     request.user = user;
@@ -690,8 +695,10 @@ static bool WINAPI XUserIsSignOutPresent(RuntimeSelf) {
 static HRESULT WINAPI XUserSignOutAsync(RuntimeSelf self, UserHandle user, XAsyncBlock* async) {
     if (!xuser_is_local(user) || !async)
         return E_INVALIDARG;
-    if (!XUserIsSignOutPresent(self))
+    if (!XUserIsSignOutPresent(self)) {
+        LOG_W_ONCE("xgr", "XUserSignOutAsync: only an Xbox sign-in session can sign out; not available");
         return E_NOTIMPL;
+    }
     AccountRequest request = {AccountCall::SignOut};
     request.user = user;
     return async_begin_account(async, (void*)&XUserSignOutAsync, request);

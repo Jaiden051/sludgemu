@@ -15,8 +15,10 @@ namespace {
 static HRESULT WINAPI XGameGetXboxTitleId(RuntimeSelf, u32* title_id) {
     if (!title_id)
         return E_INVALIDARG;
-    if (!g_title.title_id[0])
+    if (!g_title.title_id[0]) {
+        LOG_W("xgr", "XGameGetXboxTitleId: the package does not declare a title id");
         return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+    }
     *title_id = (u32)strtoul(g_title.title_id, nullptr, 16);
     return S_OK;
 }

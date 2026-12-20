@@ -4,6 +4,7 @@
 #include <wrl.h>
 #include <wrl/wrappers/corewrappers.h>
 
+#include "common/log.h"
 #include "hle/xgameruntime/user.h"
 
 namespace {
@@ -105,5 +106,7 @@ HRESULT WINAPI XLaunchUri(RuntimeSelf, void* user, const char* uri) {
         }
     }
     free(wide);
+    if (FAILED(hr))
+        LOG_W("xgr", "XLaunchUri: the URI could not be launched (0x%08lx)", (unsigned long)hr);
     return hr;
 }

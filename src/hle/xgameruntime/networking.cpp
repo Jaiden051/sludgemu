@@ -1,5 +1,6 @@
 // Endpoint policy and certificate verification belong to the authorized host title, not
 // to the browser account. Never substitute the launcher's own service policy.
+#include "common/log.h"
 #include "hle/xgameruntime/async.h"
 #include "hle/xgameruntime/user.h"
 
@@ -51,8 +52,20 @@ static BOOL CALLBACK load_network(INIT_ONCE*, void*, void**) {
     return TRUE;
 }
 
+// Once: every XNetworking query that needs the host side fails the same way after this.
+static BOOL CALLBACK load_network_logged(INIT_ONCE* once, void* parameter, void** context) {
+    load_network(once, parameter, context);
+    if (network_status == E_NOTIMPL)
+        LOG_W("xgr", "XNetworking: sludgemu_account.dll is not installed; ports, settings and statistics "
+                     "are unavailable and connectivity is reported offline");
+    else if (FAILED(network_status))
+        LOG_W("xgr", "XNetworking: the local network host failed to start (0x%08lx); ports, settings and "
+                     "statistics are unavailable", (unsigned long)network_status);
+    return TRUE;
+}
+
 HRESULT local_network(const LocalNetwork** api) {
-    InitOnceExecuteOnce(&network_once, load_network, nullptr, nullptr);
+    InitOnceExecuteOnce(&network_once, load_network_logged, nullptr, nullptr);
     *api = &network;
     return network_status;
 }
@@ -119,8 +132,10 @@ template <typename Char>
 static HRESULT WINAPI query_security(RuntimeSelf, const Char* url, XAsyncBlock* block) {
     if (!url || !*url || !block)
         return E_INVALIDARG;
-    if (!g_account.native_session())
+    if (!g_account.native_session()) {
+        LOG_W_ONCE("xgr", "XNetworkingQuerySecurityInformationForUrl: needs Xbox sign-in; refused offline");
         return HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE);
+    }
     auto call = sizeof(Char) == 1 ? AccountCall::Security : AccountCall::SecurityWide;
     return async_begin_account(block, (void*)&query_security<Char>, {call, 0, 0, nullptr, url});
 }
@@ -134,8 +149,10 @@ static HRESULT WINAPI security_result(RuntimeSelf, XAsyncBlock* block, usize siz
 static HRESULT WINAPI verify_certificate(RuntimeSelf, void* request, const void* info) {
     if (!request || !info)
         return E_INVALIDARG;
-    if (!g_account.native_session())
+    if (!g_account.native_session()) {
+        LOG_W_ONCE("xgr", "XNetworkingVerifyServerCertificate: needs Xbox sign-in; refused offline");
         return HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE);
+    }
     return g_account.native.verify_certificate(request, info);
 }
 
