@@ -122,6 +122,26 @@ export function ProfileEditor({ value, onChange, variant = "full" }: EditorProps
             </Select>
           </UserRow>
           <UserRow
+            label="Local players"
+            description="One player shares keyboard and controller. For local guests, player 1 uses the keyboard. Connect GameInput pads in player order. Native Xbox sign-in manages its own users."
+          >
+            <Select value={String(value.localPlayers)} onValueChange={(v) => set({ localPlayers: Number(v) })}>
+              <SelectTrigger aria-label="Local players"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="1">1 · Shared input</SelectItem>
+                {[2, 3, 4].map((n) => <SelectItem key={n} value={String(n)}>{n} local players</SelectItem>)}
+              </SelectContent>
+            </Select>
+          </UserRow>
+          <UserRow
+            label="Preferred LAN port"
+            description="Host or join in the game's LAN menu. Leave blank for automatic UDP selection. Use distinct ports for instances on one PC if the game uses this preference."
+          >
+            <Input type="number" min={1024} max={65535} step={1} placeholder="Automatic"
+              aria-label="Preferred LAN port" value={value.lanPort || ""}
+              onChange={(e) => set({ lanPort: Number(e.target.value) })} />
+          </UserRow>
+          <UserRow
             label="Upscaling"
             description="Automatic follows in-game settings. By default it prefers DLSS Quality with a supported NVIDIA GPU and Streamline, otherwise FidelityFX."
           >

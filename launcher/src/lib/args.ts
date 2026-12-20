@@ -16,6 +16,10 @@ export const LIMITS = {
 } as const;
 
 export function validateProfile(p: Profile): string | null {
+  if (!Number.isInteger(p.localPlayers) || p.localPlayers < 1 || p.localPlayers > 4)
+    return "Choose one to four local players.";
+  if (!Number.isInteger(p.lanPort) || (p.lanPort !== 0 && (p.lanPort < 1024 || p.lanPort > 65535)))
+    return "Use an automatic UDP port or a number from 1024 to 65535.";
   if (!["auto", "series-x", "series-s"].includes(p.model)) return "Unknown console model.";
   if (!["auto", "fsr", "dlss"].includes(p.upscaler)) return "Unknown upscaler.";
   if (!["trace", "debug", "info", "warn", "error"].includes(p.logLevel)) return "Unknown log level.";

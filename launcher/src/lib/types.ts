@@ -5,6 +5,8 @@ export type TriState = "inherit" | "on" | "off";
 export type ShaderBackend = "inherit" | "dxil" | "hlsl";
 
 export interface Profile {
+  localPlayers: number;
+  lanPort: number;
   model: ConsoleModel;
   upscaler: Upscaler;
   logLevel: LogLevel;
@@ -30,6 +32,8 @@ export interface Profile {
 }
 
 export const DEFAULT_PROFILE: Profile = {
+  localPlayers: 1,
+  lanPort: 0,
   model: "auto",
   // No --upscaler argument: the native runtime picks DLSS Quality where the GPU
   // supports it and falls back to FidelityFX otherwise.

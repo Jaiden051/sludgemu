@@ -340,6 +340,69 @@ static void test_association(TaskQueue* queue) {
     CHECK(runtime_method<Unsubscribe>(g_runtime_api_XUserDevice, 5)(nullptr, token, true));
 }
 
+static void test_local_players(TaskQueue* queue) {
+    using Register = HRESULT(WINAPI*)(RuntimeSelf, TaskQueue*, void*, decltype(&on_association), u64*);
+    using Find = HRESULT(WINAPI*)(RuntimeSelf, const u8*, void**);
+    using Reverse = HRESULT(WINAPI*)(RuntimeSelf, void*, XAsyncBlock*);
+    using Result = HRESULT(WINAPI*)(RuntimeSelf, XAsyncBlock*, u8*);
+    using Guest = HRESULT(WINAPI*)(RuntimeSelf, void*, bool*);
+    using Add = HRESULT(WINAPI*)(RuntimeSelf, u32, XAsyncBlock*);
+    auto find = runtime_method<Find>(g_runtime_api_XUserDevice, 3);
+    g_local_play.players = 4;
+    Association change = {};
+    u64 token;
+    u8 pads[4][32] = {{1}, {2}, {3}, {4}};
+    xuser_gamepad_changed(pads[0], true);
+    CHECK(runtime_method<Register>(g_runtime_api_XUserDevice, 4)(nullptr, queue, &change,
+                                                               on_association, &token) == S_OK);
+    run_port(queue, TASK_PORT_COMPLETION);
+    CHECK(change.new_id == 1);
+    void* seats[3] = {};
+    for (u32 i = 0; i < 3; ++i) {
+        xuser_gamepad_changed(pads[i], true); // first event is already in the registration replay
+        run_port(queue, TASK_PORT_COMPLETION);
+        CHECK(!memcmp(change.device, pads[i], 32) && change.new_id == i+2 && !change.old_id);
+        CHECK(find(nullptr, pads[i], &seats[i]) == S_OK && seats[i]);
+        u64 id = 0;
+        bool guest = false;
+        CHECK(xuser<FnGetId>(9)(nullptr, seats[i], &id) == S_OK && id == i+2);
+        CHECK(xuser<Guest>(13)(nullptr, seats[i], &guest) == S_OK && guest);
+        CHECK(FAILED(xuser<FnGetId>(11)(nullptr, seats[i], &id)));
+        SaveOwner save;
+        CHECK(xuser_save_owner(seats[i], &save) == E_ACCESSDENIED);
+        XAsyncBlock op = {};
+        op.queue = queue;
+        CHECK(runtime_method<Reverse>(g_runtime_api_XUserDevice, 9)(nullptr, seats[i], &op) == S_OK);
+        run_port(queue, TASK_PORT_WORK);
+        u8 returned[32] = {};
+        CHECK(runtime_method<Result>(g_runtime_api_XUserDevice, 10)(nullptr, &op, returned) == S_OK);
+        CHECK(!memcmp(returned, pads[i], 32));
+    }
+    void* user = nullptr;
+    xuser_gamepad_changed(pads[3], true);
+    CHECK(find(nullptr, pads[3], &user) == E_GAMEUSER_USER_NOT_FOUND);
+    XAsyncBlock requests[2] = {};
+    for (auto& op : requests) {
+        op.queue = queue;
+        CHECK(xuser<Add>(7)(nullptr, 2, &op) == S_OK);
+        run_port(queue, TASK_PORT_WORK);
+    }
+    for (int i = 0; i < 2; ++i)
+        CHECK(xuser<FnAddByIdResult>(8)(nullptr, &requests[i], &user) == S_OK && user == seats[i]);
+    xuser_gamepad_changed(pads[1], false);
+    xuser_gamepad_changed(pads[3], true);
+    run_port(queue, TASK_PORT_COMPLETION);
+    CHECK(change.old_id == 3 && !change.new_id && !memcmp(change.device, pads[1], 32));
+    run_port(queue, TASK_PORT_COMPLETION);
+    CHECK(!change.old_id && change.new_id == 3 && !memcmp(change.device, pads[3], 32));
+    CHECK(find(nullptr, pads[1], &user) == E_GAMEUSER_USER_NOT_FOUND);
+    CHECK(find(nullptr, pads[3], &user) == S_OK && user == seats[1]);
+    CHECK(runtime_method<Unsubscribe>(g_runtime_api_XUserDevice, 5)(nullptr, token, true));
+    for (auto& pad : pads)
+        xuser_gamepad_changed(pad, false);
+    g_local_play.players = 1;
+}
+
 // Separate process: exercise the actual launch transport and guest ABI without loading a title.
 // No account values, including the save key, are printed.
 static void CALLBACK track_signout(void* context, u64 id, u32 event) {
@@ -501,6 +564,8 @@ static void test_selector() {
 
 // Explicit integration fixture: needs the optional Windows Gaming Runtime, not a signed-in user.
 int test_network_fixture() {
+    if (!local_play_configure())
+        return 2;
     const auto& api = g_runtime_api_XNetworking;
     auto query = runtime_method<HRESULT(WINAPI*)(RuntimeSelf, u16*)>(api, 3);
     auto begin = runtime_method<HRESULT(WINAPI*)(RuntimeSelf, XAsyncBlock*)>(api, 4);
@@ -513,6 +578,7 @@ int test_network_fixture() {
     u16 port = 0, received = 0;
     CHECK(query(nullptr, nullptr) == E_INVALIDARG);
     CHECK(query(nullptr, &port) == S_OK && port != 0);
+    CHECK(!g_local_play.port || port == g_local_play.port);
     extern bool test_local_datagrams(u16 port);
     if (port)
         CHECK(test_local_datagrams(port));
@@ -570,6 +636,7 @@ void test_user() {
     test_user_events(queue);
     test_selection(queue);
     test_association(queue);
+    test_local_players(queue);
     test_find_user();
     test_add_by_id(queue);
     test_privileges(queue);

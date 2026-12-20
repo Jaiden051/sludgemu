@@ -20,6 +20,15 @@ describe("validateProfile", () => {
     expect(validateProfile(patched({ upscaler: "xess" as Profile["upscaler"] }))).not.toBeNull();
   });
 
+  it("validates local seats and the optional UDP preference", () => {
+    for (const lanPort of [0, 1024, 65535])
+      expect(validateProfile(patched({ lanPort, localPlayers: 4 }))).toBeNull();
+    for (const lanPort of [-1, 1, 1023, 65536, 3074.5])
+      expect(validateProfile(patched({ lanPort }))).not.toBeNull();
+    for (const localPlayers of [0, 1.5, 5])
+      expect(validateProfile(patched({ localPlayers }))).not.toBeNull();
+  });
+
   it("rejects unknown enums, bad ranges and control characters", () => {
     expect(validateProfile(patched({ model: "series-z" as Profile["model"] }))).not.toBeNull();
     expect(validateProfile(patched({ overlay: "yes" as Profile["overlay"] }))).not.toBeNull();

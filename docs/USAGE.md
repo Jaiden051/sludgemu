@@ -72,6 +72,12 @@ Saves are partitioned by XUID, with no migration of existing saves and no
 cloud sync. Sign-in does not imply online play; online compatibility is not
 claimed.
 
+In launcher **Settings** or a game's profile, set **Local players** and
+**Preferred LAN port**. Use the game's own LAN menu to host, discover and join.
+Use different preferred ports on one PC; a game with hard-coded ports may need
+separate hosts. Allow the game traffic on your trusted network. Local guests
+have distinct session-local IDs, not Xbox accounts or independent cloud saves.
+
 Offline here means no Xbox service session, not a network firewall. With the
 Windows GDK provider, games see the device's actual network connectivity even
 without Xbox sign-in. This lets games that support unauthenticated LAN play
@@ -131,6 +137,8 @@ Set these for the `sludgemu.exe` process (PowerShell: `$env:NAME = "value"`).
 | `SLUDGE_TRACE_SKIP=N` | With `--trace-exec`, skip the first `N` hits of each location before logging |
 | `SLUDGE_TRACE_DUMP=BYTES` | With `--trace-exec`, also dump that many bytes at readable pointer registers |
 | `SLUDGE_VA_HISTORY_DUMP=PATH` | Stream the virtual-address ownership history CSV to `PATH`; analyze it with `tools/correlate_va_history.py` |
+| `SLUDGE_LOCAL_PLAYERS=1..4` | Local players. At 1, keyboard and pad share input. At 2–4, keyboard controls player 1 and GameInput pads pair with local guest seats in connection order. Native Xbox sign-in retains its own user selection. |
+| `SLUDGE_LAN_PORT=0` or `1024..65535` | Preferred local UDP port (0: Windows choice). This does not redirect socket binds or change a game's discovery protocol. |
 | `SLUDGE_PAD_SCRIPT=SCRIPT` \| `@PATH` | Replay scripted virtual-gamepad input for deterministic testing (see below) |
 
 `SLUDGE_PAD_SCRIPT` tokens are `START_MS:BUTTON:HOLD_MS`, separated by

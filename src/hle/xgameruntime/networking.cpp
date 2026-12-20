@@ -3,6 +3,35 @@
 #include "hle/xgameruntime/async.h"
 #include "hle/xgameruntime/user.h"
 
+LocalPlay g_local_play;
+
+static bool read_number(const char* key, u32& value) {
+    char text[6];
+    SetLastError(ERROR_SUCCESS);
+    DWORD n = GetEnvironmentVariableA(key, text, sizeof(text));
+    if (!n)
+        return GetLastError() == ERROR_ENVVAR_NOT_FOUND;
+    if (n >= sizeof(text))
+        return false;
+    value = 0;
+    for (DWORD i = 0; i < n; ++i) {
+        if (text[i] < '0' || text[i] > '9')
+            return false;
+        value = value * 10 + (text[i] - '0');
+    }
+    return true;
+}
+
+bool local_play_configure() {
+    u32 players = 1, port = 0;
+    if (!read_number("SLUDGE_LOCAL_PLAYERS", players) || !players || players > 4 ||
+        !read_number("SLUDGE_LAN_PORT", port) || (port && port < 1024) || port > 65535)
+        return false;
+    // Native GDK sessions own user selection. Do not mix local guest handles with native users.
+    g_local_play = {g_account.native_session() ? 1u : players, (u16)port};
+    return true;
+}
+
 static INIT_ONCE network_once = INIT_ONCE_STATIC_INIT;
 static LocalNetwork network;
 static HRESULT network_status;
@@ -31,6 +60,10 @@ HRESULT local_network(const LocalNetwork** api) {
 static HRESULT preferred_port(u16* port) {
     if (!port)
         return E_INVALIDARG;
+    if (g_local_play.port) {
+        *port = g_local_play.port;
+        return S_OK;
+    }
     const LocalNetwork* api;
     HRESULT hr = local_network(&api);
     return FAILED(hr) ? hr : api->port(port);

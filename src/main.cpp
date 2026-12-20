@@ -387,6 +387,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         }
         LOG_I("xgr", "using the signed-in Windows Gaming Runtime account");
     }
+    if (!local_play_configure()) {
+        error_box(L"%s", L"Invalid local multiplayer settings: use 1-4 players and port 0 or 1024-65535.");
+        return 1;
+    }
     SetCurrentDirectoryW(title.dir);
     host_timer_init();
     crash_install(dump_path);

@@ -6,6 +6,7 @@
 #include "hle/input/gameinput.h"
 #include "hle/input/hid_pad.h"
 #include "hle/input/pad_script.h"
+#include "hle/xgameruntime/user.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -372,7 +373,7 @@ static GiGamepadState sample_live_gamepad_state() {
             s.left_trigger = 1.0f;
         if (key_down(VK_LCONTROL))
             s.right_trigger = 1.0f;
-        if (!gamepad_state_active(s))
+        if (g_local_play.players == 1 && !gamepad_state_active(s))
             s = hid_pad_state();
     }
 
@@ -408,7 +409,7 @@ static GiGamepadState sample_live_gamepad_state() {
 
     // Titles keep the gamepad they were first given: when no host pad was connected at startup that is
     // this one, so it follows a host pad connected since while the keyboard is idle.
-    if (g_host_gi && !gamepad_state_active(s)) {
+    if (g_local_play.players == 1 && g_host_gi && !gamepad_state_active(s)) {
         void* reading = nullptr;
         if (SUCCEEDED(g_host_gi->vtbl->GetCurrentReading(g_host_gi, GI_KIND_GAMEPAD, nullptr, &reading)) &&
             reading) {
@@ -1118,7 +1119,8 @@ static void init_gameinput_locked() {
     g_virtual_device_info.display_name = &k_virtual_gamepad_name;
 
     parse_pad_script();
-    hid_pad_start();
+    if (g_local_play.players == 1)
+        hid_pad_start();
 
     HMODULE host_mod = LoadLibraryExW(L"GameInput.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (host_mod) {
@@ -1142,12 +1144,32 @@ static void init_gameinput_locked() {
     }
 }
 
+static void CALLBACK pad_changed(u64, void*, void* device, u64, u32 current, u32) {
+    using GetInfo = const GiDeviceInfo*(WINAPI*)(void*);
+    auto get_info = (GetInfo)(*(void***)device)[3];
+    const GiDeviceInfo* info = get_info(device);
+    xuser_gamepad_changed(info->device_id, (current & GI_STATUS_CONNECTED) != 0);
+}
+
+static void watch_gamepads() {
+    // Process-lifetime host GameInput object. Enumerate already connected devices before returning.
+    u64 token;
+    HRESULT hr = g_host_gi->vtbl->RegisterDeviceCallback(g_host_gi, nullptr, GI_KIND_GAMEPAD,
+        GI_STATUS_CONNECTED, 2 /* GameInputBlockingEnumeration */, nullptr, pad_changed, &token);
+    if (FAILED(hr))
+        LOG_W("input", "GameInput association registration failed (0x%08lx)", (unsigned long)hr);
+}
+
 static HRESULT WINAPI hk_GameInputCreate(void** game_input) {
     if (!game_input)
         return E_POINTER;
     AcquireSRWLockExclusive(&g_gi_lock);
     init_gameinput_locked();
     ReleaseSRWLockExclusive(&g_gi_lock);
+    // Blocking enumeration may re-enter GameInputCreate through immediate XUser callbacks.
+    static volatile LONG watching;
+    if (g_local_play.players > 1 && g_host_gi && !InterlockedExchange(&watching, 1))
+        watch_gamepads();
     *game_input = &g_wrapper_gi;
     return S_OK;
 }

@@ -183,8 +183,30 @@ using UserHandle = AccountUser*;
 // Local handles share the immutable launch identity; they cannot become a different user.
 static UserHandle const profile_user = (UserHandle)&g_account;
 
+// Guest handles name seats, not devices. A controller can reconnect without retargeting a
+// handle or acquiring the primary user's Xbox identity. Only the device mapping is mutable.
+struct LocalSeat {
+    u8 device[32];
+    bool connected;
+    bool selected;
+};
+static LocalSeat g_seats[3];
+
+static UserHandle seat_handle(u32 index) {
+    return (UserHandle)&g_seats[index];
+}
+
+static u32 local_id_of(const void* user) {
+    if (user == profile_user)
+        return LOCAL_USER_LOCAL_ID;
+    for (u32 slot = 2; slot <= g_local_play.players; ++slot)
+        if (user == seat_handle(slot - 2))
+            return slot;
+    return 0;
+}
+
 bool xuser_is_local(const void* user) {
-    return g_account.native_session() ? g_account.native.valid((UserHandle)user) : user == profile_user;
+    return g_account.native_session() ? g_account.native.valid((UserHandle)user) : local_id_of(user) != 0;
 }
 
 HRESULT xuser_save_owner(const void* user, SaveOwner* owner) {
@@ -196,6 +218,8 @@ HRESULT xuser_save_owner(const void* user, SaveOwner* owner) {
         if (!id || id == LOCAL_USER_XUID)
             return E_ACCESSDENIED;
     } else {
+        if (local_id_of(user) > 1)
+            return E_ACCESSDENIED; // transient guests have no independent Xbox save provider
         if (user != profile_user && (user || g_account.kind != AccountKind::Offline))
             return E_INVALIDARG;
         if (g_account.state)
@@ -214,7 +238,7 @@ static HRESULT WINAPI XUserDuplicateHandle(RuntimeSelf, UserHandle user, UserHan
         return E_INVALIDARG;
     if (g_account.native_session())
         return g_account.native.duplicate(user, duplicated);
-    if (user != profile_user)
+    if (!local_id_of(user))
         return E_INVALIDARG;
     *duplicated = user;
     return S_OK;
@@ -236,11 +260,12 @@ static HRESULT WINAPI XUserGetMaxUsers(RuntimeSelf, u32* max_users) {
         return E_INVALIDARG;
     if (g_account.native_session())
         return g_account.native.max_users(max_users);
-    *max_users = 1;
+    *max_users = g_local_play.players;
     return S_OK;
 }
 
 static const char k_add_user_identity[] = "XUserAddAsync";
+static const char k_choose_guest[] = "Choose local guest";
 static const char k_add_by_id_identity[] = "XUserAddByIdWithUiAsync";
 
 static HRESULT CALLBACK add_user_provider(XAsyncOp op, const XAsyncProviderData* data) {
@@ -253,7 +278,23 @@ static HRESULT CALLBACK add_user_provider(XAsyncOp op, const XAsyncProviderData*
         XAsyncComplete(nullptr, data->async, S_OK, sizeof(UserHandle));
         return S_OK;
     case XASYNC_OP_GET_RESULT:
-        *(UserHandle*)data->buffer = profile_user;
+        if (data->context == k_choose_guest) {
+            // Commit selection only when the caller consumes a successful result. Concurrent
+            // requests cannot claim the same available controller and cancellation loses no seat.
+            UserHandle chosen = profile_user;
+            AcquireSRWLockExclusive(&g_change_lock);
+            for (u32 i = 0; i + 1 < g_local_play.players; ++i) {
+                if (g_seats[i].connected && !g_seats[i].selected) {
+                    chosen = seat_handle(i);
+                    g_seats[i].selected = true;
+                    break;
+                }
+            }
+            ReleaseSRWLockExclusive(&g_change_lock);
+            *(UserHandle*)data->buffer = chosen;
+        } else {
+            *(UserHandle*)data->buffer = (UserHandle)data->context;
+        }
         return S_OK;
     default:
         return S_OK;
@@ -266,8 +307,9 @@ static HRESULT WINAPI XUserAddAsync(RuntimeSelf, u32 options, XAsyncBlock* async
         return E_INVALIDARG;
     if (g_account.native_session())
         return async_begin_account(async, k_add_user_identity, {AccountCall::Add, options});
-    return XAsyncBegin(nullptr, async, profile_user, k_add_user_identity, k_add_user_identity,
-                       add_user_provider);
+    bool choose = (options & guests) && !(options & default_ui) && g_local_play.players > 1;
+    return XAsyncBegin(nullptr, async, choose ? (void*)k_choose_guest : profile_user,
+                       k_add_user_identity, k_add_user_identity, add_user_provider);
 }
 
 static HRESULT added_user(XAsyncBlock* async, const void* identity, UserHandle* user) {
@@ -311,7 +353,7 @@ static HRESULT WINAPI XUserGetLocalId(RuntimeSelf, UserHandle user, UserLocalId*
         return E_INVALIDARG;
     if (g_account.native_session())
         return g_account.native.id(user, true, &id->value);
-    id->value = LOCAL_USER_LOCAL_ID;
+    id->value = local_id_of(user);
     return S_OK;
 }
 
@@ -321,9 +363,9 @@ static HRESULT WINAPI XUserFindUserByLocalId(RuntimeSelf, UserLocalId id, UserHa
     *user = nullptr;
     if (g_account.native_session())
         return g_account.native.find(id.value, true, user);
-    if (id.value != LOCAL_USER_LOCAL_ID || g_account.state)
+    if (!id.value || id.value > g_local_play.players || g_account.state)
         return E_GAMEUSER_USER_NOT_FOUND;
-    *user = profile_user;
+    *user = id.value == LOCAL_USER_LOCAL_ID ? profile_user : seat_handle((u32)id.value - 2);
     return S_OK;
 }
 
@@ -334,7 +376,7 @@ static HRESULT WINAPI XUserGetId(RuntimeSelf, UserHandle user, u64* id) {
         return g_account.native.id(user, false, id);
     if (g_account.state)
         return E_GAMEUSER_SIGNED_OUT;
-    if (!g_account.local_xuid)
+    if (user != profile_user || !g_account.local_xuid)
         return E_GAMEUSER_RESOLVE_USER_ISSUE_REQUIRED;
     *id = g_account.local_xuid;
     return S_OK;
@@ -357,7 +399,7 @@ static HRESULT WINAPI XUserGetIsGuest(RuntimeSelf, UserHandle user, bool* guest)
         return E_INVALIDARG;
     if (g_account.native_session())
         return g_account.native.guest(user, guest);
-    *guest = false;
+    *guest = user != profile_user;
     return S_OK;
 }
 
@@ -379,8 +421,10 @@ static HRESULT WINAPI XUserGetGamertag(RuntimeSelf, UserHandle user, u32 compone
         return g_account.native.gamertag(user, component, size, gamertag, used);
     if (g_account.state)
         return E_GAMEUSER_SIGNED_OUT;
-    const char* name = g_account.tags[component];
-    if (g_account.kind == AccountKind::Microsoft || (component != 2 && !*name))
+    static const char* const guest_names[] = {"Player 2", "Player 3", "Player 4"};
+    const char* name = user == profile_user ? g_account.tags[component]
+                       : component == 2 ? "" : guest_names[local_id_of(user) - 2];
+    if ((user == profile_user && g_account.kind == AccountKind::Microsoft) || (component != 2 && !*name))
         return E_GAMEUSER_RESOLVE_USER_ISSUE_REQUIRED;
     usize bytes = strlen(name) + 1;
     if (size < bytes)
@@ -396,7 +440,7 @@ static HRESULT WINAPI XUserGetAgeGroup(RuntimeSelf, UserHandle user, u32* group)
         return E_INVALIDARG;
     if (g_account.native_session())
         return g_account.native.age(user, group);
-    *group = g_account.kind == AccountKind::Offline ? USER_AGE_ADULT : 0; // Unknown, not inferred from consent.
+    *group = user == profile_user && g_account.kind == AccountKind::Offline ? USER_AGE_ADULT : 0;
     return S_OK;
 }
 
@@ -514,7 +558,7 @@ static HRESULT WINAPI XUserGetGamerPictureAsync(RuntimeSelf, UserHandle user, u3
         return E_INVALIDARG;
     if (!g_account.native_session()) {
         ProfileImage& picture = g_account.pictures[size];
-        if (!picture.size)
+        if (user != profile_user || !picture.size)
             return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
         return XAsyncBegin(nullptr, async, &picture, (void*)&XUserGetGamerPictureAsync,
                            "XUserGetGamerPictureAsync", profile_picture);
@@ -617,7 +661,10 @@ struct ChangeDelivery {
     u32 event;
     SignOutHold* hold;
     u64 old_id;
-    NetworkHint hint;
+    union {
+        NetworkHint hint;
+        u8 device_id[32];
+    };
 };
 static CONDITION_VARIABLE g_change_idle = CONDITION_VARIABLE_INIT;
 static Subscription* g_changes;
@@ -662,7 +709,7 @@ static void CALLBACK deliver_change(void* context, bool canceled) {
             network(sub->context, &delivery.hint);
         } else if (device) {
             DeviceAssociation change = {{}, {delivery.old_id}, {delivery.local_id}};
-            memcpy(change.device_id, gameinput_virtual_gamepad_id(), sizeof(change.device_id));
+            memcpy(change.device_id, delivery.device_id, sizeof(change.device_id));
             device(sub->context, &change);
         } else {
             callback(sub->context, {delivery.local_id}, delivery.event);
@@ -686,6 +733,8 @@ static ChangeDelivery* snapshot_change(Subscription* sub, ChangeDelivery* next, 
     if (!p)
         FATAL("out of memory dispatching a user change");
     *p = {next, task_queue_acquire(sub->queue), sub->token, id, event, nullptr, old};
+    if (sub->device)
+        memcpy(p->device_id, gameinput_virtual_gamepad_id(), sizeof(p->device_id));
     return p;
 }
 
@@ -734,11 +783,61 @@ static void associate_pad(u64 local_id, u64 removing) {
     submit_changes(pending);
 }
 
+static ChangeDelivery* seat_event(Subscription* sub, ChangeDelivery* next, u32 slot, bool connected) {
+    auto* p = snapshot_change(sub, next, connected ? slot : 0, 0, connected ? 0 : slot);
+    memcpy(p->device_id, g_seats[slot - 2].device, sizeof(p->device_id));
+    return p;
+}
+
+void xuser_gamepad_changed(const u8* device_id, bool connected) {
+    if (g_local_play.players == 1 || !memcmp(device_id, gameinput_virtual_gamepad_id(), 32))
+        return;
+    ChangeDelivery* pending = nullptr;
+    AcquireSRWLockExclusive(&g_change_lock);
+    u32 available = 0, slot = 0;
+    for (u32 n = 2; n <= g_local_play.players; ++n) {
+        const auto& seat = g_seats[n - 2];
+        if (!seat.connected && !available)
+            available = n;
+        if (!memcmp(seat.device, device_id, 32)) {
+            slot = n;
+            break;
+        }
+    }
+    if (!slot && connected)
+        slot = available;
+    if (slot && g_seats[slot - 2].connected != connected && !g_account.state) {
+        auto& seat = g_seats[slot - 2];
+        memcpy(seat.device, device_id, 32);
+        seat.connected = connected;
+        seat.selected = false;
+        for (Subscription* sub = g_changes; sub; sub = sub->next)
+            if (sub->device)
+                pending = seat_event(sub, pending, slot, connected);
+    }
+    ReleaseSRWLockExclusive(&g_change_lock);
+    submit_changes(pending);
+}
+
 void xuser_notify_change(u64 local_id, u32 event) {
     constexpr u32 signed_out = 2;
-    if (event == signed_out && local_id)
-        associate_pad(0, local_id);
     ChangeDelivery* pending = nullptr;
+    if (event == signed_out && local_id) {
+        associate_pad(0, local_id);
+        if (local_id == LOCAL_USER_LOCAL_ID && g_local_play.players > 1) {
+            AcquireSRWLockExclusive(&g_change_lock);
+            for (u32 n = 2; n <= g_local_play.players; ++n) {
+                auto& seat = g_seats[n - 2];
+                if (seat.connected) {
+                    seat.connected = false;
+                    for (auto* sub = g_changes; sub; sub = sub->next)
+                        if (sub->device)
+                            pending = seat_event(sub, pending, n, false);
+                }
+            }
+            ReleaseSRWLockExclusive(&g_change_lock);
+        }
+    }
     AcquireSRWLockShared(&g_change_lock);
     for (Subscription* sub = g_changes; sub; sub = sub->next)
         if (sub->callback)
@@ -765,7 +864,14 @@ static HRESULT register_change(TaskQueue* queue, void* context, ChangeCallback* 
     *sub = {g_changes, ++g_next_change, target, context, callback, device, nullptr, network, port, kind, 0};
     g_changes = sub;
     token->value = sub->token;
-    ChangeDelivery* replay = device && g_pad_user ? snapshot_change(sub, nullptr, g_pad_user, 0, 0) : nullptr;
+    ChangeDelivery* replay = nullptr;
+    if (device) {
+        for (u32 n = g_local_play.players; n > 1; --n)
+            if (g_seats[n - 2].connected)
+                replay = seat_event(sub, replay, n, true);
+        if (g_pad_user)
+            replay = snapshot_change(sub, replay, g_pad_user, 0, 0);
+    }
     ReleaseSRWLockExclusive(&g_change_lock);
     submit_changes(replay);
     return S_OK;
@@ -859,6 +965,10 @@ static HRESULT watch_changes(TaskQueue* queue, void* context, NetworkChanged* ca
     if (FAILED(hr))
         return hr;
     *token = id.value;
+    if (port && g_local_play.port) {
+        port_changed((void*)id.value, g_local_play.port);
+        return S_OK;
+    }
     u64 native = 0;
     const LocalNetwork* api;
     hr = local_network(&api);
@@ -900,10 +1010,11 @@ static HRESULT WINAPI XUserFindForDevice(RuntimeSelf self, const u8* device_id, 
     if (!device_id || !user)
         return E_INVALIDARG;
     *user = nullptr;
-    if (memcmp(device_id, gameinput_virtual_gamepad_id(), 32))
-        return E_GAMEUSER_USER_NOT_FOUND;
     AcquireSRWLockShared(&g_change_lock);
-    u64 id = g_pad_user;
+    u64 id = !memcmp(device_id, gameinput_virtual_gamepad_id(), 32) ? g_pad_user : 0;
+    for (u32 n = 2; !id && n <= g_local_play.players; ++n)
+        if (g_seats[n - 2].connected && !memcmp(device_id, g_seats[n - 2].device, 32))
+            id = n;
     ReleaseSRWLockShared(&g_change_lock);
     return id ? XUserFindUserByLocalId(self, {id}, user) : E_GAMEUSER_USER_NOT_FOUND;
 }
@@ -923,6 +1034,15 @@ static HRESULT CALLBACK find_controller_provider(XAsyncOp op, const XAsyncProvid
         XAsyncComplete(nullptr, data->async, S_OK, 32);
         return S_OK;
     case XASYNC_OP_GET_RESULT:
+        if (!g_account.native_session() && (u64)data->context > 1) {
+            AcquireSRWLockShared(&g_change_lock);
+            const auto& seat = g_seats[(u64)data->context - 2];
+            bool found = seat.connected;
+            if (found)
+                memcpy(data->buffer, seat.device, 32);
+            ReleaseSRWLockShared(&g_change_lock);
+            return found ? S_OK : HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED);
+        }
         associate_pad((u64)data->context);
         memcpy(data->buffer, gameinput_virtual_gamepad_id(), 32);
         return S_OK;

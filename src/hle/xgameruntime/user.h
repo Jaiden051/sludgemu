@@ -24,6 +24,14 @@ extern AccountProvider g_account;
 bool xuser_read_profile(HANDLE pipe);
 bool xuser_read_selector(HANDLE pipe, u64* selected);
 HRESULT xuser_sign_in(const wchar_t* exe_dir, const char* title_id, u64 selected = 0, SignInStage* failure = nullptr);
+// Immutable after startup. Player one owns the virtual keyboard controller.
+struct LocalPlay {
+    u32 players = 1;
+    u16 port = 0; // zero delegates to the host preference
+};
+extern LocalPlay g_local_play;
+bool local_play_configure();
+void xuser_gamepad_changed(const u8* device_id, bool connected);
 struct TaskQueue;
 constexpr NetworkHint offline_hint = {1, 0, 0, true}; // initialized, no connectivity, unknown cost
 HRESULT network_subscribe(TaskQueue* queue, void* context, NetworkChanged* callback, u64* token);

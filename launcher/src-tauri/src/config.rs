@@ -37,6 +37,8 @@ impl Default for Hotkeys {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Profile {
+    pub local_players: u8,
+    pub lan_port: u16,
     pub model: String,
     pub upscaler: String,
     pub log_level: String,
@@ -64,6 +66,8 @@ pub struct Profile {
 impl Default for Profile {
     fn default() -> Self {
         Profile {
+            local_players: 1,
+            lan_port: 0,
             model: "auto".to_string(),
             // No --upscaler argument: the native runtime prefers DLSS Quality
             // where the GPU supports it and falls back to FidelityFX.
@@ -107,6 +111,12 @@ fn has_control_except_tab(s: &str) -> bool {
 /// Mirrors validateProfile in src/lib/args.ts; enforced again at launch so a
 /// hand-edited config cannot smuggle values past the frontend checks.
 pub fn validate_profile(p: &Profile) -> Result<(), String> {
+    if !(1..=4).contains(&p.local_players) {
+        return Err("Choose one to four local players.".to_string());
+    }
+    if p.lan_port != 0 && p.lan_port < 1024 {
+        return Err("Preferred UDP port must be automatic or 1024–65535.".to_string());
+    }
     one_of(&p.model, &["auto", "series-x", "series-s"], "console model")?;
     one_of(&p.upscaler, &["auto", "fsr", "dlss"], "upscaler")?;
     one_of(

@@ -117,6 +117,12 @@ pub fn build_args(p: &Profile, title_path: &str) -> Vec<String> {
 /// through unchanged. There is deliberately no CLI flag for overlay.
 pub fn build_env(p: &Profile) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = Vec::new();
+    if p.local_players != 1 {
+        env.push(("SLUDGE_LOCAL_PLAYERS".to_string(), p.local_players.to_string()));
+    }
+    if p.lan_port != 0 {
+        env.push(("SLUDGE_LAN_PORT".to_string(), p.lan_port.to_string()));
+    }
     match p.overlay.as_str() {
         "on" => env.push(("SLUDGE_OVERLAY".to_string(), "1".to_string())),
         "off" => env.push(("SLUDGE_OVERLAY".to_string(), "0".to_string())),
@@ -260,6 +266,8 @@ pub fn launch_blocking(
         }
     };
     command.args(&args);
+    // Automatic means the GDK preference, not the invoking shell's port or seat overrides.
+    command.env_remove("SLUDGE_LAN_PORT").env_remove("SLUDGE_LOCAL_PLAYERS");
     for (key, value) in build_env(profile).into_iter().chain(build_hotkey_env(hotkeys)) {
         command.env(key, value);
     }
@@ -315,6 +323,23 @@ mod tests {
             build_args(&p, r"C:\games\pkg"),
             vec!["--upscaler=dlss".to_string(), r"C:\games\pkg".to_string()]
         );
+    }
+
+    #[test]
+    fn local_play_profile_round_trip() {
+        let mut p: Profile = serde_json::from_str(r#"{"model":"auto"}"#).unwrap();
+        assert_eq!((p.local_players, p.lan_port), (1, 0));
+        p.local_players = 4;
+        p.lan_port = 65535;
+        let restored: Profile = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert!(validate_profile(&restored).is_ok());
+        assert_eq!(build_env(&restored), vec![("SLUDGE_LOCAL_PLAYERS".into(), "4".into()),
+                                             ("SLUDGE_LAN_PORT".into(), "65535".into())]);
+        p.lan_port = 1023;
+        assert!(validate_profile(&p).is_err());
+        p.lan_port = 0;
+        p.local_players = 5;
+        assert!(validate_profile(&p).is_err());
     }
 
     #[test]

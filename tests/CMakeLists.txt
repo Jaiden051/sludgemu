@@ -153,6 +153,12 @@ target_link_libraries(sludgemu_tests PRIVATE sludge_options sludge_shader opus a
     hid cfgmgr32 ole32 runtimeobject xmllite shlwapi ws2_32)
 add_test(NAME memory COMMAND sludgemu_tests)
 
+# Small guest PE, not a host unit test. Start it through two SludgeMu instances.
+add_executable(sludgemu_lan_guest WIN32 EXCLUDE_FROM_ALL lan_guest.cpp)
+target_compile_options(sludgemu_lan_guest PRIVATE /GS-)
+target_link_options(sludgemu_lan_guest PRIVATE /ENTRY:lan_main)
+target_link_libraries(sludgemu_lan_guest PRIVATE ws2_32)
+
 # Integration tests: the production runtime's own sources (SLUDGE_RUNTIME_SOURCES, see
 # src/CMakeLists.txt) compiled into the test executable, with no test doubles, so what they exercise is
 # what the emulator runs. They need a D3D12 device (the Agility runtime, exported by gpu/agility.cpp)
