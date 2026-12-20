@@ -464,8 +464,8 @@ void mem_copy_mapped_2d(u8* dst, u64 dst_pitch, const void* src, u64 src_pitch, 
 // take zeros instead of touching it, which would back the frames of its whole slice.
 bool mem_any_pending(const void* addr, u64 size);
 
-// Called after page mappings change in [base, base + size) of a tracked range, or when the range is
-// released. Called without memory locks held, possibly from any thread; must be cheap. Listeners are
+// Called after GPU backing is installed, page mappings change in [base, base + size), or a tracked
+// range is released. Called without memory locks held, possibly from any thread; must be cheap. Listeners are
 // added once each, from one thread at a time.
 typedef void (*MemMappingListener)(const u8* base, u64 size);
 void mem_add_mapping_listener(MemMappingListener listener);

@@ -2769,6 +2769,11 @@ static void add_range(u8* base, u64 size, u32 flags, u32 protect, u64 xflags, Me
                           MEM_VA_COMMIT, flags);
     }
     ReleaseSRWLockExclusive(&g_mem.range_lock);
+    // A view can outlive a reservation. If a flush ran while the address was free,
+    // its pinned GPU pages still read as unmapped zeros. Publish the new backing
+    // before returning the address; placeholders get notified when mapped instead.
+    if ((flags & (MEM_RANGE_GPU | MEM_RANGE_PLACEHOLDER)) == MEM_RANGE_GPU)
+        notify_mapping_changed(base, size);
 }
 
 // --- GPU protection ------------------------------------------------------------------------------------

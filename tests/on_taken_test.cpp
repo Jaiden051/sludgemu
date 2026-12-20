@@ -1127,6 +1127,68 @@ static bool readback_fill(ID3D12Resource* readback, u64 offset, u64 bytes, u8 va
     return true;
 }
 
+// Keep the translated buffer and offset of a recorded copy across release and reuse.
+// Flushing in the gap leaves a pinned page mapped to zeros until the new backing is published.
+static void run_released_section_route(ID3D12Device* device, ID3D12CommandQueue* queue, u32 slot,
+                                       ID3D12CommandAllocator* allocator, ID3D12GraphicsCommandList* list) {
+    const u64 bytes = PAGE_BYTES;
+    MemAddressLimits limits = {};
+    mem_gpu_window(&limits.lowest, &limits.highest);
+    limits.alignment = MiB(8);
+    const u32 flags = MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS;
+    u8* first = (u8*)mem_alloc_virtual(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, limits,
+                                       flags, 0);
+    CHECK(first != nullptr);
+    if (!first)
+        return;
+    u8 pattern[PAGE_BYTES];
+    memset(pattern, 0x37, bytes);
+    memcpy(first, pattern, bytes);
+    GpuAddress route = {};
+    bool pinned = false;
+    bool routed = gpu_translate((u64)first, bytes, GPU_READ, &route, nullptr, false, false, true, &pinned);
+    CHECK(routed && pinned);
+    ID3D12Resource* readback = routed && pinned ? make_readback(device, bytes, 0xCC) : nullptr;
+    CHECK(readback != nullptr);
+    if (!readback) {
+        if (pinned)
+            gpu_page_tables_view_unpin((u64)first, bytes);
+        CHECK(mem_release(first));
+        return;
+    }
+    const GpuCopy copy = {readback, 0, route.buffer, route.offset, bytes};
+    auto read = [&]() {
+        gpu_page_tables_submit(queue);
+        CHECK(readback_fill(readback, 0, bytes, 0xCC));
+        run_copies(allocator, list, queue, slot, &copy, 1);
+    };
+    read();
+    CHECK(readback_equals(readback, pattern, bytes));
+
+    CHECK(mem_release(first));
+    read();
+    CHECK(readback_is_zero(readback, bytes));
+
+    MemAddressLimits exact = {};
+    exact.lowest = (u64)first;
+    exact.highest = (u64)first + bytes - 1;
+    exact.alignment = MiB(8);
+    u8* second = (u8*)mem_alloc_virtual(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, exact,
+                                        flags, 0);
+    CHECK(second == first);
+    if (second) {
+        memset(pattern, 0x82, bytes);
+        memcpy(second, pattern, bytes);
+        read();
+        CHECK(readback_equals(readback, pattern, bytes));
+    }
+    gpu_page_tables_view_unpin((u64)first, bytes);
+    if (second)
+        CHECK(mem_release(second));
+    gpu_page_tables_submit(queue);
+    readback->Release();
+}
+
 // Placeholder pages whose frames have no system memory are served as zeros through their unmapped
 // segment pages (no tile). A normal GPU_READ translation with a view pin takes that route, GPU work reads
 // zeros through it, and only the pages that gain memory or a tile are promoted - never their neighbours.
@@ -2406,6 +2468,7 @@ int main(int argc, char** argv) {
     run_mixed_read_runs(device, queue, slot, allocator, list);
     run_window_only_read_runs(device, queue, slot, allocator, list);
     run_frame_read_pack(device, queue, slot, allocator, list);
+    run_released_section_route(device, queue, slot, allocator, list);
 
     // The page tables' tiles are the only domain this test allocates, and the class's live/pending
     // split adds up to its used tiles.
