@@ -25,16 +25,9 @@ constexpr u32 k_list_entry_nop_x = 84;
 constexpr u32 k_list_entry_copy_texture_region_x = 85;
 constexpr u32 k_list_entry_copy_resource_x = 86;
 
-constexpr u32 k_list_legacy_sdk_version = 0x20004;
 constexpr u32 k_list_legacy_first_dropped = k_list_entry_insert_gpu_marker;
 constexpr u32 k_list_legacy_dropped = 2; // InsertGpuMarker, InsertTimingMarker
 constexpr u32 k_list_legacy_entry_count = k_list_entry_count - k_list_legacy_dropped;
-
-// Whether a title that reported `sdk_version` at device creation addresses the list table the older
-// headers describe.
-constexpr bool list_uses_legacy_table(u32 sdk_version) {
-    return sdk_version == k_list_legacy_sdk_version;
-}
 
 // The current table's index of the entry the legacy table has at `index`.
 constexpr u32 list_legacy_source_index(u32 index) {

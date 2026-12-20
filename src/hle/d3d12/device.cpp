@@ -12,6 +12,8 @@
 #include "gpu/gpu.h"
 #include "gpu/rt_structures.h"
 #include "hle/d3d12/barriers.h"
+#include "hle/d3d12/command_abi.h"
+#include "loader/loader.h"
 #include "hle/d3d12/console_iids.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
@@ -336,10 +338,25 @@ static void log_timeout_detection() {
           has_delay ? delay_text : "unset (2 s)");
 }
 
-static u32 g_device_sdk_version;
+static bool g_markerless;
 
-u32 console_device_sdk_version() {
-    return g_device_sdk_version;
+bool console_markerless_commands() {
+    return g_markerless;
+}
+
+static u32 title_gxdk_edition() {
+    const PeImage* image = g_loader.main_image();
+    if (!image)
+        return 0;
+    auto* nt = image->nt();
+    auto* sections = IMAGE_FIRST_SECTION(nt);
+    for (u16 i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        const auto& s = sections[i];
+        if (!memcmp(s.Name, ".xbld", 6) && (s.Characteristics & IMAGE_SCN_MEM_READ) &&
+            (u64)s.VirtualAddress + s.SizeOfRawData <= image->size)
+            return gxdk_edition(image->at_rva<char>(s.VirtualAddress), s.SizeOfRawData);
+    }
+    return 0;
 }
 
 HRESULT console_create_device(void* adapter, const ConsoleDeviceParams* params, REFIID iid, void** out) {
@@ -350,7 +367,9 @@ HRESULT console_create_device(void* adapter, const ConsoleDeviceParams* params, 
           params->graphics_queue_ring_bytes);
 
     if (!g_device) {
-        g_device_sdk_version = params->version;
+        u32 edition = title_gxdk_edition();
+        g_markerless = markerless_commands(params->version, edition);
+        LOG_I("d3d12", "GXDK edition %u: %s command tables", edition, g_markerless ? "markerless" : "current");
         ID3D12Device13* desktop = gpu_device();
         if (!desktop)
             return DXGI_ERROR_UNSUPPORTED;

@@ -11,6 +11,7 @@
 
 #include "hle/d3d12/d3d12_tables.h"
 #include "hle/d3d12/queue_abi.h"
+#include "hle/d3d12/command_abi.h"
 #include "test.h"
 
 // What a title sees at `index` of the legacy table.
@@ -69,10 +70,19 @@ static void test_queue_table_mapping() {
 }
 
 static void test_queue_table_selection() {
-    CHECK(queue_uses_legacy_table(0x20004));
-    CHECK(!queue_uses_legacy_table(0x20005));
-    CHECK(!queue_uses_legacy_table(0x1000A)); // the older hardware's version
-    CHECK(!queue_uses_legacy_table(0));
+    constexpr char early[] = "_xbld_edition_sdktype=GRDK,260405\0_xbld_edition_sdktype=GXDK,220300";
+    constexpr char current[] = "_xbld_edition_sdktype=GXDK,250402\0_xbld_edition_sdktype=GXDK,260405";
+    u32 old = gxdk_edition(early, sizeof(early));
+    u32 recent = gxdk_edition(current, sizeof(current));
+    CHECK(old == 220300 && recent == 260405);
+    CHECK(gxdk_edition(early, sizeof(early) - 2) == 0);
+    CHECK(gxdk_edition("_xbld_edition_sdktype=GXDK,22x300", 33) == 0);
+    CHECK(markerless_commands(0x20004, old));
+    CHECK(!markerless_commands(0x20004, recent));
+    CHECK(!markerless_commands(0x20004, 0));
+    CHECK(!markerless_commands(0x20005, old));
+    CHECK(!markerless_commands(0x1000A, old));
+    CHECK(!markerless_commands(0, old));
 }
 
 void test_queue_abi() {

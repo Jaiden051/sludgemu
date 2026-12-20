@@ -1563,7 +1563,7 @@ HRESULT console_create_command_queue(ConsoleDevice* device, const D3D12_COMMAND_
     if (FAILED(hr))
         return hr;
 
-    void* const* table = queue_uses_legacy_table(console_device_sdk_version()) ? g_queue_table_legacy
+    void* const* table = console_markerless_commands() ? g_queue_table_legacy
                                                                               : g_queue_table;
     ConsoleCommandQueue* queue =
         (ConsoleCommandQueue*)console_alloc(sizeof(ConsoleCommandQueue), &k_queue_class, table, desktop);

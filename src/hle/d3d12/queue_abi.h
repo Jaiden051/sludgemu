@@ -22,16 +22,9 @@ constexpr u32 k_queue_entry_wait = 17;
 constexpr u32 k_queue_entry_get_timestamp_frequency = 18;
 constexpr u32 k_queue_entry_get_clock_calibration = 19;
 
-constexpr u32 k_queue_legacy_sdk_version = 0x20004;
 constexpr u32 k_queue_legacy_first_dropped = k_queue_entry_insert_gpu_marker;
 constexpr u32 k_queue_legacy_dropped = 2; // InsertGpuMarker, InsertTimingMarker
 constexpr u32 k_queue_legacy_entry_count = k_queue_entry_count - k_queue_legacy_dropped;
-
-// Whether a title that reported `sdk_version` at device creation addresses the queue table the older
-// headers describe.
-constexpr bool queue_uses_legacy_table(u32 sdk_version) {
-    return sdk_version == k_queue_legacy_sdk_version;
-}
 
 // The current table's index of the entry the legacy table has at `index`.
 constexpr u32 queue_legacy_source_index(u32 index) {

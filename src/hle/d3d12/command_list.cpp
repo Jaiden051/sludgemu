@@ -2279,7 +2279,7 @@ HRESULT console_create_closed_command_list(ConsoleDevice* device, D3D12_COMMAND_
         return E_NOTIMPL;
     }
     // No segment until the first Reset brings an allocator to record on.
-    void* const* table = list_uses_legacy_table(console_device_sdk_version()) ? g_list_table_legacy : g_list_table;
+    void* const* table = console_markerless_commands() ? g_list_table_legacy : g_list_table;
     ConsoleCommandList* list =
         (ConsoleCommandList*)console_alloc(sizeof(ConsoleCommandList), &k_list_class, table, nullptr);
     list->type = type;
@@ -2299,7 +2299,7 @@ HRESULT console_create_command_list(ConsoleDevice* device, const ConsoleCommandL
         return E_NOTIMPL;
     }
     // The segments own the desktop lists, so the object itself has no desktop counterpart.
-    void* const* table = list_uses_legacy_table(console_device_sdk_version()) ? g_list_table_legacy : g_list_table;
+    void* const* table = console_markerless_commands() ? g_list_table_legacy : g_list_table;
     ConsoleCommandList* list =
         (ConsoleCommandList*)console_alloc(sizeof(ConsoleCommandList), &k_list_class, table, nullptr);
     list->type = desc->type;

@@ -68,15 +68,7 @@ static void test_list_table_mapping() {
     CHECK(legacy[147] == modern[149]); // the last entry
 }
 
-static void test_list_table_selection() {
-    CHECK(list_uses_legacy_table(0x20004));
-    CHECK(!list_uses_legacy_table(0x20005));
-    CHECK(!list_uses_legacy_table(0x1000A)); // the older hardware's version
-    CHECK(!list_uses_legacy_table(0));
-}
-
 void test_command_list_abi() {
     test_list_table_names();
     test_list_table_mapping();
-    test_list_table_selection();
 }
