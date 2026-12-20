@@ -1531,6 +1531,19 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
         }
         return;
     }
+    case OP_S_BITSET0_B32:
+    case OP_S_BITSET1_B32: {
+        // These update the destination in place. Editing the buffer stride
+        // (bits 16..29 of word 1) leaves the root address unchanged.
+        Tag old = tag_of(s, in.dst[0]);
+        if (tag_kind(old) == TAG_ROOT_HI && constant_of(s, in.src[0], 0, &value) &&
+            (value & 31) >= 16 && (value & 31) < 30) {
+            set_tag(s, in.dst[0], 0, old);
+            set_descriptor(s, in.dst[0], 0, NO_DESCRIPTOR);
+            return;
+        }
+        break;
+    }
     case OP_S_ADD_U32:
     case OP_S_ADD_I32:
     case OP_S_OR_B32:

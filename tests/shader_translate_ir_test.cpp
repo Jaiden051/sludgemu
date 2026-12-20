@@ -636,6 +636,27 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
     CHECK(count(dump, "rawBufferLoad") == 1 && count(dump, "i8 15, i32 4") == 1);
     CHECK(count(dump, "br i1") == 0);
 
+    // Updating the stride in a root CBV must still read the bound buffer, not
+    // look up the synthetic descriptor words as a GPU virtual address.
+    ShaderInfo cbv = wave32;
+    cbv.user_sgprs = 8;
+    cbv.parameter_count = 2;
+    cbv.parameters[1] = {USER_DATA_ROOT_CBV, 4, 2, 1};
+    const u32 stride_ops[] = {0xbe851d94u, 0xbe851b94u};
+    for (u32 bitset : stride_ops) {
+        const u32 code[] = {
+            bitset,                 // s_bitset{1,0}_b32 s5, 20
+            0xf4200202, 0xfa000000, // s_buffer_load_dword s8, s[4:7], null
+            0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+            0x7e080208,             // v_mov_b32_e32 v4, s8
+            0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+            STORE_V4, END,
+        };
+        CHECK(translate_with(ir, code, sizeof(code), cbv, false, &desc, &out, &dump));
+        CHECK(count(dump, "rawBufferLoad") == 1 && count(dump, "rawBufferStore") == 1);
+        CHECK(count(dump, "createHandleFromHeap") == 0);
+    }
+
     // Sampling goes through a float view; the load and the store through a float view or a uint one, as the
     // slot's holds float or integer values: a uniform branch on the shadow's element type (read once).
     CHECK(translate_with(ir, k_images, sizeof(k_images), wave32, false, &desc, &out, &dump));
