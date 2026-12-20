@@ -25,113 +25,74 @@ static void test_syncs() {
     CHECK(console_flush_needs_barrier(0x00200000));               // idle
 }
 
-static void test_barrier_sync_access() {
-    const D3D12_BARRIER_SYNC all = D3D12_BARRIER_SYNC_ALL;
-    const D3D12_BARRIER_SYNC shading = D3D12_BARRIER_SYNC_ALL_SHADING;
+static void test_barrier_texture_state_sync() {
+    const D3D12_COMMAND_LIST_TYPE direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
     const D3D12_BARRIER_SYNC copy = D3D12_BARRIER_SYNC_COPY;
-    const D3D12_BARRIER_ACCESS texture_read =
-        (D3D12_BARRIER_ACCESS)(D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_COPY_SOURCE);
 
-    // The pairing desktop refused for an index buffer state narrowed onto a texture: INDEX_INPUT names a
-    // stage that can't use a shader resource, so it goes and the stages that do use it stay.
-    CHECK(console_barrier_sync_access(D3D12_BARRIER_SYNC_INDEX_INPUT, texture_read) == (shading | copy));
-    // ... and the same access with a sync that already agrees is left alone.
-    CHECK(console_barrier_sync_access((D3D12_BARRIER_SYNC)(shading | copy), texture_read) == (shading | copy));
-    // NONE waits for nothing, ALL waits for everything: both are valid next to any access.
-    CHECK(console_barrier_sync_access(D3D12_BARRIER_SYNC_NONE, texture_read) == D3D12_BARRIER_SYNC_NONE);
-    CHECK(console_barrier_sync_access(all, texture_read) == all);
+    // The demonstrated failure: a texture transition whose state named the index buffer bit derived
+    // INDEX_INPUT, which no texture access can use, and desktop refused the whole command list. The
+    // buffer-only stage goes; the state's other stages stay.
+    const u32 read_state = D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                           D3D12_RESOURCE_STATE_COPY_SOURCE;
+    const D3D12_BARRIER_SYNC s = console_barrier_texture_state_sync(read_state, direct);
+    CHECK((s & D3D12_BARRIER_SYNC_INDEX_INPUT) == 0);
+    CHECK(s == (D3D12_BARRIER_SYNC)(D3D12_BARRIER_SYNC_PIXEL_SHADING | copy));
 
-    // Resource-specific: index buffer access keeps INDEX_INPUT, so a buffer is not over-clamped.
-    CHECK(console_barrier_sync_access(D3D12_BARRIER_SYNC_INDEX_INPUT, D3D12_BARRIER_ACCESS_INDEX_BUFFER) ==
-          D3D12_BARRIER_SYNC_INDEX_INPUT);
-    CHECK(console_barrier_sync_access(
-              (D3D12_BARRIER_SYNC)(D3D12_BARRIER_SYNC_DRAW | D3D12_BARRIER_SYNC_INDEX_INPUT),
-              (D3D12_BARRIER_ACCESS)(D3D12_BARRIER_ACCESS_VERTEX_BUFFER | D3D12_BARRIER_ACCESS_INDEX_BUFFER)) ==
-          (D3D12_BARRIER_SYNC_DRAW | D3D12_BARRIER_SYNC_INDEX_INPUT));
-    // A stage the access can't be used in goes; a stage that can stays.
-    CHECK(console_barrier_sync_access(
-              (D3D12_BARRIER_SYNC)(D3D12_BARRIER_SYNC_INDEX_INPUT | D3D12_BARRIER_SYNC_PIXEL_SHADING),
-              D3D12_BARRIER_ACCESS_SHADER_RESOURCE) == D3D12_BARRIER_SYNC_PIXEL_SHADING);
-    CHECK(console_barrier_sync_access(
-              (D3D12_BARRIER_SYNC)(D3D12_BARRIER_SYNC_DRAW | D3D12_BARRIER_SYNC_PIXEL_SHADING),
-              D3D12_BARRIER_ACCESS_SHADER_RESOURCE) == D3D12_BARRIER_SYNC_PIXEL_SHADING);
+    // The buffer counterpart keeps INDEX_INPUT: it is still a valid wait for a buffer transition.
+    CHECK(console_barrier_state_sync(D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                                     direct) ==
+          (D3D12_BARRIER_SYNC)(D3D12_BARRIER_SYNC_INDEX_INPUT | D3D12_BARRIER_SYNC_PIXEL_SHADING));
 
-    // Per-access pairings the layout scopes already use stay exactly as they are.
-    CHECK(console_barrier_sync_access(shading, D3D12_BARRIER_ACCESS_SHADER_RESOURCE) == shading);
-    CHECK(console_barrier_sync_access(copy, D3D12_BARRIER_ACCESS_COPY_SOURCE) == copy);
-    CHECK(console_barrier_sync_access(D3D12_BARRIER_SYNC_RENDER_TARGET,
-                                      D3D12_BARRIER_ACCESS_RENDER_TARGET) ==
-          D3D12_BARRIER_SYNC_RENDER_TARGET);
-    CHECK(console_barrier_sync_access(D3D12_BARRIER_SYNC_DEPTH_STENCIL,
-                                      D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE) ==
-          D3D12_BARRIER_SYNC_DEPTH_STENCIL);
-    CHECK(console_barrier_sync_access(D3D12_BARRIER_SYNC_RESOLVE,
-                                      D3D12_BARRIER_ACCESS_RESOLVE_DEST) == D3D12_BARRIER_SYNC_RESOLVE);
-    CHECK(console_barrier_sync_access(
-              (D3D12_BARRIER_SYNC)(shading | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW),
-              D3D12_BARRIER_ACCESS_UNORDERED_ACCESS) ==
-          (shading | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW));
-    CHECK(console_barrier_sync_access(D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
-                                      D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT) ==
-          D3D12_BARRIER_SYNC_EXECUTE_INDIRECT);
-    CHECK(console_barrier_sync_access(D3D12_BARRIER_SYNC_PIXEL_SHADING,
-                                      D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE) ==
-          D3D12_BARRIER_SYNC_PIXEL_SHADING);
+    // Indirect arguments are buffer-only too: EXECUTE_INDIRECT goes, the shading stage stays.
+    const D3D12_BARRIER_SYNC ind = console_barrier_texture_state_sync(
+        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, direct);
+    CHECK((ind & D3D12_BARRIER_SYNC_EXECUTE_INDIRECT) == 0);
+    CHECK(ind == D3D12_BARRIER_SYNC_NON_PIXEL_SHADING);
 
-    // COMMON and NO_ACCESS take any sync.
-    CHECK(console_barrier_sync_access(D3D12_BARRIER_SYNC_INDEX_INPUT, D3D12_BARRIER_ACCESS_COMMON) ==
-          D3D12_BARRIER_SYNC_INDEX_INPUT);
-    CHECK(console_barrier_sync_access(D3D12_BARRIER_SYNC_INDEX_INPUT, D3D12_BARRIER_ACCESS_NO_ACCESS) ==
-          D3D12_BARRIER_SYNC_INDEX_INPUT);
-
-    // Every console state, narrowed onto a texture, yields a pairing desktop accepts: no sync bit is one
-    // that can't use the access. This is the invariant the failing barrier broke.
-    const u32 states[] = {D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
-                          D3D12_RESOURCE_STATE_INDEX_BUFFER,
-                          D3D12_RESOURCE_STATE_RENDER_TARGET,
-                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                          D3D12_RESOURCE_STATE_DEPTH_WRITE,
-                          D3D12_RESOURCE_STATE_DEPTH_READ,
-                          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                          D3D12_RESOURCE_STATE_STREAM_OUT,
-                          D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-                          D3D12_RESOURCE_STATE_COPY_DEST,
-                          D3D12_RESOURCE_STATE_COPY_SOURCE,
-                          D3D12_RESOURCE_STATE_RESOLVE_DEST,
-                          D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
-                          D3D12_RESOURCE_STATE_GENERIC_READ,
-                          D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-                          D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE};
-    const D3D12_BARRIER_ACCESS texture_accesses[] = {
-        D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-        D3D12_BARRIER_ACCESS_RENDER_TARGET,
-        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-        D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ,
-        D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
-        D3D12_BARRIER_ACCESS_COPY_DEST,
-        D3D12_BARRIER_ACCESS_COPY_SOURCE,
-        D3D12_BARRIER_ACCESS_RESOLVE_DEST,
-        D3D12_BARRIER_ACCESS_RESOLVE_SOURCE,
-        D3D12_BARRIER_ACCESS_SHADING_RATE_SOURCE,
-        texture_read};
-    for (u32 si = 0; si < ARRAY_COUNT(states); si++) {
-        const D3D12_BARRIER_SYNC sync =
-            console_barrier_state_sync(states[si], D3D12_COMMAND_LIST_TYPE_DIRECT);
-        for (u32 ai = 0; ai < ARRAY_COUNT(texture_accesses); ai++) {
-            const D3D12_BARRIER_SYNC out = console_barrier_sync_access(sync, texture_accesses[ai]);
-            // Idempotent: the flush clamps once, and clamping what it produced changes nothing.
-            CHECK(console_barrier_sync_access(out, texture_accesses[ai]) == out);
-            // Nothing waits for INDEX_INPUT over an access that has no index buffer in it.
-            CHECK((out & D3D12_BARRIER_SYNC_INDEX_INPUT) == 0);
-            // A barrier that waits for something still waits for something.
-            CHECK(out != D3D12_BARRIER_SYNC_NONE);
-        }
+    // Nothing else changes: states a texture legitimately names derive exactly what they always did,
+    // including GENERIC_READ, which carries both buffer-only bits and still keeps its read stages.
+    const u32 texture_states[] = {
+        D3D12_RESOURCE_STATE_GENERIC_READ,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+        D3D12_RESOURCE_STATE_STREAM_OUT,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+        D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
+        D3D12_RESOURCE_STATE_DEPTH_READ,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE};
+    for (u32 i = 0; i < ARRAY_COUNT(texture_states); i++) {
+        const u32 state = texture_states[i];
+        const u32 buffer_only = D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+        CHECK(console_barrier_texture_state_sync(state, direct) ==
+              console_barrier_state_sync(state & ~buffer_only, direct));
     }
-    // The buffer counterpart keeps the index input stage, so the clamp isn't dropping it everywhere.
-    CHECK(console_barrier_sync_access(console_barrier_state_sync(D3D12_RESOURCE_STATE_INDEX_BUFFER,
-                                                                D3D12_COMMAND_LIST_TYPE_DIRECT),
-                                      D3D12_BARRIER_ACCESS_INDEX_BUFFER) == D3D12_BARRIER_SYNC_INDEX_INPUT);
+    // GENERIC_READ keeps waiting for the shading stages and the copy that its read states name.
+    const D3D12_BARRIER_SYNC generic = console_barrier_texture_state_sync(D3D12_RESOURCE_STATE_GENERIC_READ, direct);
+    CHECK((generic & D3D12_BARRIER_SYNC_PIXEL_SHADING) != 0);
+    CHECK((generic & D3D12_BARRIER_SYNC_NON_PIXEL_SHADING) != 0);
+    CHECK((generic & copy) != 0);
+    // Compute lists keep their narrowed stage set.
+    CHECK(console_barrier_texture_state_sync(D3D12_RESOURCE_STATE_GENERIC_READ,
+                                             D3D12_COMMAND_LIST_TYPE_COMPUTE) ==
+          console_barrier_state_sync(D3D12_RESOURCE_STATE_GENERIC_READ & ~(D3D12_RESOURCE_STATE_INDEX_BUFFER |
+                                                                          D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+                                     D3D12_COMMAND_LIST_TYPE_COMPUTE));
+    // Copy lists still map to the copy stage alone.
+    CHECK(console_barrier_texture_state_sync(D3D12_RESOURCE_STATE_GENERIC_READ,
+                                             D3D12_COMMAND_LIST_TYPE_COPY) == D3D12_BARRIER_SYNC_COPY);
+
+    // A texture's state derivation never invents a split marker, and the split a title puts on its own
+    // barrier is not widened or dropped on the way to desktop.
+    CHECK((console_barrier_texture_state_sync(D3D12_RESOURCE_STATE_COPY_DEST, direct) &
+           D3D12_BARRIER_SYNC_SPLIT) == 0);
+    const D3D12_BARRIER_SYNC split =
+        (D3D12_BARRIER_SYNC)(D3D12_BARRIER_SYNC_SPLIT | D3D12_BARRIER_SYNC_COPY);
+    CHECK(console_barrier_sync(split, D3D12_BARRIER_ACCESS_COPY_SOURCE) == split);
 }
 
 static void test_clear_flags() {
@@ -477,7 +438,7 @@ static void test_ready_tail_pool() {
 void test_command_fixups() {
     test_syncs();
     test_barrier_scopes();
-    test_barrier_sync_access();
+    test_barrier_texture_state_sync();
     test_clear_flags();
     test_samplers();
     test_query_runs();

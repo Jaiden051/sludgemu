@@ -548,19 +548,6 @@ static void flush(BarrierBatch* b) {
                                          D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COMMON}
                   : D3D12_GLOBAL_BARRIER{uav_sync, uav_sync, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                                          D3D12_BARRIER_ACCESS_UNORDERED_ACCESS};
-    // The sync was derived from the console state, the access narrowed to what the resource type can
-    // do; desktop refuses a pairing the two don't share, so make the sync follow the access here, once,
-    // for every barrier the batches record.
-    for (u32 i = 0; i < b->buffer_count; i++) {
-        D3D12_BUFFER_BARRIER& o = b->buffers[i];
-        o.SyncBefore = console_barrier_sync_access(o.SyncBefore, o.AccessBefore);
-        o.SyncAfter = console_barrier_sync_access(o.SyncAfter, o.AccessAfter);
-    }
-    for (u32 i = 0; i < b->texture_count; i++) {
-        D3D12_TEXTURE_BARRIER& o = b->textures[i];
-        o.SyncBefore = console_barrier_sync_access(o.SyncBefore, o.AccessBefore);
-        o.SyncAfter = console_barrier_sync_access(o.SyncAfter, o.AccessAfter);
-    }
     D3D12_BARRIER_GROUP groups[3];
     u32 n = 0;
     if (b->buffer_count) {
@@ -666,8 +653,9 @@ static bool add_transition(BarrierBatch* b, const D3D12_RESOURCE_TRANSITION_BARR
     D3D12_BARRIER_LAYOUT before = console_layout_from_state(t.StateBefore);
     D3D12_BARRIER_LAYOUT after = console_layout_from_state(t.StateAfter);
     D3D12_TEXTURE_BARRIER o;
-    o.SyncBefore = console_barrier_state_sync(t.StateBefore, b->self->type);
-    o.SyncAfter = console_barrier_state_sync(t.StateAfter, b->self->type);
+    // A texture, not a buffer: the states only a buffer can be in don't belong in its sync.
+    o.SyncBefore = console_barrier_texture_state_sync(t.StateBefore, b->self->type);
+    o.SyncAfter = console_barrier_texture_state_sync(t.StateAfter, b->self->type);
     o.LayoutBefore = console_texture_layout(r, before);
     o.LayoutAfter = console_texture_layout(r, after);
     if (r->target)
@@ -769,18 +757,6 @@ struct EnhancedBarrierBatch {
 };
 
 static void flush_enhanced_batch(ConsoleCommandList* self, EnhancedBarrierBatch* eb) {
-    // The title's sync and its resource-narrowed access must name stages that agree, or desktop refuses
-    // the command list; make the sync follow the access before the groups point at these.
-    for (u32 i = 0; i < eb->bn; i++) {
-        D3D12_BUFFER_BARRIER& o = eb->buffers[i];
-        o.SyncBefore = console_barrier_sync_access(o.SyncBefore, o.AccessBefore);
-        o.SyncAfter = console_barrier_sync_access(o.SyncAfter, o.AccessAfter);
-    }
-    for (u32 i = 0; i < eb->tn; i++) {
-        D3D12_TEXTURE_BARRIER& o = eb->textures[i];
-        o.SyncBefore = console_barrier_sync_access(o.SyncBefore, o.AccessBefore);
-        o.SyncAfter = console_barrier_sync_access(o.SyncAfter, o.AccessAfter);
-    }
     D3D12_BARRIER_GROUP out_groups[3];
     u32 ng = 0;
     if (eb->gn) {
