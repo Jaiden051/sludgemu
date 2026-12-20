@@ -72,6 +72,8 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/core/memory.cpp
     ${PROJECT_SOURCE_DIR}/src/core/memory_tracking.cpp
     ${PROJECT_SOURCE_DIR}/src/core/title.cpp
+    ${PROJECT_SOURCE_DIR}/src/core/store_patch.cpp
+    ${PROJECT_SOURCE_DIR}/src/core/x86_length.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/console_layout.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/formats.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/image_formats.cpp
@@ -112,6 +114,10 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/async.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/task_queue.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/user.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/achievement_http.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/achievement_art.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/achievements.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/openxbl.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/networking.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/package.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/launcher_profile.cpp
@@ -150,7 +156,7 @@ target_sources(sludgemu_tests PRIVATE ${PROJECT_BINARY_DIR}/src/generated/shader
 add_dependencies(sludgemu_tests sludgemu) # generates shader_translator_hash.h for shader_programs.cpp
 add_dependencies(sludgemu_tests stage_tls_donors) # stages the donor copies the TLS test loads
 target_link_libraries(sludgemu_tests PRIVATE sludge_options sludge_shader opus addrlib agility dxc d3d12 dxgi synchronization
-    hid cfgmgr32 ole32 runtimeobject xmllite shlwapi ws2_32)
+    hid cfgmgr32 ole32 runtimeobject xmllite shlwapi ws2_32 nlohmann_json::nlohmann_json crypt32 windowscodecs)
 add_test(NAME memory COMMAND sludgemu_tests)
 
 # Small guest PE, not a host unit test. Start it through two SludgeMu instances.
@@ -158,6 +164,20 @@ add_executable(sludgemu_lan_guest WIN32 EXCLUDE_FROM_ALL lan_guest.cpp)
 target_compile_options(sludgemu_lan_guest PRIVATE /GS-)
 target_link_options(sludgemu_lan_guest PRIVATE /ENTRY:lan_main)
 target_link_libraries(sludgemu_lan_guest PRIVATE ws2_32)
+# x86-64 instruction decoder: hand-checked encodings, then a sweep over every unwind-table function of
+# this test executable and of sludgemu.exe (mapped as an image, nothing of it runs).
+add_executable(sludgemu_x86_length_test x86_length_test.cpp ${PROJECT_SOURCE_DIR}/src/core/x86_length.cpp)
+target_include_directories(sludgemu_x86_length_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(sludgemu_x86_length_test PRIVATE sludge_options)
+add_test(NAME x86_length COMMAND sludgemu_x86_length_test $<TARGET_FILE:sludgemu>)
+
+add_executable(sludgemu_achievements_test achievements_test.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/achievement_art.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/achievements.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/openxbl.cpp)
+target_include_directories(sludgemu_achievements_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(sludgemu_achievements_test PRIVATE sludge_options nlohmann_json::nlohmann_json crypt32 windowscodecs ole32)
+add_test(NAME achievements COMMAND sludgemu_achievements_test)
 
 # Integration tests: the production runtime's own sources (SLUDGE_RUNTIME_SOURCES, see
 # src/CMakeLists.txt) compiled into the test executable, with no test doubles, so what they exercise is

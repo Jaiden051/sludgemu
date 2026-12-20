@@ -22,6 +22,41 @@ export interface Artwork {
   dataBase64: string;
 }
 
+export interface AchievementItem {
+  id: string;
+  name: string;
+  description: string;
+  score: number;
+  progress: number;
+  unlocked: number;
+  rare: boolean;
+  rarity: number;
+  medal: "Platinum" | "Gold" | "Silver" | "Bronze" | "Unranked";
+  /** Sanitized JPEG/PNG data URL; omitted for secret or missing icons. */
+  icon?: string;
+}
+
+export interface AchievementList {
+  source: "manual" | "cache" | "offline" | "failed";
+  items: AchievementItem[];
+}
+
+export function getAchievements(id: string): Promise<AchievementList> {
+  return call("get_achievements", { id }) as Promise<AchievementList>;
+}
+
+export function getOpenXblStatus(): Promise<{ saved: boolean; xuid: string }> {
+  return call("get_openxbl_status") as Promise<{ saved: boolean; xuid: string }>;
+}
+
+export function saveOpenXbl(key: string, xuid: string): Promise<void> {
+  return call("save_openxbl", { key, xuid }) as Promise<void>;
+}
+
+export function removeOpenXbl(): Promise<void> {
+  return call("remove_openxbl") as Promise<void>;
+}
+
 export function getState(): Promise<LauncherState> {
   return call("get_state") as Promise<LauncherState>;
 }

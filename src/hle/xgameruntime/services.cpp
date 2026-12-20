@@ -5,6 +5,51 @@
 
 #include <string.h>
 
+#include <atomic>
+
+#include "hle/xgameruntime/achievements.h"
+#include "hle/xgameruntime/async.h"
+#include "hle/xgameruntime/user.h"
+
+static std::atomic<u32> g_notification_position;
+static std::atomic<bool> g_open_achievements;
+
+u32 achievements_position() {
+    return g_notification_position;
+}
+
+bool achievements_take_open() {
+    return g_open_achievements.load() && g_open_achievements.exchange(false);
+}
+
+static HRESULT WINAPI XGameUiSetNotificationPositionHint(RuntimeSelf, u32 position) {
+    if (position > 5)
+        return E_INVALIDARG;
+    g_notification_position = position;
+    return S_OK;
+}
+
+static HRESULT CALLBACK show_achievements(XAsyncOp op, const XAsyncProviderData* data) {
+    if (op == XASYNC_OP_BEGIN)
+        return XAsyncSchedule(nullptr, data->async, 0);
+    if (op == XASYNC_OP_DO_WORK) {
+        g_open_achievements = true;
+        XAsyncComplete(nullptr, data->async, S_OK, 0);
+    }
+    return S_OK;
+}
+
+static HRESULT WINAPI XGameUiShowAchievementsAsync(RuntimeSelf, XAsyncBlock* async, void* user, u32 title) {
+    if (!local_user_handle(user) || !title || title != achievements_title_id())
+        return E_INVALIDARG;
+    static const char identity[] = "XGameUiShowAchievementsAsync";
+    return XAsyncBegin(nullptr, async, nullptr, identity, identity, show_achievements);
+}
+
+static HRESULT WINAPI XGameUiShowAchievementsResult(RuntimeSelf, XAsyncBlock* async) {
+    return XAsyncGetStatus(nullptr, async, false);
+}
+
 // --- speech synthesis ----------------------------------------------------------------------------
 
 static void* const k_speech_synth_handle = (void*)(uintptr_t)0x53504348ull;
@@ -102,14 +147,14 @@ static const RuntimeMethod k_XGameUi_methods[] = {
     {6, "XGameUiShowSendGameInviteResult", nullptr},
     {7, "XGameUiShowPlayerProfileCardAsync", nullptr},
     {8, "XGameUiShowPlayerProfileCardResult", nullptr},
-    {9, "XGameUiShowAchievementsAsync", nullptr},
-    {10, "XGameUiShowAchievementsResult", nullptr},
+    {9, "XGameUiShowAchievementsAsync", (void*)&XGameUiShowAchievementsAsync},
+    {10, "XGameUiShowAchievementsResult", (void*)&XGameUiShowAchievementsResult},
     {11, "XGameUiShowPlayerPickerAsync", nullptr},
     {12, "XGameUiShowPlayerPickerResultCount", nullptr},
     {13, "XGameUiShowPlayerPickerResult", nullptr},
     {14, "XGameUiShowErrorDialogAsync", nullptr},
     {15, "XGameUiShowErrorDialogResult", nullptr},
-    {16, "XGameUiSetNotificationPositionHint", nullptr},
+    {16, "XGameUiSetNotificationPositionHint", (void*)&XGameUiSetNotificationPositionHint},
     {17, "XGameUiShowTextEntryAsync", nullptr},
     {18, "XGameUiShowTextEntryResultSize", nullptr},
     {19, "XGameUiShowTextEntryResult", nullptr},

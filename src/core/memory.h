@@ -490,6 +490,8 @@ enum MemWriteKind {
                        // without a write (the memory it watched may be written unseen from now on)
     MEM_DEVICE_WROTE_FRAMES, // a device finished writing page frames: `size` bytes from the frame with page
                              // number `base` (a frame span, see MemSpan), wherever they show
+    MEM_STORE_SERVED, // a store went around a watch that stays armed, to the host page at `base` (see
+                      // mem_serve_stores); sent after the store, to that client's listener only
 };
 #define MEM_WRITE_ALL_CLIENTS 0xFFFFFFFFu
 typedef void (*MemWriteListener)(u64 base, u64 size, MemWriteKind kind); // called without memory locks held
@@ -497,6 +499,23 @@ typedef void (*MemWriteListener)(u64 base, u64 size, MemWriteKind kind); // call
 // watches armed by that `client`; MEM_DEVICE_WROTE / MEM_DEVICE_WROTE_FRAMES are always delivered.
 void mem_add_write_listener(MemWriteListener listener, u32 client = MEM_WRITE_ALL_CLIENTS);
 void mem_remove_write_listener(MemWriteListener listener);
+// From now on stores of patched title code (core/store_patch) and of the copy routines below to pages
+// only `client`'s watches protect don't end the watches: the store goes to our own view of the memory and
+// is reported as MEM_STORE_SERVED. Other stores end the watches as always. Pages taken (mem_take_pages,
+// mem_watch_and_take_batch) never get such a store after the call returns, and every one before it was
+// reported by then.
+void mem_serve_stores(u32 client);
+u64 mem_stores_served();
+// The client took the MEM_STORE_SERVED reports sent so far and will read the memory after this call: a
+// page is reported once between two such calls however many stores reach it.
+void mem_served_reports_taken();
+// Whether a page of [addr, addr + size) may be write-watched: a hint read without locks, right often
+// enough to choose a path by (false for memory nobody watches).
+bool mem_write_watched_hint(const void* addr, u64 size);
+// memmove and memset into memory that may be write-watched: watched pages a served store may reach are
+// written through our own view and reported (MEM_STORE_SERVED); the rest is written as usual.
+void mem_copy_around_watches(void* dst, const void* src, u64 size);
+void mem_fill_around_watches(void* dst, u8 value, u64 size);
 // Snapshot only. A matching watch with pending page protection still needs the normal arm path.
 bool mem_write_watch_armed(const void* base, u64 size, u32 client = 0);
 void mem_watch_writes(const void* base, u64 size, u32 client = 0);
@@ -584,12 +603,17 @@ void mem_give_pages(const void* base, u64 size);
 // `watched_out[i]` tells whether `watch_client` already watched exactly that op's range when the batch
 // ran (watching ops only): one that watched it before and doesn't any more had its watch ended by a
 // write, whose report may not have arrived yet. Watches and takes happen under one lock, so no write
-// slips in between that answer and the pages being taken.
+// slips in between that answer and the pages being taken. An `unwatch` op (neither watching nor taking)
+// ends `watch_client`'s watch over exactly its range, unreported, as mem_unwatch_writes does, before any
+// watch of the batch is armed: a caller laying its watches out anew over the same pages ends the old ones
+// and arms the new ones with no moment between in which a write goes unseen. Its `watched_out` tells
+// whether the watch was still there to end (one gone was ended by a write, as above).
 struct MemWatchTakeOp {
     const void* base;
     u64 size;
     bool watch;
     bool take;
+    bool unwatch;
 };
 void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_client, bool* taken_out,
                               bool* watched_out = nullptr);

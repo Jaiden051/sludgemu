@@ -27,6 +27,7 @@ otherwise (override with `--model=`).
 | `--gpu-debug` | Enable the D3D12 debug layer and device removal reports (DRED) |
 | `--gpu-dred` | Enable device removal reports without the D3D12 debug layer |
 | `--gpu-serialize` | Wait for the GPU after every title submission (timing diagnostics) |
+| `--no-store-patches` | Leave title code that stores to GPU-visible memory unpatched. By default, store instructions that keep hitting write-watched pages are redirected at run time so they stop faulting; use this switch if a title misbehaves with it |
 | `--gpu-warp` | Run on the WARP software rasterizer instead of the GPU |
 | `--upscaler=fsr` \| `--upscaler=dlss` | Override the saved upscaler; default DLSS Quality where supported (see [DLSS](#dlss)) |
 | `--no-warm-pipelines` | Start the title without preparing recorded pipelines first (see [Shader preparation](#shader-preparation)) |

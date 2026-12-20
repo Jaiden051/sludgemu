@@ -2273,9 +2273,9 @@ static void emit_irred_header(IrTranslator& x, IrredPlan& plan, u32 h) {
 
 // --- flat programs -----------------------------------------------------------------------------------
 //
-// The driver compiler's analyses of control flow keep dense sets per block, which grow with the square of
-// the number of blocks: compute programs of 14,000 blocks take it to 10 GiB and more and minutes, while
-// those of under 4,000 take seconds and under 1 GiB. Programs past FLAT_MIN_BLOCKS are built flat: the
+// The driver compilers' analyses of control flow keep a dense set per block over every value of the
+// program, so their memory grows with blocks times values. Compute programs whose optimized IR has more
+// than BRANCHY_MAX_COST blocks times instructions are built again, flat (see shader_translate_ir): the
 // blocks one after another in reverse postorder, each run where `live` holds (control reached it in order)
 // or `pc` names it (a jump over the blocks in between). Only loop headers keep their own IR block, for the
 // back edges, which stay branches. Blocks that only compute and load are predicated: emitted in line, each
@@ -2283,9 +2283,14 @@ static void emit_irred_header(IrTranslator& x, IrredPlan& plan, u32 h) {
 // goes to reads them: the sets grow with the number of values too); the others go under a branch on it.
 // Few branches then remain for the driver, and a skip branch every FLAT_SKIP_INSTS instructions jumps over
 // runs no path can enter, so that waves step through the code their path takes rather than through all of
-// it.
+// it. Branches stay wherever the driver can afford them: a wave runs only the blocks its path takes, and
+// none of the selects, while a flat program runs every predicated block of each run its path enters.
 
-#define FLAT_MIN_BLOCKS 8192
+// Measured on one driver (peak memory of a pipeline creation): 2.4e9 took 1.4 GiB, 8.4e9 took 4.7 GiB and
+// the same program flat (14,000 blocks, 5.9e9) 2.9 GiB; another driver was reported at 2.3-2.5 GiB for
+// that flat program. The pipeline helpers are held to 3 GiB. The next largest programs seen are below
+// 0.3e9, ten times under the limit.
+#define BRANCHY_MAX_COST 4000000000ull
 // The skip branches' spacing: shorter runs mean more branches for the driver, longer ones more code each
 // wave steps through for nothing (200 kept the largest programs both quick to compile and to run).
 #define FLAT_SKIP_INSTS 200
@@ -2886,6 +2891,15 @@ static u32 count_insts(const IrModule* m) {
     return n;
 }
 
+// Blocks times instructions of the optimized module (blocks ir_optimize removed are empty): what the
+// driver's dense sets grow with (see BRANCHY_MAX_COST).
+static u64 driver_cost(const IrModule* m, u32 insts) {
+    u64 blocks = 0;
+    for (u32 b = 0; b < ir_block_count(m); b++)
+        blocks += ir_inst_count(m, b) != 0;
+    return blocks * insts;
+}
+
 static bool describe(IrTranslator& x) {
     const Translator& t = x.t;
     IrShaderDesc& d = *x.desc;
@@ -3039,7 +3053,8 @@ static bool build(IrTranslator& x) {
         ti_mesh_outputs(x);
     // Flat programs are compute programs (the only ones that get near the size) whose waves never break out
     // of capped loops (whose ways out the flat order doesn't have).
-    x.flat = !irred && t.info->stage == SHADER_COMPUTE && reached > FLAT_MIN_BLOCKS && !x.break_at_cap;
+    x.flat_possible = !irred && t.info->stage == SHADER_COMPUTE && !x.break_at_cap;
+    x.flat = x.flat_possible && x.flat_choice == IR_FLAT_ALWAYS;
     FlatBlock* flat = x.flat ? plan_flat(x, rpo, reached) : nullptr;
     if (x.flat && !flat) {
         irred_release(irred);
@@ -3199,7 +3214,8 @@ static bool build(IrTranslator& x) {
 
 static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info, const ShaderTarget& target,
                               IrModule* ir, IrShaderDesc* desc, TranslatedShader* out,
-                              const IrTranslateOptions& options, bool keep_exec_guards, bool* recheck) {
+                              const IrTranslateOptions& options, bool keep_exec_guards, bool* recheck,
+                              bool* too_big) {
     Text keep = out->hlsl;
     memset(out, 0, sizeof(*out));
     out->hlsl = keep;
@@ -3215,6 +3231,7 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     bool any_wave_size = info.stage == SHADER_VERTEX || info.stage == SHADER_PIXEL ||
                          (info.stage == SHADER_MESH && (target.wave_min != 32 || target.wave_max != 32));
     *recheck = false;
+    *too_big = false;
     IrTranslator* x = (IrTranslator*)calloc(1, sizeof(IrTranslator));
     if (!x) {
         snprintf(out->error, sizeof(out->error), "out of memory");
@@ -3228,6 +3245,7 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     x->wave_cache_block = IR_NO_BLOCK;
     x->lds = ~0u;
     x->stub_memory = options.stub_memory;
+    x->flat_choice = options.flat;
     x->stub_sink = ~0u;
     bool ok = translate_prepare(x->t, code, size, info, target, out, keep_exec_guards);
     if (ok)
@@ -3249,6 +3267,11 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     }
     if (ok) {
         desc->insts_final = count_insts(ir);
+        u64 limit = options.branchy_max_cost ? options.branchy_max_cost : BRANCHY_MAX_COST;
+        *too_big = x->flat_possible && !x->flat && x->flat_choice == IR_FLAT_BY_COST &&
+                   driver_cost(ir, desc->insts_final) > limit;
+    }
+    if (ok && !*too_big) {
         if (!describe(*x)) {
             if (!out->error[0])
                 snprintf(out->error, sizeof(out->error), "out of memory");
@@ -3287,10 +3310,21 @@ bool shader_translate_ir(const void* code, u32 size, const ShaderInfo& info, con
                  mesh_user_end(info));
         return false;
     }
-    bool recheck = false;
-    bool ok = translate_ir_once(code, size, info, target, ir, desc, out, o, false, &recheck);
-    // The lane analysis is only an optimization: where emission disagrees with it, do without.
-    if (recheck)
-        ok = translate_ir_once(code, size, info, target, ir, desc, out, o, true, &recheck);
-    return ok;
+    IrTranslateOptions choice = o;
+    bool keep_exec_guards = false, recheck = false, too_big = false, ok = false;
+    for (;;) {
+        ok = translate_ir_once(code, size, info, target, ir, desc, out, choice, keep_exec_guards, &recheck,
+                               &too_big);
+        // The lane analysis is only an optimization: where emission disagrees with it, do without.
+        if (recheck && !keep_exec_guards) {
+            keep_exec_guards = true;
+            continue;
+        }
+        // Too big for the driver with its branches: flat (see BRANCHY_MAX_COST).
+        if (ok && too_big) {
+            choice.flat = IR_FLAT_ALWAYS;
+            continue;
+        }
+        return ok;
+    }
 }

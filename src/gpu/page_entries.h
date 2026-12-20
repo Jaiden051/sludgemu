@@ -33,16 +33,20 @@
 // that views writing the page are served as it is (the title made it GPU read-only: they read it).
 // PARTIAL_WRITE marks a writable tile whose GPU write views cover only a subset of its 4 KiB host sub-pages,
 // so subsequent GPU writes check whether they widen the unit's write sub-page mask.
+// PARTIAL_READ marks a tile kept current only for the 4 KiB sub-pages bounded views of it reach (its unit's
+// reach, see page_tables.cpp): the rest of the tile is stale, so only a bounded access within the reach is
+// served as it is; anything else widens the reach first.
 // ROUTE_PIN marks pages an unbounded non-owned consumer baked a desktop address for (raw 64-bit GPU
 // pointers via gpu_page_tables_route, or allocator-less fallbacks): they have no explicit lifetime and
 // stay armed (EMPTY/STALE) across unmap/remap cycles. Pages reached only by descriptor views, command
 // allocator recordings, or buffer resources carry lifetime-scoped view_refs pins and clear to 0 once
 // unpinned.
-#define PT_ENTRY_PREFER_WINDOW 0x1FFFFFFCu
-#define PT_ENTRY_WINDOW        0x1FFFFFFDu
-#define PT_ENTRY_EMPTY         0x1FFFFFFEu
-#define PT_ENTRY_STALE         0x1FFFFFFFu
-#define PT_ENTRY_VALUE         0x1FFFFFFFu
+#define PT_ENTRY_PREFER_WINDOW 0x0FFFFFFCu
+#define PT_ENTRY_WINDOW        0x0FFFFFFDu
+#define PT_ENTRY_EMPTY         0x0FFFFFFEu
+#define PT_ENTRY_STALE         0x0FFFFFFFu
+#define PT_ENTRY_VALUE         0x0FFFFFFFu // tile + 1 (tiles are far fewer than 2^28) or one of the above
+#define PT_ENTRY_PARTIAL_READ  0x10000000u
 #define PT_ENTRY_ROUTE_PIN     0x20000000u
 #define PT_ENTRY_PARTIAL_WRITE 0x40000000u
 #define PT_ENTRY_WRITABLE      0x80000000u
@@ -86,6 +90,12 @@ inline bool pt_entry_mapped(u32 entry) {
 // The tile an entry maps, or PT_NO_TILE.
 inline u32 pt_entry_tile(u32 entry) {
     return pt_entry_mapped(entry) ? (entry & PT_ENTRY_VALUE) - 1 : PT_NO_TILE;
+}
+
+// Whether the address directory may publish the tile an entry maps: programs reach a page through the
+// directory at any offset, so a tile kept current only for part of the page (PARTIAL_READ) isn't.
+inline bool pt_entry_publishable(u32 entry) {
+    return pt_entry_mapped(entry) && !(entry & PT_ENTRY_PARTIAL_READ);
 }
 
 // Whether a route-pinned translation over this page needs no marking: the bit is set, or a window
@@ -148,8 +158,9 @@ struct PageRun {
 u32 page_diff(const u32* now, const u32* before, PageRun* runs);
 
 // Like page_diff, restricted to the 4 KiB host sub-pages whose bit is set in `mask_4k` (bit h = bytes
-// [h * 4096, (h + 1) * 4096)). Adjacent runs across contiguous selected sub-pages are coalesced.
-u32 page_diff_masked(const u32* now, const u32* before, u16 mask_4k, PageRun* runs);
+// [h * 4096, (h + 1) * 4096)). Adjacent runs across contiguous selected sub-pages are coalesced. Selected
+// sub-pages also set in `whole_4k` are runs whole, whatever `before` holds there (it doesn't know them).
+u32 page_diff_masked(const u32* now, const u32* before, u16 mask_4k, PageRun* runs, u16 whole_4k = 0);
 
 // Hierarchical 3-level view-pin counters per 4 GiB segment:
 //   l0: per 64 KiB page (PT_SEGMENT_PAGES = 65535 entries)
@@ -290,6 +301,85 @@ inline u16 pt_subpage_mask_4k(u64 page_va, u64 req_va, u64 req_size) {
     u32 h1 = (u32)((hi - 1) >> 12);
     u32 bits = h1 - h0 + 1;
     return bits >= 16 ? 0xFFFFu : (u16)(((1u << bits) - 1u) << h0);
+}
+
+// The next run of set bits of a 4 KiB sub-page mask at or after sub-page `*at`: its first sub-page and
+// length, with `*at` moved past it. False once no set bit is left. Iterates a mask's runs in order:
+//   for (u32 at = 0, start, count; pt_mask_next_run(mask, &at, &start, &count);) ...
+inline bool pt_mask_next_run(u16 mask, u32* at, u32* start, u32* count) {
+    u32 hp = *at;
+    while (hp < 16 && !(mask & (1u << hp)))
+        hp++;
+    if (hp >= 16) {
+        *at = 16;
+        return false;
+    }
+    *start = hp;
+    while (hp < 16 && (mask & (1u << hp)))
+        hp++;
+    *count = hp - *start;
+    *at = hp;
+    return true;
+}
+
+// The mask of `count` sub-pages from sub-page `start` (a run, as pt_mask_next_run gives it).
+inline u16 pt_mask_run_bits(u32 start, u32 count) {
+    return count >= 16 ? 0xFFFFu : (u16)(((1u << count) - 1u) << start);
+}
+
+// How many sub-pages a mask holds.
+inline u32 pt_mask_parts(u16 mask) {
+    u32 v = mask;
+    v = v - ((v >> 1) & 0x5555u);
+    v = (v & 0x3333u) + ((v >> 2) & 0x3333u);
+    v = (v + (v >> 4)) & 0x0F0Fu;
+    return (v + (v >> 8)) & 0x1Fu;
+}
+
+// Write watches laid out over a mask of sub-pages: a watch per run of the mask, cut where `splits` says so
+// (bit i, 1..15: a watch starts at sub-page i even where sub-page i - 1 is in the mask too). PT_WATCH_COARSE
+// cuts nowhere, a watch per run; PT_WATCH_FINE everywhere, a watch per sub-page. A unit found with
+// PT_FINE_MANY_PARTS sub-pages written at once is watched coarse, and one in PT_WATCH_RELEARN flushes that
+// find a joined layout written starts over from fine (see Watch layouts in gpu/page_tables.cpp).
+#define PT_FINE_MANY_PARTS 8
+#define PT_WATCH_RELEARN   32
+#define PT_WATCH_COARSE    ((u16)0)
+#define PT_WATCH_FINE      ((u16)0xFFFEu)
+
+// The next watch at or after sub-page `*at` as a run, as pt_mask_next_run.
+inline bool pt_watch_next(u16 layout, u16 splits, u32* at, u32* start, u32* count) {
+    if (!pt_mask_next_run(layout, at, start, count))
+        return false;
+    for (u32 i = *start + 1; i < *start + *count; i++) {
+        if (splits & (1u << i)) {
+            *count = i - *start;
+            *at = i;
+            break;
+        }
+    }
+    return true;
+}
+
+// Whether the run of `count` sub-pages from `start` is one watch of a layout (see pt_watch_next).
+inline bool pt_watch_in_layout(u16 layout, u16 splits, u32 start, u32 count) {
+    u16 bits = pt_mask_run_bits(start, count);
+    if ((layout & bits) != bits || (splits & bits & ~(1u << start)))
+        return false;
+    bool before = start > 0 && (layout & (1u << (start - 1))) && !(splits & (1u << start));
+    bool after = start + count < 16 && (layout & (1u << (start + count))) && !(splits & (1u << (start + count)));
+    return !before && !after;
+}
+
+// The splits a layout goes on with once a flush found `dirty` written (the sub-pages of the watches that
+// ended): sub-pages written together share a watch from then on, so the next such write costs one fault,
+// not one each. `relearn` starts over from fine instead, so a layout joined for a pattern of writes that
+// has passed doesn't keep sending sub-pages nothing wrote.
+inline u16 pt_watch_learn(u16 splits, u16 dirty, bool relearn) {
+    if (relearn)
+        return PT_WATCH_FINE;
+    if (pt_mask_parts(dirty) >= PT_FINE_MANY_PARTS)
+        return PT_WATCH_COARSE; // rewritten wholesale
+    return (u16)(splits & ~(dirty & (dirty << 1)));
 }
 
 // Stack-local per-pass pin batch for descriptor mirroring: defers and coalesces view_refs unpins,

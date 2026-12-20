@@ -277,6 +277,17 @@ static void note_read_only_store(IrTranslator& x, u32 reg, u32 site, bool whole_
     ir_set_block(x.m, join);
 }
 
+// A dword of the eager units' granules or blocks (in the miss record's buffer, from
+// SHADER_EAGER_GRANULES_OFFSET to SHADER_EAGER_SUMMARY_OFFSET). Only the host writes those: programs OR bits
+// into the summary and bits after them, so while a program runs they are as read-only as the directory, and
+// their reads are numbered across blocks and moved out of loops like its reads (ir_dxop_invariant). Offsets
+// stay in that part (the granule is bounded, the block below SHADER_EAGER_BLOCKS), so a read run where the
+// program did not run it is harmless.
+static IrVal eager_table_dword(IrTranslator& x, IrVal handle, IrVal offset) {
+    IrVal args[5] = {handle, offset, ir_undef(x.m, IR_I32), x.k(1), x.k(4)};
+    return ir_extract(x.m, ir_dxop_invariant(x.m, DXOP_RawBufferLoad, IR_I32, args, 5), 0);
+}
+
 // Notes a store or atomic of `bytes` bytes (1 to 16) at title GPU address (lo, hi), in the lanes of `exec` (EXEC
 // as the write saw it, taken before the write's own guard), where its
 // page is eager (SHADER_EAGER_OFFSET): ORs its dwords into the slot's bits and its 4 KiB into the slot's
@@ -290,10 +301,10 @@ static void mark_eager(IrTranslator& x, IrVal lo, IrVal hi, IrVal bytes, IrVal e
     IrVal undef = ir_undef(x.m, IR_I32);
     IrVal granule = x.sel(x.icmp(IR_ICMP_ULT, hi, x.k(SHADER_DIRECTORY_GRANULES / 2)),
                           x.bor(x.shli(hi, 1), x.lshri(lo, 31)), x.k(SHADER_DIRECTORY_GRANULES));
-    IrVal block = ir_extract(x.m, ti_raw_load(x, handle, x.add(x.k(SHADER_EAGER_GRANULES_OFFSET), x.shli(granule, 2)), 1), 0);
+    IrVal block = eager_table_dword(x, handle, x.add(x.k(SHADER_EAGER_GRANULES_OFFSET), x.shli(granule, 2)));
     IrVal entry_at = x.add(x.add(x.k(SHADER_EAGER_BLOCKS_OFFSET), x.mul(block, x.k(SHADER_DIRECTORY_BLOCK_BYTES))),
                            x.band(x.lshri(lo, 14), x.k(0x1FFFCu)));
-    IrVal entry = ir_extract(x.m, ti_raw_load(x, handle, entry_at, 1), 0);
+    IrVal entry = eager_table_dword(x, handle, entry_at);
     IrVal cond = x.land(exec, x.ne(entry, x.k(0)));
     IrVal pred = ir_write_predicate(x.m);
     if (pred != IR_NONE)

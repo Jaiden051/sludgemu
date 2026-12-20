@@ -952,11 +952,15 @@ ID3D12Resource* console_resource_desktop(ConsoleResource* r, u64* offset, GpuAcc
         GpuAddress a;
         bool rw = reads_window || (r->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
         // Buffer resource owns a single lifetime-scoped view_refs pin over [gpu_address, desc.Width)
-        // when served by page tables, released in resource_destroy().
+        // when served by page tables, released in resource_destroy(). Every use of the result stays within
+        // the buffer (copies of it, ranges of it, barriers), so the translation is bounded: pages the buffer
+        // shares with other title data are kept current for its part only. The cached result stays right
+        // while the pages keep their tiles, whose reach only grows until the mapping changes (which the
+        // mapping epoch catches).
         bool want_pin = !*(const volatile bool*)&r->pt_pinned;
         bool pt_pinned_now = false;
         if (!gpu_translate(r->gpu_address, r->desc.Width, access, &a, &page_table, true, rw, want_pin,
-                           &pt_pinned_now, false))
+                           &pt_pinned_now, false, true))
             return nullptr;
         if (pt_pinned_now) {
             AcquireSRWLockExclusive(&r->lock);

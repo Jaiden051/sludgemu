@@ -65,6 +65,18 @@ inline bool pt_watch_map_put(PtWatchMap* m, u64 va, u64 key) {
     }
 }
 
+// The key noted at `va`, kept in the table; 0 if none.
+inline u64 pt_watch_map_get(const PtWatchMap* m, u64 va) {
+    if (!m->capacity || !m->used || !va)
+        return 0;
+    u32 mask = m->capacity - 1;
+    for (u32 i = pt_watch_map_slot(va, m->capacity); m->vas[i] != 0; i = (i + 1) & mask) {
+        if (m->vas[i] == va)
+            return m->keys[i];
+    }
+    return 0;
+}
+
 inline u64 pt_watch_map_take(PtWatchMap* m, u64 va) {
     if (!m->capacity || !m->used || !va)
         return 0;

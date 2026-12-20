@@ -7,11 +7,20 @@ native runtime: it starts `sludgemu.exe` as a child process.
 ## Run modes
 
 - `sludgemu.exe` with **no arguments** opens this launcher and exits.
-- `sludgemu.exe` with **any argument** has the original direct behavior,
-  unchanged: same option parsing, environment, logging, profiling, helper
-  processes and exit codes. Automation is unaffected.
-- The launcher always invokes `sludgemu.exe` with a title path, so it
-  can never recurse into the launcher branch.
+- **Play** starts `sludgemu.exe` with a title path. **Achievements** uses a
+  separate metadata-only invocation without starting the game.
+
+## Achievements
+
+Open **Settings → Xbox achievements**, paste your OpenXBL API key and click
+**Save key**. The optional XUID enables player lookup when the title response
+is incomplete. The key is stored in Windows Credential Manager, not in the
+profile or launch preview. **Remove key** deletes the saved credential;
+separately configured environment variables still apply.
+
+Select a game and click **Achievements** beside Play to see local unlocks
+and Gamerscore, even when the game isn't running. The launcher and overlay
+share the same [offline catalog and progress](../docs/OVERLAY.md#local-achievements).
 
 ## Accounts
 
@@ -95,8 +104,8 @@ separate request. Graph consent does not grant Xbox service access.
   preview like the other environment overrides.
 - Shader cache/backend and DXIL validation map to the existing
   `SLUDGE_SHADER_CACHE`, `SLUDGE_SHADER_BACKEND` and `SLUDGE_DXIL_VALIDATE`
-  variables. The only other variables the launcher sets are
-  `SLUDGE_OVERLAY_KEY` and `SLUDGE_SETTINGS_KEY` for the chosen shortcuts.
+  variables. Saved OpenXBL settings are supplied privately to the emulator
+  and never appear in the launch preview.
 - Diagnostics tab: whether `sludgemu.exe` sits beside the launcher,
   `sludgemu.log` size and tail, crash dump presence. Manual refresh only;
   no polling anywhere in the UI.

@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "patched_store.h"
 #include "common/log.h"
 #include "core/memory.h"
 #include "gpu/gpu_window.h"
@@ -2028,6 +2029,35 @@ static void test_watch_and_take_batch() {
     mem_watch_and_take_batch(rearm, 2, 1, nullptr, watched);
     CHECK(watched[0] && !watched[1]);
     CHECK(page_readonly(a) && page_readonly(a + 2 * PAGE));
+
+    // A new layout in one batch: page 0's watch ends and sixteen 4 KiB watches over it are armed, the page
+    // read-only all along. A write then ends only its own 4 KiB watch.
+    const u32 parts = PAGE / 4096;
+    MemWatchTakeOp relay[1 + parts];
+    bool relay_watched[1 + parts];
+    relay[0] = {a, PAGE, false, false, true};
+    for (u32 i = 0; i < parts; i++)
+        relay[1 + i] = {a + i * 4096, 4096, true, false};
+    mem_watch_and_take_batch(relay, 1 + parts, 1, nullptr, relay_watched);
+    CHECK(relay_watched[0]); // there to end
+    CHECK(!mem_write_watch_armed(a, PAGE, 1));
+    for (u32 i = 0; i < parts; i++)
+        CHECK(!relay_watched[1 + i] && mem_write_watch_armed(a + i * 4096, 4096, 1));
+    CHECK(page_readonly(a) && page_readonly(a + PAGE - 4096));
+    u32 reports = g_write_reports;
+    pa[3 * 4096 + 8] = 0x3C;
+    CHECK(g_write_reports == reports + 1 && g_write_base == (u64)(a + 3 * 4096) && g_write_size == 4096);
+    CHECK(page_writable(a + 3 * 4096) && page_readonly(a + 2 * 4096) && page_readonly(a + 4 * 4096));
+    // Ending a watch already gone says so; ending the rest leaves the page writable.
+    MemWatchTakeOp gone = {a + 3 * 4096, 4096, false, false, true};
+    bool gone_watched = true;
+    mem_watch_and_take_batch(&gone, 1, 1, nullptr, &gone_watched);
+    CHECK(!gone_watched);
+    for (u32 i = 0; i < parts; i++)
+        relay[i] = {a + i * 4096, 4096, false, false, true};
+    mem_watch_and_take_batch(relay, parts, 1, nullptr, relay_watched);
+    CHECK(!relay_watched[3] && relay_watched[0] && relay_watched[parts - 1]);
+    CHECK(page_writable(a) && page_writable(a + PAGE - 4096));
 
     CHECK(mem_release(a));
     mem_physical_free(n, frames);
@@ -4113,6 +4143,126 @@ static LONG CALLBACK test_unclaimed_veh(EXCEPTION_POINTERS* ep) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+// Served stores: a small store to a page only the serving client watches goes through with the watch
+// still armed and is reported as served; a second store to the page right after ends the watch, as does
+// any store where another client watches too. Seen through another address of the frame, the report names
+// the watch's own address.
+static volatile u32 g_served_reports, g_served_ended;
+static volatile u64 g_served_base, g_served_size;
+
+static void on_write_served(u64 base, u64 size, MemWriteKind kind) {
+    if (kind == MEM_STORE_SERVED) {
+        g_served_reports = g_served_reports + 1;
+        g_served_base = base;
+        g_served_size = size;
+    } else if (kind == MEM_WATCH_ENDED) {
+        g_served_ended = g_served_ended + 1;
+    }
+}
+
+static void test_served_stores() {
+    const u32 client = 7;
+    PatchedStores code = patched_stores_make();
+    CHECK(code.ok);
+    if (!code.ok)
+        return;
+    mem_add_write_listener(on_write_served, client);
+    mem_serve_stores(client);
+    MemAddressLimits limits = {};
+    u8* a = (u8*)mem_reserve_placeholder(2 * PAGE, limits, 0, PAGE_READWRITE, 0);
+    u8* b = (u8*)mem_reserve_placeholder(2 * PAGE, limits, 0, PAGE_READWRITE, 0);
+    u64 frames[2];
+    CHECK(a && b && mem_physical_alloc(2, frames));
+    if (a && b) {
+        CHECK(mem_map_physical(a, 2, frames));
+        CHECK(mem_map_physical(b + PAGE, 1, frames)); // frame 0 again
+        memset(a, 0, 2 * PAGE);
+
+        // Unwatched memory: the patched stores do what the instructions do, flags included.
+        u64 served = mem_stores_served();
+        u32 plain[4] = {0, 2, 1, 0x10};
+        code.store32(&plain[0], 0xCAFE0001u);
+        CHECK(plain[0] == 0xCAFE0001u);
+        CHECK(code.dec_is_zero(&plain[1]) == 0 && plain[1] == 1 && code.dec_is_zero(&plain[1]) == 1 && plain[1] == 0);
+        CHECK(code.dec_branch(&plain[2]) == 1 && plain[2] == 0 && code.dec_branch(&plain[2]) == 0);
+        code.or8(&plain[3]);
+        CHECK(plain[3] == 0x11 && code.exchange_add(&plain[3], 0x100) == 0x11 && plain[3] == 0x111);
+        u64 two[2] = {0, 0};
+        code.store_pair(two, 0x1122334455667788ull);
+        CHECK(two[0] == 0x1122334455667788ull && two[1] == two[0]);
+        u8 from[32], to[32] = {};
+        for (u32 k = 0; k < 32; k++)
+            from[k] = (u8)(k * 7 + 1);
+        code.copy32(to, from);
+        CHECK(!memcmp(to, from, 32));
+        memset(to, 0, 32);
+        code.copy16(to, from);
+        CHECK(!memcmp(to, from, 16) && to[16] == 0);
+        CHECK(mem_stores_served() == served && g_served_reports == 0);
+
+        // Watched: every one of them goes through our view, is reported, and leaves the watch armed.
+        mem_watch_writes(a, PAGE, client);
+        code.store32(a + 0x1230, 0x12345678);
+        CHECK(*(volatile u32*)(a + 0x1230) == 0x12345678 && !page_writable(a + 0x1000));
+        CHECK(mem_stores_served() == served + 1 && g_served_reports == 1 && g_served_ended == 0);
+        CHECK(g_served_base == (u64)a + 0x1000 && g_served_size == 4096);
+        CHECK(mem_write_watch_armed(a, PAGE, client));
+        *(volatile u32*)(b + PAGE + 0x5008) = 0; // (through the other address, which nothing protects? it is one frame:
+                                                 // this plain store ends the watch)
+        CHECK(g_served_ended == 1);
+        mem_watch_writes(a, PAGE, client);
+        g_served_reports = 0;
+        g_served_ended = 0;
+        code.store32(a + 0x5008, 2);
+        CHECK(code.dec_is_zero(a + 0x5008) == 0 && code.dec_is_zero(a + 0x5008) == 1);
+        code.store32(a + 0x5008, 1);
+        CHECK(code.dec_branch(a + 0x5008) == 1 && code.dec_branch(a + 0x5008) == 0);
+        code.or8(a + 0x5010);
+        CHECK(code.exchange_add(a + 0x5010, 0x100) == 1 && *(volatile u32*)(a + 0x5010) == 0x101);
+        code.copy32(a + 0x5040, from);
+        code.copy16(a + 0x5060, from + 16);
+        CHECK(!memcmp(a + 0x5040, from, 32) && !memcmp(a + 0x5060, from + 16, 16));
+        // One report for the page however many stores reached it, until the client takes its reports.
+        CHECK(mem_stores_served() == served + 11 && g_served_reports == 1 && g_served_ended == 0);
+        mem_served_reports_taken();
+        code.or8(a + 0x5010);
+        code.or8(a + 0x5010);
+        CHECK(mem_stores_served() == served + 13 && g_served_reports == 2 && g_served_ended == 0);
+        CHECK(!page_writable(a + 0x5000) && mem_write_watch_armed(a, PAGE, client));
+
+        // A store at a page's last bytes that would cross into the next goes to its own address.
+        // (None here: the patched functions store whole fields inside one page.)
+
+        // Two stores of one patch: the first goes through our view, the second (moved with it, unpatched)
+        // ends the watch as any store does.
+        code.store_pair(a + 0x9000, 7);
+        CHECK(*(volatile u64*)(a + 0x9000) == 7 && *(volatile u64*)(a + 0x9008) == 7);
+        CHECK(g_served_reports == 3 && g_served_ended == 1 && !mem_write_watch_armed(a, PAGE, client));
+
+        // Through the frame's other address: the report names the watch's.
+        mem_watch_writes(a, PAGE, client);
+        g_served_reports = 0;
+        g_served_ended = 0;
+        code.store32(b + PAGE + 0x2000, 0xBEEF);
+        CHECK(g_served_reports == 1 && g_served_base == (u64)a + 0x2000);
+        CHECK(*(volatile u32*)(a + 0x2000) == 0xBEEF && !page_writable(b + PAGE + 0x2000));
+
+        // Another client's watch over the page: the store goes to its own address and ends both.
+        mem_watch_writes(a, PAGE, 8);
+        g_served_reports = 0;
+        code.store32(a + 0x3000, 5);
+        CHECK(*(volatile u32*)(a + 0x3000) == 5);
+        CHECK(g_served_reports == 0 && g_served_ended == 1 && page_writable(a + 0x3000));
+        CHECK(!mem_write_watch_armed(a, PAGE, 8));
+
+        CHECK(mem_release(a));
+        CHECK(mem_release(b));
+        mem_physical_free(2, frames);
+    }
+    mem_serve_stores(0);
+    mem_remove_write_listener(on_write_served);
+}
+
 static void test_tracking_race_fastpath() {
     const u32 kClientA = 0x52414331u;
     const u32 kClientB = 0x52414332u;
@@ -4392,6 +4542,7 @@ int main(int argc, char** argv) {
     test_directional_in_flight_stripes();
     test_tracking_coalesce_and_index();
     test_tracking_race_fastpath();
+    test_served_stores();
     test_device_writes();
     test_shared_tiles();
     test_tile_classes();

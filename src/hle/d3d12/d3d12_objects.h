@@ -733,7 +733,8 @@ bool console_texture_view_listed(const ConsoleResource* resource, DXGI_FORMAT vi
 
 // The desktop resource backing `resource` (created on first use) and the offset of the title
 // resource's first byte in it; `access` says whether the GPU work at hand may write a buffer. nullptr
-// if it can't be created.
+// if it can't be created. A buffer's translation is bounded to the buffer (see gpu_translate): work
+// recorded with the result reaches its bytes only, never title memory past them.
 ID3D12Resource* console_resource_desktop(ConsoleResource* resource, u64* offset, GpuAccess access,
                                          bool reads_window = false);
 // Lock-free seqlock lookup of a permanent (non-private-window) cached desktop buffer backing `resource`.

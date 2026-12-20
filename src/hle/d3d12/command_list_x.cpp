@@ -241,11 +241,12 @@ static void WINAPI list_so_set_targets(ConsoleCommandList* self, UINT start, UIN
             continue;
         GpuAddress buffer, filled;
         // SO target VAs bake into recorded state: allocator owns PT pins, windows keep escaped disposition.
+        // The desktop writes within the view's size and the 64-bit counter only: bounded translations.
         bool buffer_ok =
             list_translate_gpu(self, views[i].BufferLocation, views[i].SizeInBytes ? views[i].SizeInBytes : 1,
-                               GPU_WRITE, &buffer, true, false);
+                               GPU_WRITE, &buffer, true, false, true);
         bool filled_ok = buffer_ok && list_translate_gpu(self, views[i].BufferFilledSizeLocation, sizeof(u64),
-                                                         GPU_WRITE, &filled, true, false);
+                                                         GPU_WRITE, &filled, true, false, true);
         if (!filled_ok) {
             if (buffer_ok && !buffer.permanent && buffer.buffer)
                 buffer.buffer->Release();

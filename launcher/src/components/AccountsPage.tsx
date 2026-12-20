@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { CircleUserRound, Gamepad2, LoaderCircle, LogIn, LogOut, RefreshCw, ShieldCheck } from "lucide-react";
+import { CircleUserRound, LoaderCircle, RefreshCw } from "lucide-react";
 import { accountAction, cancelAccount } from "@/lib/api";
 import type { AccountAction, AccountProfile } from "@/lib/api";
 import type { TitleEntry } from "@/lib/types";
@@ -80,16 +80,16 @@ export function AccountsPage({ account, titles, launching, onNativeLaunch }: Pro
               <p className="text-xs text-muted-foreground">{profile?.name ? "Signed in to SludgeMu" : busy === "restore" ? "Checking saved session…" : "Not signed in"}</p>
             </div>
             <Button size="sm" disabled={disabled} onClick={() => void run("signin")}>
-              <LogIn />{profile?.name ? "Switch account" : "Sign in with Microsoft"}
+              {profile?.name ? "Switch account" : "Sign in with Microsoft"}
             </Button>
             {profile?.name || error ? (
               <Button size="sm" variant="secondary" disabled={disabled} onClick={() => void run("signout")}>
-                <LogOut />{profile?.name ? "Sign out" : "Clear saved session"}
+                {profile?.name ? "Sign out" : "Clear saved session"}
               </Button>
             ) : null}
           </div>
           <div className="flex items-center gap-3 p-5">
-            {profile?.picture ? <img className="size-9 rounded-full" src={profile.picture} alt="Gamerpic" /> : <Gamepad2 className="size-9 text-muted-foreground" />}
+            {profile?.picture ? <img className="size-9 rounded-full" src={profile.picture} alt="Gamerpic" /> : <CircleUserRound className="size-9 text-muted-foreground" />}
             <div className="min-w-0 flex-1">
               <h2 className="truncate text-sm font-medium">{profile?.tag || "Xbox profile"}</h2>
               <p className="mt-1 text-xs text-muted-foreground">{profile?.xuid ? `XUID: ${profile.xuid}` : "Optional. Approve access separately using the same account."}</p>
@@ -122,8 +122,8 @@ export function AccountsPage({ account, titles, launching, onNativeLaunch }: Pro
             </div>
           ) : null}
         </section>
-        <p className="flex items-start gap-2 text-xs leading-relaxed text-muted-foreground">
-          <ShieldCheck className="size-4 shrink-0" />Windows protects your session on this PC. Signing out clears it here, not in your browser.
+        <p className="text-xs leading-relaxed text-muted-foreground">
+          Windows protects your session on this PC. Signing out clears it here, not in your browser.
         </p>
         <section className="space-y-3 rounded-xl border border-border p-5">
           <h2 className="text-sm font-medium">Native GDK sign-in (optional)</h2>

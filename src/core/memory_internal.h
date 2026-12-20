@@ -300,3 +300,17 @@ bool tracking_protects_access(const RangeSlot* s, u64 addr, bool write);
 // Logs what the memory system knows about a write fault nothing claimed (diagnostics before a crash).
 void tracking_describe_write_fault(u64 addr);
 bool tracking_single_step(EXCEPTION_POINTERS* ep);
+// A fault while a served store was being stepped (see "served stores"): the store is put back as it was,
+// to fault again and be handled like any other. False if no store was being served.
+// Patched stores (core/store_patch): where a store of `size` bytes to `addr` goes, the address itself or
+// our own writable view of the memory when a watch protects it; then the store must be followed by
+// tracking_patched_store_end on the same thread.
+u8* tracking_patched_store_begin(u64 addr, u32 size);
+void tracking_patched_store_end();
+// Mappings are about to change (range lock held exclusively): what patched stores remember is void.
+void tracking_ranges_changed();
+// Bitmaps of the pages write tracking has protected, by GiB of address space (null where none), one bit
+// per 4 KiB page: a hint, read without locks.
+#define TRACKING_PROTECTED_TABLES      (1u << 17)
+#define TRACKING_PROTECTED_TABLE_PAGES (1u << 18)
+void* const* tracking_protected_tables();

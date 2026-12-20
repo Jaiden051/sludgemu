@@ -23,11 +23,16 @@
 //                                                    mesh): dxil.dll validation, timing and sizes,
 //                                                    signatures and pipelines against HLSL + DXC and in
 //                                                    the driver (see shader_tool_dxil.cpp)
-//   shader_tool lane-diff <dir> [-v] [--key <k>] [--group x y z]   wave64 compute programs of a runtime dump
-//                                                    translated with two console lanes per desktop thread
-//                                                    and with 64-lane waves, both run by an IR interpreter
-//                                                    over the same synthetic memory: what they store must
-//                                                    agree (see shader_tool_lanes.cpp)
+//   shader_tool lane-diff <dir> [-v] [--key <k>] [--group x y z] [--flat] [--work <n>]   wave64 compute
+//                                                    programs of a runtime dump translated with two console
+//                                                    lanes per desktop thread and with 64-lane waves, both
+//                                                    run by an IR interpreter over the same synthetic
+//                                                    memory: what they store must agree; --flat: every
+//                                                    compute program built flat and with its branches
+//                                                    (see shader_tool_lanes.cpp)
+//   shader_tool ir-stats <dir> [-o <csv>] [-l] [-b | -f] [key ...]   the optimized IR's instructions by
+//                                                    category, in and out of loops, and how many are loop
+//                                                    invariant (see shader_tool_irstats.cpp)
 //   shader_tool ir-gpu <dir> [-v]                    the compute programs of a runtime dump through the
 //                                                    IR front end, the DXIL lowering, dxil.dll validation
 //                                                    and D3D12 pipeline creation: counts, failures
@@ -66,6 +71,7 @@ static ShaderTarget g_target = {32, 32, true, true};
 
 int dxil_all_command(int argc, char** argv, const ShaderTarget& target); // shader_tool_dxil.cpp
 int lane_diff_command(int argc, char** argv);                            // shader_tool_lanes.cpp
+int ir_stats_command(int argc, char** argv, const ShaderTarget& target); // shader_tool_irstats.cpp
 
 static u8* read_file(const char* path, u32* size) {
     FILE* f = fopen(path, "rb");
@@ -1457,11 +1463,15 @@ int main(int argc, char** argv) {
         return lane_diff_command(argc, argv);
     if (argc >= 3 && strcmp(argv[1], "dxil-all") == 0)
         return dxil_all_command(argc, argv, g_target);
+    if (argc >= 3 && strcmp(argv[1], "ir-stats") == 0)
+        return ir_stats_command(argc, argv, g_target);
     fprintf(stderr,
             "usage: shader_tool [--wave <min> <max>] disasm <code.bin> | stats <dir> [filter] | "
             "translate <dir> <pipeline> <vs|ps> | translate-all <dir> <out> | retranslate <dir> <out> | "
             "pipelines <dir> | ir-all <dir> [-v] [-o <csv>] [--stage cs|ms] | ir-dump <dir> <key> "
             "[--stub-memory] | "
-            "ir-gpu <dir> [-v] | dxil-all <dir> [out] [--stages cvpm] [--dxc] [--pso] [-r <runs>] [-v]\n");
+            "ir-gpu <dir> [-v] | dxil-all <dir> [out] [--stages cvpm] [--dxc] [--pso] [-r <runs>] [-v] | "
+            "ir-stats <dir> [-o <csv>] [-l] [-b | -f] [key ...] | lane-diff <dir> [-v] [--key <k>] "
+            "[--group x y z] [--flat] [--work <n>]\n");
     return 1;
 }

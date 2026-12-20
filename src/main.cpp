@@ -6,6 +6,7 @@
 //   --xbox-sign-in     use the official PC runtime for a trusted title with matching host identity
 //   --log-level=LEVEL  trace | debug | info | warn | error   (default: info)
 //   --break-on-stub    break into the debugger when an unimplemented import is called
+//   --no-store-patches leave title code that stores to GPU-visible memory as it is (see docs/USAGE.md)
 //   --gpu-debug        enable the D3D12 debug layer (and device removal reports)
 //   --gpu-dred         enable device removal reports (DRED) without the D3D12 debug layer
 //   --gpu-serialize    wait for the GPU after every title submission (timing diagnostics)
@@ -35,7 +36,10 @@
 #include "common/log.h"
 #include "common/profile.h"
 #include "common/str.h"
+#include "core/store_patch.h"
 #include "core/console_profile.h"
+#include "hle/xgameruntime/achievements.h"
+#include "hle/xgameruntime/openxbl.h"
 #include "core/cpu_compat.h"
 #include "core/title.h"
 #include "gpu/console_layout.h"
@@ -60,6 +64,7 @@ struct Options {
     bool xbox_sign_in;
     bool launcher_profile;
     bool selected_xbox_user;
+    bool no_store_patches;
     bool break_on_stub;
     bool gpu_debug;
     bool gpu_dred;
@@ -157,6 +162,8 @@ static bool parse_options(int argc, wchar_t** argv, Options* opt) {
             opt->selected_xbox_user = true;
         } else if (wcscmp(a, L"--launcher-profile") == 0) {
             opt->launcher_profile = true;
+        } else if (wcscmp(a, L"--no-store-patches") == 0) {
+            opt->no_store_patches = true;
         } else if (wcsncmp(a, L"--upscaler=", 11) == 0) {
             const wchar_t* mode = a + 11;
             if (wcscmp(mode, L"fsr") != 0 && wcscmp(mode, L"dlss") != 0) {
@@ -270,10 +277,44 @@ static void host_timer_init() {
         LOG_W("main", "cannot raise the timer resolution to 1 ms: title sleeps run long");
 }
 
+// The image holding `rip` and its exception data (for store patches).
+static bool title_image_of(u64 rip, StorePatchImage* out) {
+    PeImage* image = g_loader.find_containing((const void*)rip);
+    if (!image)
+        return false;
+    const IMAGE_DATA_DIRECTORY& d = image->dir(IMAGE_DIRECTORY_ENTRY_EXCEPTION);
+    out->base = image->base;
+    out->size = image->size;
+    out->functions = image->at_rva<RUNTIME_FUNCTION>(d.VirtualAddress);
+    out->function_count = d.Size / sizeof(RUNTIME_FUNCTION);
+    return out->function_count != 0;
+}
+
+// A launcher query shares the runtime's cache, progress and metadata rules. No title is loaded.
+static int launcher_achievements(const wchar_t* id) {
+    if (!*id || wcslen(id) > 8 || id[wcsspn(id, L"0123456789abcdefABCDEF")])
+        return 1;
+    u32 title_id = (u32)wcstoul(id, nullptr, 16);
+    str_to_narrow(g_title.title_id, sizeof(g_title.title_id), id);
+    wchar_t dir[MAX_PATH];
+    if (!title_id || !title_data_dir(L"achievements", dir, ARRAY_COUNT(dir)))
+        return 1;
+    bool requested = GetEnvironmentVariableW(L"OPENXBL_API_KEY", nullptr, 0) > 1;
+    openxbl_sync(dir, title_id);
+    if (!achievements_init(dir, title_id))
+        return 1;
+    auto response = achievements_launcher_json(requested);
+    DWORD written = 0;
+    return WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), response.data(), (DWORD)response.size(), &written, nullptr)
+           && written == response.size() ? 0 : 1;
+}
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     host_full_speed();
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argc == 3 && !wcscmp(argv[1], L"--launcher-achievements"))
+        return launcher_achievements(argv[2]);
 
     // A pipeline warm-up helper (gpu/warm_pool.h): its device as the title's process makes it, nothing else.
     if (argc >= 4 && argc <= 6 && wcscmp(argv[1], L"--warm-pipelines") == 0) {
@@ -391,6 +432,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         error_box(L"%s", L"Invalid local multiplayer settings: use 1-4 players and port 0 or 1024-65535.");
         return 1;
     }
+    wchar_t achievement_dir[MAX_PATH];
+    u32 achievement_title = (u32)strtoul(title.title_id, nullptr, 16);
+    if (achievement_title && title_data_dir(L"achievements", achievement_dir, ARRAY_COUNT(achievement_dir))) {
+        openxbl_sync(achievement_dir, achievement_title);
+        if (!achievements_init(achievement_dir, achievement_title))
+            LOG_W("xgr", "local achievements unavailable; check the title's achievement files");
+    } else {
+        SetEnvironmentVariableW(L"OPENXBL_API_KEY", nullptr);
+        if (achievement_title)
+            LOG_W("xgr", "local achievement directory unavailable");
+    }
     SetCurrentDirectoryW(title.dir);
     host_timer_init();
     crash_install(dump_path);
@@ -440,6 +492,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         return 1;
     }
     g_loader.set_command_line(opt.title_args);
+    // Title code that keeps storing to write-watched memory is patched as it shows up (core/store_patch).
+    if (!opt.no_store_patches)
+        store_patch_init(g_loader.main_image()->base + g_loader.main_image()->size, title_image_of);
     LocalFree(argv);
     if (opt.watch_write[0] && !watch_early)
         crash_arm_write_watch(opt.watch_write);

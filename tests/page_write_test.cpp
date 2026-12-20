@@ -43,6 +43,10 @@ static void test_pt_watch_map() {
     CHECK(pt_watch_map_put(&m, 0x20000ull, 0xB2ull));
     CHECK(pt_watch_map_put(&m, 0x10000ull, 0xC3ull)); // overwrite
     CHECK(m.used == 2);
+    // A lookup keeps the entry.
+    CHECK(pt_watch_map_get(&m, 0x10000ull) == 0xC3ull);
+    CHECK(pt_watch_map_get(&m, 0x30000ull) == 0);
+    CHECK(m.used == 2);
     CHECK(pt_watch_map_take(&m, 0x30000ull) == 0);
     CHECK(pt_watch_map_take(&m, 0x10000ull) == 0xC3ull);
     CHECK(pt_watch_map_take(&m, 0x10000ull) == 0);

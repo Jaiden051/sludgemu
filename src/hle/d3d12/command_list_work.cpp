@@ -27,7 +27,9 @@
 static D3D12_GPU_VIRTUAL_ADDRESS translate(ConsoleCommandList* self, u64 address, u64 size, GpuAccess access,
                                            GpuAddress* out, bool escape_window = false) {
     // Every caller bakes the returned VA into a recording (copies, fills, counters): allocator owns PT pins.
-    if (!list_translate_gpu(self, address, size ? size : 1, access, out, escape_window, false)) {
+    // What they record reaches [address, address + size) and nothing more of its pages: bounded (see Reach
+    // in gpu/page_tables.cpp).
+    if (!list_translate_gpu(self, address, size ? size : 1, access, out, escape_window, false, true)) {
         LOG_W_ONCE("d3d12", "GPU address 0x%llx (+%llu) is outside GPU-visible memory", address, size);
         return 0;
     }

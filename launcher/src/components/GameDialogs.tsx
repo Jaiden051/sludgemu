@@ -10,6 +10,7 @@ import {
   RefreshCw,
   Settings as SettingsIcon,
   Trash2,
+  Trophy,
 } from "lucide-react";
 import type { TitleEntry } from "@/lib/types";
 import { checkTitle, revealTitle } from "@/lib/api";
@@ -22,6 +23,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { ArtworkImage } from "@/components/ArtworkImage";
+import { AchievementsDialog } from "@/components/Achievements";
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -37,6 +39,12 @@ interface GameDialogProps {
 }
 
 export function GameDialog({ title, launching, onClose, onPlay, onGear, onManage }: GameDialogProps) {
+  const [achievementsFor, setAchievementsFor] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!title) setAchievementsFor(null);
+  }, [title]);
+
   return (
     <Dialog open={title !== null} onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="max-h-[calc(100dvh-48px)] max-w-[680px] gap-0 overflow-y-auto p-0">
@@ -58,6 +66,17 @@ export function GameDialog({ title, launching, onClose, onPlay, onGear, onManage
                 <Button size="lg" className="flex-1" disabled={launching} onClick={() => onPlay(title)}>
                   {launching ? <LoaderCircle className="animate-spin" /> : <Play />}
                   {launching ? "Launching…" : "Play"}
+                </Button>
+                <Button
+                  size="lg"
+                  variant="secondary"
+                  className="px-3"
+                  aria-label="Achievements"
+                  title="Achievements"
+                  onClick={() => setAchievementsFor(title.id)}
+                >
+                  <Trophy />
+                  Achievements
                 </Button>
                 <Button
                   size="lg"
@@ -84,6 +103,10 @@ export function GameDialog({ title, launching, onClose, onPlay, onGear, onManage
           </>
         ) : null}
       </DialogContent>
+      <AchievementsDialog
+        title={title && achievementsFor === title.id ? title : null}
+        onClose={() => setAchievementsFor(null)}
+      />
     </Dialog>
   );
 }

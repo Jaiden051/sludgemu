@@ -1636,6 +1636,82 @@ static void test_integer_targets(IrModule* ir, IrShaderDesc& desc, TranslatedSha
           strstr(hlsl.hlsl.data, "output.t0 = uint4("));
 }
 
+// Compute programs are built flat (see emit_flat) where their branches would cost the driver more than the
+// limit, and keep them otherwise; programs of other stages never are. A scalar branch over a vector write:
+static const u32 k_scalar_skip[] = {
+    0xbf068000,             // s_cmp_eq_u32 s0, 0
+    0xbf850002,             // s_cbranch_scc1 (over the add)
+    ADD_V4_V0,              // v_add_nc_u32_e32 v4, 0x3e8, v0
+    0x4a0808ff, 0x00000007, // v_add_nc_u32_e32 v4, 7, v4
+    STORE_V4,   END,
+};
+
+static bool translate_flat(IrModule* ir, const u32* code, u32 size, const ShaderInfo& info, IrFlatChoice flat,
+                           u64 limit, IrShaderDesc* desc, TranslatedShader* out, Text* dump) {
+    IrTranslateOptions options = {};
+    options.flat = flat;
+    options.branchy_max_cost = limit;
+    if (!shader_translate_ir(code, size, info, {32, 32}, ir, desc, out, &options))
+        return false;
+    char error[256];
+    if (!ir_verify(ir, error, sizeof(error))) {
+        printf("FAIL flat choice: ir_verify: %s\n", error);
+        g_failures++;
+    }
+    dump->clear();
+    ir_dump(ir, dump);
+    return true;
+}
+
+static bool same_text(const Text& a, const Text& b) {
+    return a.length == b.length && (!a.length || memcmp(a.data, b.data, a.length) == 0);
+}
+
+static void test_flat_choice(IrModule* ir, IrShaderDesc* desc, TranslatedShader* out) {
+    ShaderInfo info = wave64_info();
+    Text branchy = {}, flat = {}, chosen = {};
+    CHECK(translate_flat(ir, k_scalar_skip, sizeof(k_scalar_skip), info, IR_FLAT_NEVER, 0, desc, out,
+                         &branchy));
+    CHECK(
+        translate_flat(ir, k_scalar_skip, sizeof(k_scalar_skip), info, IR_FLAT_ALWAYS, 0, desc, out, &flat));
+    // The branchy build jumps over the add and merges its values; the flat one runs the add in line,
+    // its values selected on whether control reached it.
+    CHECK(count(branchy, "phi i32") >= 1 && count(branchy, "select") == 0);
+    CHECK(count(flat, "phi i32") == 0 && count(flat, "select") >= 1);
+    // Far under the limit: the branches stay.
+    CHECK(translate_flat(ir, k_scalar_skip, sizeof(k_scalar_skip), info, IR_FLAT_BY_COST, 0, desc, out,
+                         &chosen));
+    CHECK(same_text(chosen, branchy));
+    // Over a limit of one: built again, flat.
+    CHECK(translate_flat(ir, k_scalar_skip, sizeof(k_scalar_skip), info, IR_FLAT_BY_COST, 1, desc, out,
+                         &chosen));
+    CHECK(same_text(chosen, flat));
+    // A program the flat order can't take keeps its branches whatever they cost: here waves of a group
+    // that wait for each other at a barrier, which leave capped loops by a way the flat order doesn't have.
+    static const u32 k_barrier_skip[] = {
+        0xbf068000, // s_cmp_eq_u32 s0, 0
+        0xbf850002, // s_cbranch_scc1 (over the add)
+        ADD_V4_V0,  // v_add_nc_u32_e32 v4, 0x3e8, v0
+        0xbf8a0000, // s_barrier
+        STORE_V4,   END,
+    };
+    ShaderInfo group = info;
+    group.threads[0] = 256;
+    Text group_branchy = {};
+    CHECK(translate_flat(ir, k_barrier_skip, sizeof(k_barrier_skip), group, IR_FLAT_NEVER, 0, desc, out,
+                         &group_branchy));
+    CHECK(translate_flat(ir, k_barrier_skip, sizeof(k_barrier_skip), group, IR_FLAT_BY_COST, 1, desc, out,
+                         &chosen));
+    CHECK(same_text(chosen, group_branchy));
+    CHECK(translate_flat(ir, k_barrier_skip, sizeof(k_barrier_skip), group, IR_FLAT_ALWAYS, 0, desc, out,
+                         &chosen));
+    CHECK(same_text(chosen, group_branchy));
+    group_branchy.release();
+    branchy.release();
+    flat.release();
+    chosen.release();
+}
+
 void test_shader_translate_ir() {
     test_exact_unorm();
     rdna_init();
@@ -1676,6 +1752,7 @@ void test_shader_translate_ir() {
     test_memory(ir, desc, out, dump);
     test_heap_buffer_atomics(ir, desc, out, dump);
     test_write_miss_hoist_and_dedup(ir, desc, out, dump);
+    test_flat_choice(ir, &desc, &out);
     test_cross_lane(ir, &desc, &out, &dump);
     test_endless_paths(ir, &desc, &out, &dump);
     test_loop_caps(ir, &desc, &out, &dump);

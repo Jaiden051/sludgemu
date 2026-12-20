@@ -51,3 +51,4 @@ struct SaveOwner {
 };
 HRESULT xuser_save_owner(const void* user, SaveOwner* owner);
 bool xuser_is_local(const void* user);
+bool local_user_handle(const void* user);

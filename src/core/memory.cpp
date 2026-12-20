@@ -2621,6 +2621,7 @@ bool mem_is_tracked(const void* addr) {
 
 void mem_set_range_protect(const void* addr, u32 protect) {
     AcquireSRWLockExclusive(&g_mem.range_lock);
+    tracking_ranges_changed();
     if (RangeSlot* s = find_range_locked(addr)) {
         s->info.protect = protect;
         // A range reserved without access and given some later is the CPU's too from now on.
@@ -2709,6 +2710,7 @@ static void add_range(u8* base, u64 size, u32 flags, u32 protect, u64 xflags, Me
                       u32* anchors, HANDLE section = nullptr, u8* host = nullptr, bool all_committed = false,
                       u64 initial_committed_bytes = 0) {
     AcquireSRWLockExclusive(&g_mem.range_lock);
+    tracking_ranges_changed();
     if (g_mem.range_count >= MAX_RANGES) {
         ReleaseSRWLockExclusive(&g_mem.range_lock);
         FATAL("too many memory ranges");
@@ -2788,6 +2790,7 @@ void mem_set_gpu_protection(const void* base, u64 size, bool read_only) {
     u64 start = 0, end = 0;
     bool changed = false, mapped = false;
     AcquireSRWLockExclusive(&g_mem.range_lock);
+    tracking_ranges_changed();
     RangeSlot* s = find_range_locked(base);
     if (s) {
         // A page another piece shares stays writable unless all of it is read-only: read-only pieces cover
@@ -2963,6 +2966,7 @@ void* mem_alloc_virtual(void* base, u64 size, u32 alloc_type, u32 protect, const
         // Committing pages already committed resets their protection: tracking protects them again,
         // under the range lock so that no access sees them in between.
         AcquireSRWLockExclusive(&g_mem.range_lock);
+        tracking_ranges_changed();
         p = VirtualAlloc(base, size, alloc_type, protect);
         RangeSlot* s = p && (alloc_type & MEM_COMMIT) ? find_range_locked(base) : nullptr;
         if (s && !(s->info.flags & MEM_RANGE_PLACEHOLDER)) {
@@ -3194,6 +3198,7 @@ void mem_prepare(const void* addr, u64 size) {
         return;
 
     AcquireSRWLockExclusive(&g_mem.range_lock);
+    tracking_ranges_changed();
     while (p < end) {
         RangeSlot* s = find_range_locked(p);
         if (!s)
@@ -3289,6 +3294,7 @@ static LONG access_fault(EXCEPTION_POINTERS* ep) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     AcquireSRWLockExclusive(&g_mem.range_lock);
+    tracking_ranges_changed();
     RangeSlot* s = find_range_locked(addr);
     bool backed = false;
     if (s && (s->info.flags & MEM_RANGE_PLACEHOLDER)) {
@@ -3426,6 +3432,7 @@ static bool map_span_locked(void* va, u64 count, const u64* pfns, u64* changed_f
 bool mem_map_physical(void* va, u64 count, const u64* pfns) {
     u64 first, changed;
     AcquireSRWLockExclusive(&g_mem.range_lock);
+    tracking_ranges_changed();
     bool ok = map_span_locked(va, count, pfns, &first, &changed);
     ReleaseSRWLockExclusive(&g_mem.range_lock);
     if (ok && changed)
@@ -3444,6 +3451,7 @@ bool mem_map_physical_scatter(void* const* vas, u64 count, const u64* pfns) {
     Change* changes = local;
     u64 change_count = 0, change_capacity = ARRAY_COUNT(local);
     AcquireSRWLockExclusive(&g_mem.range_lock);
+    tracking_ranges_changed();
     bool ok = true;
     for (u64 i = 0; ok && i < count;) {
         u64 span = 1;
@@ -3502,6 +3510,7 @@ void* mem_alloc_physical_backed(u64 size, const MemAddressLimits& limits, u32 ra
 
 bool mem_release(void* base) {
     AcquireSRWLockExclusive(&g_mem.range_lock);
+    tracking_ranges_changed();
     RangeSlot* s = find_range_locked(base);
     if (!s || s->info.base != base) {
         ReleaseSRWLockExclusive(&g_mem.range_lock);
@@ -3605,6 +3614,7 @@ void mem_gpu_window(u64* lowest, u64* highest) {
 
 bool mem_decommit_virtual(void* base, u64 size) {
     AcquireSRWLockExclusive(&g_mem.range_lock);
+    tracking_ranges_changed();
     BOOL ok = VirtualFree(base, size, MEM_DECOMMIT);
     if (ok) {
         RangeSlot* ds = find_range_locked(base);
@@ -3629,6 +3639,7 @@ bool mem_decommit_virtual(void* base, u64 size) {
 
 void mem_note_custom_protect(const void* addr) {
     AcquireSRWLockExclusive(&g_mem.range_lock);
+    tracking_ranges_changed();
     RangeSlot* s = find_range_locked(addr);
     if (s && !(s->info.flags & MEM_RANGE_PLACEHOLDER))
         s->custom_protect = true;

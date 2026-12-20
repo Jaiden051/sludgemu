@@ -1177,7 +1177,7 @@ static bool mirror_translate(u64 address, u64 size, GpuAddress* out) {
     out->offset = offset;
     out->desktop_address = g_mirror.gpu_address + offset;
     out->available = MIRROR_BLOCK - (address - base);
-    out->permanent = false;
+    out->permanent = true; // the mirror's one buffer, kept for the run: borrowed, as a chunk's window is
     return true;
 }
 

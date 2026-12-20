@@ -229,6 +229,8 @@ struct IrTranslator {
     // starts: `flat_live`, control reached it in order; `flat_pc`, the reverse postorder place a jump over
     // the blocks in between goes to.
     bool flat;
+    bool flat_possible;       // the program may be built flat (a compute program, see build)
+    IrFlatChoice flat_choice; // IrTranslateOptions::flat, or IR_FLAT_ALWAYS when built again flat
     IrVar flat_live;
     IrVar flat_pc;
     // A predicated block's join conversions (flat_conversions): taken from its write_var calls, not made.

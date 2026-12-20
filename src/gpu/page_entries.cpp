@@ -121,8 +121,9 @@ u32 page_diff(const u32* now, const u32* before, PageRun* runs) {
     return n;
 }
 
-u32 page_diff_masked(const u32* now, const u32* before, u16 mask_4k, PageRun* runs) {
-    if (mask_4k == 0xFFFFu)
+u32 page_diff_masked(const u32* now, const u32* before, u16 mask_4k, PageRun* runs, u16 whole_4k) {
+    whole_4k &= mask_4k;
+    if (mask_4k == 0xFFFFu && !whole_4k)
         return page_diff(now, before, runs);
     u32 n = 0;
     const u32 dwords_per_4k = 4096 / 4;
@@ -131,6 +132,13 @@ u32 page_diff_masked(const u32* now, const u32* before, u16 mask_4k, PageRun* ru
             continue;
         u32 i = hp * dwords_per_4k;
         u32 end = i + dwords_per_4k;
+        if (whole_4k & (1u << hp)) {
+            if (n && runs[n - 1].first + runs[n - 1].count == i)
+                runs[n - 1].count += dwords_per_4k;
+            else
+                runs[n++] = {i, dwords_per_4k};
+            continue;
+        }
         while (i < end) {
             while (i + 2 <= end && now[i] == before[i] && now[i + 1] == before[i + 1])
                 i += 2;

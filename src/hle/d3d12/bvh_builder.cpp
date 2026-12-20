@@ -264,7 +264,7 @@ static void write_u64(ConsoleCommandList* list, u64 address, u64 value) {
     bool translated;
     {
         PtTrackedWrites tracked_writes; // title memory gets the value too (eager units need no note)
-        translated = list_translate_gpu_address(list, address, sizeof(u64), GPU_WRITE, &desktop);
+        translated = list_translate_gpu_address(list, address, sizeof(u64), GPU_WRITE, &desktop, true);
     }
     if (!translated) {
         LOG_W_ONCE("d3d12", "acceleration structure postbuild info at 0x%llx is not GPU-visible; dropped",

@@ -11,6 +11,7 @@
 #include "common/log.h"
 #include "common/thread_slot.h"
 #include "hle/input/gameinput.h"
+#include "hle/xgameruntime/achievements.h"
 #include "hle/xgameruntime/async.h"
 #include "hle/xgameruntime/task_queue.h"
 #include "hle/xgameruntime/user.h"
@@ -230,6 +231,38 @@ HRESULT xuser_save_owner(const void* user, SaveOwner* owner) {
         }
     }
     _snwprintf(owner->folder, ARRAY_COUNT(owner->folder), L"%016llX", id);
+    return S_OK;
+}
+
+bool local_user_handle(const void* user) {
+    return g_account.kind == AccountKind::Offline && user == profile_user;
+}
+
+// XSAPI skips the Authorization and Signature headers when their lengths are zero.
+// This result is only available after the local response handler has been installed.
+struct TokenResult {
+    usize token_size, signature_size;
+    const char* token;
+    const char* signature;
+};
+
+static HRESULT CALLBACK achievement_token_provider(XAsyncOp op, const XAsyncProviderData* data) {
+    switch (op) {
+    case XASYNC_OP_BEGIN:
+        return XAsyncSchedule(nullptr, data->async, 0);
+    case XASYNC_OP_DO_WORK:
+        XAsyncComplete(nullptr, data->async, S_OK, sizeof(TokenResult) + 1);
+        break;
+    case XASYNC_OP_GET_RESULT: {
+        auto* result = (TokenResult*)data->buffer;
+        char* empty = (char*)(result + 1);
+        *empty = 0;
+        *result = {0, 0, empty, empty};
+        break;
+    }
+    default:
+        break;
+    }
     return S_OK;
 }
 
@@ -524,15 +557,26 @@ static HRESULT WINAPI XUserGetTokenAndSignatureAsync(RuntimeSelf, UserHandle use
         return async_begin_account(async, (void*)&XUserGetTokenAndSignatureAsync<Char>,
                                    {call, options, 0, method, url, header_count, headers, body_size, body, user});
     }
+    auto provider = token_provider;
+    if constexpr (sizeof(Char) == 1) {
+        if (async && local_user_handle(user) && achievement_intercept(method, url))
+            provider = achievement_token_provider;
+    }
     return XAsyncBegin(nullptr, async, nullptr, (void*)&XUserGetTokenAndSignatureAsync<Char>,
-                       "XUserGetTokenAndSignatureAsync", token_provider);
+                       "XUserGetTokenAndSignatureAsync", provider);
 }
 
 template <typename Char>
 static HRESULT WINAPI XUserGetTokenAndSignatureResult(RuntimeSelf, XAsyncBlock* async, usize size,
                                                       void* buffer, void** result, usize* used) {
-    return async_account_result(async, (void*)&XUserGetTokenAndSignatureAsync<Char>, size, buffer,
-                                used, result);
+    auto identity = (void*)&XUserGetTokenAndSignatureAsync<Char>;
+    if (g_account.native_session())
+        return async_account_result(async, identity, size, buffer, used, result);
+    if (!result || (size && !buffer))
+        return E_INVALIDARG;
+    HRESULT hr = XAsyncGetResult(nullptr, async, identity, size, buffer, used);
+    *result = SUCCEEDED(hr) ? buffer : nullptr;
+    return hr;
 }
 
 static HRESULT CALLBACK profile_picture(XAsyncOp op, const XAsyncProviderData* data) {
