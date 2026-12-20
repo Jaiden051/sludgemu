@@ -306,7 +306,7 @@ static u32 patch_imports(HMODULE module, void* (*find_override)(const char*)) {
 // TLS index is pointed at that slot and its template copied into the block.
 bool Loader::setup_dll_tls(PeImage* image, IMAGE_TLS_DIRECTORY64* tls, const u8* tmpl, u32 tmpl_size,
                            u32 zero_fill) {
-    u32 n = m_dll_tls_count.load(std::memory_order_acquire);
+    u32 n = (u32)m_dll_tls_count;
     if (n >= k_max_dll_tls) {
         LOG_E("loader", "too many title DLLs with implicit TLS (max %u)", k_max_dll_tls);
         return false;
@@ -334,7 +334,7 @@ bool Loader::setup_dll_tls(PeImage* image, IMAGE_TLS_DIRECTORY64* tls, const u8*
     entry.zero_fill = zero_fill;
     entry.slot = slot;
     entry.capacity = capacity;
-    m_dll_tls_count.store(n + 1, std::memory_order_release); // publish after the entry is complete
+    InterlockedExchange(&m_dll_tls_count, (long)(n + 1)); // publish after the entry is complete
     LOG_I("loader", "%s: TLS template 0x%x bytes (+0x%x zero fill) in donor slot %u", image->name, tmpl_size,
           zero_fill, slot);
     return true;
@@ -364,19 +364,19 @@ u32 Loader::patch_host_runtime_modules() {
         HMODULE h = GetModuleHandleW(wname);
         if (!h)
             continue;
-        if (m_host_runtime_patched[i].load(std::memory_order_acquire) == h)
+        if (m_host_runtime_patched[i] == h)
             continue;
         remember_host_module(h, k_host_runtime_dlls[i]);
         patched += apply_host_runtime_overrides(h);
-        m_host_runtime_patched[i].store(h, std::memory_order_release);
+        InterlockedExchangePointer((void* volatile*)&m_host_runtime_patched[i], h);
     }
     return patched;
 }
 
 void Loader::forget_host_runtime_module(HMODULE handle) {
     for (u32 i = 0; i < ARRAY_COUNT(k_host_runtime_dlls); i++)
-        if (m_host_runtime_patched[i].load(std::memory_order_relaxed) == handle)
-            m_host_runtime_patched[i].store(nullptr, std::memory_order_release);
+        if (m_host_runtime_patched[i] == handle)
+            InterlockedExchangePointer((void* volatile*)&m_host_runtime_patched[i], nullptr);
 }
 
 // The title exe's implicit TLS lives in slot 0, which sludgemu.exe reserves for it (see
@@ -415,7 +415,7 @@ void Loader::init_thread_tls() {
         memcpy(block, m_tls_template, m_tls_template_size);
         memset(block + m_tls_template_size, 0, m_tls_zero_fill);
     }
-    u32 n = m_dll_tls_count.load(std::memory_order_acquire);
+    u32 n = (u32)m_dll_tls_count;
     for (u32 i = 0; i < n; i++) {
         const DllTls& t = m_dll_tls[i];
         // A new thread's donor block holds the donor's own (empty) template, so the title template

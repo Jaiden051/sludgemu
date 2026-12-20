@@ -2,8 +2,6 @@
 
 #include <windows.h>
 
-#include <atomic>
-
 #include "common/types.h"
 #include "loader/pe_image.h"
 #include "loader/tls_donor_pool.h"
@@ -111,8 +109,9 @@ private:
 
     // The module each host runtime DLL was redirected at, by family index (k_host_runtime_dlls in
     // loader.cpp). Zero until that name is in the process; a different handle later means the
-    // module was unloaded and loaded again, and its fresh IAT needs the shims.
-    std::atomic<HMODULE> m_host_runtime_patched[k_host_runtime_dll_count] = {};
+    // module was unloaded and loaded again, and its fresh IAT needs the shims. Written with
+    // InterlockedExchangePointer, read plainly (volatile).
+    HMODULE volatile m_host_runtime_patched[k_host_runtime_dll_count] = {};
 
     // Implicit TLS of the title exe, in sludgemu.exe's reserved slot 0 (see loader/tls_reserve.h).
     PeImage* m_tls_image = nullptr;
@@ -130,9 +129,9 @@ private:
     };
     static constexpr u32 k_max_dll_tls = TlsDonorPool::k_max_slots;
     DllTls m_dll_tls[k_max_dll_tls];
-    // Read by thread attach on other threads, written under m_lock by the DLL's load: release on
-    // publish so a reader that sees the count also sees the entry it names.
-    std::atomic<u32> m_dll_tls_count{0};
+    // Read by thread attach on other threads, written under m_lock by the DLL's load: published with
+    // InterlockedExchange after the entry it names is complete, read plainly (volatile).
+    volatile long m_dll_tls_count = 0;
     TlsDonorPool m_tls_donors;
 
     wchar_t* m_cmdline_w = nullptr;
