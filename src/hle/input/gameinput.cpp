@@ -193,11 +193,6 @@ static bool guid_eq(const GUID& a, const GUID& b) {
 
 // --- Virtual gamepad static metadata -------------------------------------------------------------
 
-static const u8 k_virtual_gamepad_id[32] = {
-    'S', 'L', 'U', 'D', 'G', 'E', 'M', 'U', '-', 'V', 'I', 'R', 'T', 'U', 'A', 'L',
-    '-', 'G', 'A', 'M', 'E', 'P', 'A', 'D', '-', '0', '0', '0', '0', '0', '0', '1',
-};
-
 static const char k_virtual_gamepad_name_str[] = "Xbox Wireless Controller";
 static const GiString k_virtual_gamepad_name = {
     sizeof(k_virtual_gamepad_name_str) - 1,
@@ -1162,10 +1157,6 @@ static const HleExport k_gameinput_exports[] = {
 };
 
 } // namespace
-
-const u8* gameinput_virtual_gamepad_id() {
-    return k_virtual_gamepad_id;
-}
 
 extern const HleModule g_hle_module_gameinput = {"GameInput.dll", k_gameinput_exports,
                                                  ARRAY_COUNT(k_gameinput_exports)};

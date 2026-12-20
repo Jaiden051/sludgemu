@@ -114,6 +114,8 @@ static bool WINAPI XUserUnregisterForDefaultAudioEndpointUtf16Changed(RuntimeSel
 // identity, so its ID only has to be stable and non-zero, and its gamertag is a neutral name.
 
 #define E_GAMEUSER_USER_NOT_FOUND ((HRESULT)0x89245104L)
+#define E_GAMEUSER_FAILED_TO_RESOLVE ((HRESULT)0x89245107L)
+#define E_GAMEUSER_FAILED_TO_GET_TOKEN ((HRESULT)0x89245111L)
 
 #define LOCAL_USER_LOCAL_ID 1ull // the console's local ID for the session's users
 #define LOCAL_USER_GAMERTAG "Player"
@@ -128,6 +130,10 @@ struct LocalUser {
 static LocalUser g_local_user;
 
 typedef LocalUser* UserHandle;
+
+bool xuser_is_local(const void* user) {
+    return user == &g_local_user;
+}
 
 static UserHandle duplicate_user() {
     InterlockedIncrement(&g_local_user.refs);
@@ -158,12 +164,15 @@ static HRESULT WINAPI XUserGetMaxUsers(RuntimeSelf, u32* max_users) {
 }
 
 static const char k_add_user_identity[] = "XUserAddAsync";
+static const char k_add_by_id_identity[] = "XUserAddByIdWithUiAsync";
 
 static HRESULT CALLBACK add_user_provider(XAsyncOp op, const XAsyncProviderData* data) {
     switch (op) {
     case XASYNC_OP_BEGIN:
         return XAsyncSchedule(nullptr, data->async, 0);
     case XASYNC_OP_DO_WORK:
+        if (!data->context)
+            return E_GAMEUSER_USER_NOT_FOUND;
         XAsyncComplete(nullptr, data->async, S_OK, sizeof(UserHandle));
         return S_OK;
     case XASYNC_OP_GET_RESULT:
@@ -176,13 +185,27 @@ static HRESULT CALLBACK add_user_provider(XAsyncOp op, const XAsyncProviderData*
 
 static HRESULT WINAPI XUserAddAsync(RuntimeSelf, u32 options, XAsyncBlock* async) {
     (void)options; // silently or with UI, the default user is already signed in
-    return XAsyncBegin(nullptr, async, nullptr, k_add_user_identity, k_add_user_identity, add_user_provider);
+    return XAsyncBegin(nullptr, async, &g_local_user, k_add_user_identity, k_add_user_identity,
+                       add_user_provider);
 }
 
 static HRESULT WINAPI XUserAddResult(RuntimeSelf, XAsyncBlock* async, UserHandle* user) {
     if (!user)
         return E_INVALIDARG;
     return XAsyncGetResult(nullptr, async, k_add_user_identity, sizeof(UserHandle), user, nullptr);
+}
+
+static HRESULT WINAPI XUserAddByIdWithUiAsync(RuntimeSelf, u64 id, XAsyncBlock* async) {
+    // An invite names a specific account. Never substitute the default user for another XUID.
+    UserHandle user = id == LOCAL_USER_XUID ? &g_local_user : nullptr;
+    return XAsyncBegin(nullptr, async, user, k_add_by_id_identity, k_add_by_id_identity, add_user_provider);
+}
+
+static HRESULT WINAPI XUserAddByIdWithUiResult(RuntimeSelf, XAsyncBlock* async, UserHandle* user) {
+    if (!user)
+        return E_INVALIDARG;
+    *user = nullptr;
+    return XAsyncGetResult(nullptr, async, k_add_by_id_identity, sizeof(UserHandle), user, nullptr);
 }
 
 struct UserLocalId {
@@ -257,21 +280,89 @@ static HRESULT WINAPI XUserGetAgeGroup(RuntimeSelf, UserHandle user, u32* group)
     return S_OK;
 }
 
-// An unrestricted account: every privilege is granted.
+// Privileges come from the network account, not the local save profile. There is no cached
+// decision for this profile, so don't invent an entitlement or a parental restriction.
+static bool valid_privilege_request(UserHandle user, u32 options, u32 privilege) {
+    constexpr u32 all_users = 1;
+    return (user == &g_local_user || (!user && options == all_users)) && options <= all_users &&
+           privilege && privilege <= 255;
+}
+
 static HRESULT WINAPI XUserCheckPrivilege(RuntimeSelf, UserHandle user, u32 options, u32 privilege, bool* has,
                                           u32* deny_reason) {
-    (void)options;
-    (void)privilege;
-    if ((user != &g_local_user && user) || !has)
+    if (!has || !valid_privilege_request(user, options, privilege))
         return E_INVALIDARG;
-    *has = true;
+    *has = false;
     if (deny_reason)
-        *deny_reason = 0;
-    return S_OK;
+        *deny_reason = 0xffffffffu; // Unknown
+    return HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE);
+}
+
+static HRESULT CALLBACK resolve_privilege(XAsyncBlock*) {
+    return E_GAMEUSER_FAILED_TO_RESOLVE;
+}
+
+static HRESULT WINAPI XUserResolvePrivilegeWithUiAsync(RuntimeSelf, UserHandle user, u32 options,
+                                                       u32 privilege, XAsyncBlock* async) {
+    if (!valid_privilege_request(user, options, privilege))
+        return E_INVALIDARG;
+    return XAsyncRun(nullptr, async, resolve_privilege);
+}
+
+static HRESULT WINAPI XUserResolvePrivilegeWithUiResult(RuntimeSelf, XAsyncBlock* async) {
+    return XAsyncGetStatus(nullptr, async, false);
 }
 
 static bool WINAPI XUserIsStoreUser(RuntimeSelf, UserHandle user) {
     return user == &g_local_user;
+}
+
+// Local sign-in provides a save identity, not a network credential. Report this through the
+// operation's queue, not as a failure to start. No request strings or body survive the call.
+static HRESULT CALLBACK token_provider(XAsyncOp op, const XAsyncProviderData* data) {
+    switch (op) {
+    case XASYNC_OP_BEGIN:
+        return XAsyncSchedule(nullptr, data->async, 0);
+    case XASYNC_OP_DO_WORK:
+        return E_GAMEUSER_FAILED_TO_GET_TOKEN;
+    default:
+        return S_OK;
+    }
+}
+
+template <typename Char> struct TokenHeader {
+    const Char* name;
+    const Char* value;
+};
+
+template <typename Char>
+static HRESULT WINAPI XUserGetTokenAndSignatureAsync(RuntimeSelf, UserHandle user, u32 options,
+                                                     const Char* method, const Char* url, usize header_count,
+                                                     const TokenHeader<Char>* headers, usize body_size,
+                                                     const void* body, XAsyncBlock* async) {
+    constexpr u32 valid_options = 1 | 2; // ForceRefresh, AllUsers
+    if (user != &g_local_user || (options & ~valid_options) || !method || !*method || !url || !*url ||
+        (header_count && !headers) || (body_size && !body))
+        return E_INVALIDARG;
+    for (usize i = 0; i < header_count; ++i) {
+        if (!headers[i].name || !headers[i].value)
+            return E_INVALIDARG;
+    }
+    return XAsyncBegin(nullptr, async, nullptr, (void*)&XUserGetTokenAndSignatureAsync<Char>,
+                       "XUserGetTokenAndSignatureAsync", token_provider);
+}
+
+template <typename Char>
+static HRESULT WINAPI XUserGetTokenAndSignatureResult(RuntimeSelf, XAsyncBlock* async, usize size,
+                                                      void* buffer, void** result, usize* used) {
+    if (!result || (size && !buffer))
+        return E_INVALIDARG;
+    *result = nullptr;
+    HRESULT hr = XAsyncGetResult(nullptr, async, (void*)&XUserGetTokenAndSignatureAsync<Char>, size, buffer,
+                                 used);
+    if (SUCCEEDED(hr))
+        *result = buffer;
+    return hr;
 }
 
 // The user never changes, so registered callbacks are never called.
@@ -387,14 +478,14 @@ static const RuntimeMethod k_XUser_methods[] = {
     {18, "XUserGetGamerPictureResult", nullptr},
     {19, "XUserGetAgeGroup", (void*)&XUserGetAgeGroup},
     {20, "XUserCheckPrivilege", (void*)&XUserCheckPrivilege},
-    {21, "XUserResolvePrivilegeWithUiAsync", nullptr},
-    {22, "XUserResolvePrivilegeWithUiResult", nullptr},
-    {23, "XUserGetTokenAndSignatureAsync", nullptr},
-    {24, "XUserGetTokenAndSignatureResultSize", nullptr},
-    {25, "XUserGetTokenAndSignatureResult", nullptr},
-    {26, "XUserGetTokenAndSignatureUtf16Async", nullptr},
-    {27, "XUserGetTokenAndSignatureUtf16ResultSize", nullptr},
-    {28, "XUserGetTokenAndSignatureUtf16Result", nullptr},
+    {21, "XUserResolvePrivilegeWithUiAsync", (void*)&XUserResolvePrivilegeWithUiAsync},
+    {22, "XUserResolvePrivilegeWithUiResult", (void*)&XUserResolvePrivilegeWithUiResult},
+    {23, "XUserGetTokenAndSignatureAsync", (void*)&XUserGetTokenAndSignatureAsync<char>},
+    {24, "XUserGetTokenAndSignatureResultSize", (void*)&XAsyncGetResultSize},
+    {25, "XUserGetTokenAndSignatureResult", (void*)&XUserGetTokenAndSignatureResult<char>},
+    {26, "XUserGetTokenAndSignatureUtf16Async", (void*)&XUserGetTokenAndSignatureAsync<wchar_t>},
+    {27, "XUserGetTokenAndSignatureUtf16ResultSize", (void*)&XAsyncGetResultSize},
+    {28, "XUserGetTokenAndSignatureUtf16Result", (void*)&XUserGetTokenAndSignatureResult<wchar_t>},
     {29, "XUserResolveIssueWithUiAsync", nullptr},
     {30, "XUserResolveIssueWithUiResult", nullptr},
     {31, "XUserResolveIssueWithUiUtf16Async", nullptr},
@@ -403,8 +494,8 @@ static const RuntimeMethod k_XUser_methods[] = {
     {34, "XUserUnregisterForChangeEvent", (void*)&XUserUnregisterForChangeEvent},
     {35, "XUserGetSignOutDeferral", nullptr},
     {36, "XUserCloseSignOutDeferralHandle", nullptr},
-    {37, "XUserAddByIdWithUiAsync", nullptr},
-    {38, "XUserAddByIdWithUiResult", nullptr},
+    {37, "XUserAddByIdWithUiAsync", (void*)&XUserAddByIdWithUiAsync},
+    {38, "XUserAddByIdWithUiResult", (void*)&XUserAddByIdWithUiResult},
     {39, "XUserGetMsaTokenSilentlyAsync", nullptr},
     {40, "XUserGetMsaTokenSilentlyResult", nullptr},
     {41, "XUserGetMsaTokenSilentlyResultSize", nullptr},

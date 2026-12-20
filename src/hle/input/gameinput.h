@@ -32,4 +32,11 @@ struct GiGamepadState {
 };
 
 // Stable non-zero 32-byte APP_LOCAL_DEVICE_ID for the virtual Xbox gamepad.
-const u8* gameinput_virtual_gamepad_id();
+inline constexpr u8 k_virtual_gamepad_id[32] = {
+    'S', 'L', 'U', 'D', 'G', 'E', 'M', 'U', '-', 'V', 'I', 'R', 'T', 'U', 'A', 'L',
+    '-', 'G', 'A', 'M', 'E', 'P', 'A', 'D', '-', '0', '0', '0', '0', '0', '0', '1',
+};
+
+inline const u8* gameinput_virtual_gamepad_id() {
+    return k_virtual_gamepad_id;
+}

@@ -4326,6 +4326,7 @@ void test_pixel_link();
 void test_pad_script();
 void test_task_queue();
 void test_hid_pad();
+void test_user();
 void test_frame_pacing();
 void test_clzero();
 void test_tls_donor();
@@ -4446,6 +4447,7 @@ int main(int argc, char** argv) {
     test_pad_script();
     test_task_queue();
     test_hid_pad();
+    test_user();
     test_frame_pacing();
     test_clzero();
     test_tls_donor();

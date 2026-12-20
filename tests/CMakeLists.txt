@@ -43,6 +43,7 @@ add_executable(sludgemu_tests
     pad_script_test.cpp
     task_queue_test.cpp
     hid_pad_test.cpp
+    user_test.cpp
     sync_span_index_test.cpp
     depth_twins_test.cpp
     srgb_uav_test.cpp
@@ -106,6 +107,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/hle/input/pad_script.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/async.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/task_queue.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/user.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xapu.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xdsp.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xma.cpp
@@ -138,7 +140,7 @@ target_sources(sludgemu_tests PRIVATE ${PROJECT_BINARY_DIR}/src/generated/shader
 add_dependencies(sludgemu_tests sludgemu) # generates shader_translator_hash.h for shader_programs.cpp
 add_dependencies(sludgemu_tests stage_tls_donors) # stages the donor copies the TLS test loads
 target_link_libraries(sludgemu_tests PRIVATE sludge_options sludge_shader opus addrlib agility dxc d3d12 dxgi synchronization
-    hid cfgmgr32)
+    hid cfgmgr32 ole32 runtimeobject)
 add_test(NAME memory COMMAND sludgemu_tests)
 
 # Integration tests: the production runtime's own sources (SLUDGE_RUNTIME_SOURCES, see
