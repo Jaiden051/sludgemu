@@ -8,6 +8,9 @@
 #include <windows.h>
 
 #include "hle/xgameruntime/game_save_store.h"
+#include "hle/xgameruntime/async.h"
+#include "hle/xgameruntime/user.h"
+#include "runtime_test.h"
 #include "test.h"
 
 static void remove_tree(const wchar_t* dir) {
@@ -68,12 +71,50 @@ static bool blob_is(const wchar_t* dir, const char* container, const char* name,
     return same;
 }
 
+extern const RuntimeApi g_runtime_api_XGameSave;
+extern const RuntimeApi g_runtime_api_XUser;
+
+static void test_provider_identity(const wchar_t* temp) {
+    using Find = HRESULT(WINAPI*)(RuntimeSelf, u64, void**);
+    using Init = HRESULT(WINAPI*)(RuntimeSelf, void*, const char*, bool, void**);
+    using Begin = HRESULT(WINAPI*)(RuntimeSelf, void*, const char*, bool, XAsyncBlock*);
+    using Result = HRESULT(WINAPI*)(RuntimeSelf, XAsyncBlock*, void**);
+    using Close = void(WINAPI*)(RuntimeSelf, void*);
+    wchar_t old[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", old, MAX_PATH);
+    CHECK(n < MAX_PATH);
+    if (n >= MAX_PATH || !SetEnvironmentVariableW(L"LOCALAPPDATA", temp)) {
+        CHECK(false);
+        return;
+    }
+    void* user = nullptr;
+    CHECK(runtime_method<Find>(g_runtime_api_XUser, 12)(nullptr, LOCAL_USER_XUID, &user) == S_OK);
+    auto close = runtime_method<Close>(g_runtime_api_XGameSave, 6);
+    void* provider = nullptr;
+    CHECK(runtime_method<Init>(g_runtime_api_XGameSave, 3)(nullptr, user, "", false, &provider) == S_OK);
+    close(nullptr, provider);
+    XAsyncBlock block = {};
+    CHECK(xtask_queue<FnQueueCreate>(12)(nullptr, TASK_DISPATCH_MANUAL, TASK_DISPATCH_MANUAL,
+                                         &block.queue) == S_OK);
+    CHECK(runtime_method<Begin>(g_runtime_api_XGameSave, 4)(nullptr, user, "abc", false, &block) == S_OK);
+    runtime_method<Close>(g_runtime_api_XUser, 4)(nullptr, user);
+    CHECK(xtask_queue<FnQueueDispatch>(16)(nullptr, block.queue, TASK_PORT_WORK, 0));
+    CHECK(runtime_method<Result>(g_runtime_api_XGameSave, 5)(nullptr, &block, &provider) == S_OK);
+    close(nullptr, provider);
+    xtask_queue<FnQueueClose>(17)(nullptr, block.queue);
+    CHECK(SetEnvironmentVariableW(L"LOCALAPPDATA", n ? old : nullptr));
+    wchar_t path[SAVE_PATH_MAX];
+    _snwprintf(path, SAVE_PATH_MAX, L"%s\\sludgemu\\unknown\\saves\\0009000000000001", temp);
+    CHECK(GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES);
+}
+
 void test_game_save() {
     wchar_t temp[MAX_PATH], saves[SAVE_PATH_MAX];
     GetTempPathW(MAX_PATH, temp);
     _snwprintf(saves, SAVE_PATH_MAX, L"\\\\?\\%ssludgemu_save_test_%lu", temp, GetCurrentProcessId());
     remove_tree(saves);
     CreateDirectoryW(saves, nullptr);
+    test_provider_identity(saves + 4); // title_data_dir adds its own extended path prefix
 
     CHECK(save_valid_container_name("Player"));
     CHECK(save_valid_container_name("slots/a_1/save-2.dat"));

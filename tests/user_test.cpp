@@ -3,12 +3,17 @@
 // failure through the operation's queue rather than inventing a token or an entitlement. Everything
 // goes through the runtime's ABI tables, on a manual task queue, so what runs is the production code.
 
+#include <string.h>
+#include "hle/input/gameinput.h"
 #include "hle/xgameruntime/async.h"
 #include "hle/xgameruntime/user.h"
 #include "runtime_test.h"
 #include "test.h"
 
 extern const RuntimeApi g_runtime_api_XUser;
+extern const RuntimeApi g_runtime_api_XUserGamertag;
+extern const RuntimeApi g_runtime_api_XUserDevice;
+extern const RuntimeApi g_runtime_api_XGameSave;
 
 #define E_GAMEUSER_USER_NOT_FOUND     ((HRESULT)0x89245104L)
 #define E_GAMEUSER_FAILED_TO_RESOLVE  ((HRESULT)0x89245107L)
@@ -69,7 +74,7 @@ static void test_find_user() {
     // Another account is not signed in here: no handle is handed out for it.
     void* untouched = (void*)1;
     CHECK(find(nullptr, UNKNOWN_XUID, &untouched) == E_GAMEUSER_USER_NOT_FOUND);
-    CHECK(untouched == (void*)1);
+    CHECK(!untouched);
     CHECK(find(nullptr, LOCAL_USER_XUID, nullptr) == E_INVALIDARG);
 }
 
@@ -215,7 +220,7 @@ struct Listener {
 
 static void CALLBACK on_change(void* context, u64 local_id, u32 event) {
     auto* listener = (Listener*)context;
-    CHECK(local_id == 1);
+    CHECK(local_id == 0x100000002ull);
     listener->received = event;
     CHECK(!xuser<Unsubscribe>(34)(nullptr, listener->token, false));
 }
@@ -226,14 +231,14 @@ static void test_user_events(TaskQueue* queue) {
     auto unsubscribe = xuser<Unsubscribe>(34);
     CHECK(subscribe(nullptr, queue, &first, on_change, &first.token) == S_OK);
     CHECK(subscribe(nullptr, queue, &removed, on_change, &removed.token) == S_OK);
-    xuser_notify_change(3); // gamertag
+    xuser_notify_change(0x100000002ull, 3); // gamertag
     CHECK(!first.received && !removed.received);
     CHECK(unsubscribe(nullptr, removed.token, true));
     run_port(queue, TASK_PORT_COMPLETION);
     run_port(queue, TASK_PORT_COMPLETION);
     CHECK(first.received == 3 && !removed.received);
     CHECK(unsubscribe(nullptr, first.token, false));
-    xuser_notify_change(2);
+    xuser_notify_change(42, 2);
     CHECK(!xtask_queue<FnQueueDispatch>(16)(nullptr, queue, TASK_PORT_COMPLETION, 0));
 }
 
@@ -246,7 +251,89 @@ static void test_offline_fallback() {
     CHECK(xuser_sign_in(missing, "100000000") == E_INVALIDARG);
     HRESULT hr = xuser_sign_in(missing, "0x1234ABCD");
     CHECK(FAILED(hr) && hr != E_INVALIDARG);
-    CHECK(xuser_session_id() == LOCAL_USER_XUID);
+    u64 id;
+    CHECK(xuser_save_id(nullptr, &id) == S_OK && id == LOCAL_USER_XUID);
+}
+
+static void test_selection(TaskQueue* queue) {
+    using Add = HRESULT(WINAPI*)(RuntimeSelf, u32, XAsyncBlock*);
+    using Duplicate = HRESULT(WINAPI*)(RuntimeSelf, void*, void**);
+    using Tag = HRESULT(WINAPI*)(RuntimeSelf, void*, u32, usize, char*, usize*);
+    using SignOut = HRESULT(WINAPI*)(RuntimeSelf, void*, XAsyncBlock*);
+    using Deferral = HRESULT(WINAPI*)(RuntimeSelf, void**);
+    using State = HRESULT(WINAPI*)(RuntimeSelf, void*, u32*);
+    auto tag = runtime_method<Tag>(g_runtime_api_XUserGamertag, 3);
+    auto add = xuser<Add>(7);
+    auto close = xuser<FnCloseHandle>(4);
+    XAsyncBlock block = {};
+    block.queue = queue;
+    const u32 invalid[] = {3, 5, 7, 8};
+    for (u32 options : invalid)
+        CHECK(add(nullptr, options, &block) == E_INVALIDARG);
+    const u32 valid[] = {0, 1, 2, 4, 6};
+    for (u32 options : valid) {
+        CHECK(add(nullptr, options, &block) == S_OK);
+        run_port(queue, TASK_PORT_WORK);
+        void *user = nullptr, *copy = nullptr, *found = nullptr;
+        CHECK(xuser<FnAddByIdResult>(8)(nullptr, &block, &user) == S_OK);
+        CHECK(xuser<Duplicate>(3)(nullptr, user, &copy) == S_OK);
+        close(nullptr, user);
+        u64 id = 0;
+        CHECK(xuser<FnGetId>(9)(nullptr, copy, &id) == S_OK);
+        CHECK(xuser<FnFindUserById>(10)(nullptr, id, &found) == S_OK);
+        CHECK(xuser<FnGetId>(11)(nullptr, found, &id) == S_OK && id == LOCAL_USER_XUID);
+        u32 state = ~0u;
+        CHECK(xuser<State>(14)(nullptr, copy, &state) == S_OK && state == 0);
+        char name[32] = {};
+        usize used = 0;
+        CHECK(tag(nullptr, copy, 1, 1, name, &used) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
+        CHECK(tag(nullptr, copy, 1, sizeof(name), name, &used) == S_OK);
+        CHECK(name[0] && used == strlen(name) + 1);
+        CHECK(tag(nullptr, copy, 2, sizeof(name), name, &used) == S_OK && !name[0] && used == 1);
+        CHECK(!xuser<bool(WINAPI*)(RuntimeSelf)>(47)(nullptr));
+        CHECK(xuser<SignOut>(48)(nullptr, copy, &block) == E_NOTIMPL);
+        close(nullptr, copy);
+        close(nullptr, found);
+    }
+    void* hold = (void*)1;
+    CHECK(xuser<Deferral>(35)(nullptr, &hold) == (HRESULT)0x89245103L && !hold);
+    using Init = HRESULT(WINAPI*)(RuntimeSelf, void*, const char*, bool, void**);
+    using InitAsync = HRESULT(WINAPI*)(RuntimeSelf, void*, const char*, bool, XAsyncBlock*);
+    void* provider = (void*)1;
+    CHECK(runtime_method<Init>(g_runtime_api_XGameSave, 3)(nullptr, (void*)1, "", false, &provider) ==
+          E_INVALIDARG && !provider);
+    CHECK(runtime_method<InitAsync>(g_runtime_api_XGameSave, 4)(nullptr, (void*)1, "", false, &block) ==
+          E_INVALIDARG);
+}
+
+struct Association {
+    u8 device[32];
+    u64 old_id, new_id;
+};
+static void CALLBACK on_association(void* context, const Association* change) {
+    *(Association*)context = *change;
+}
+
+static void test_association(TaskQueue* queue) {
+    using Register = HRESULT(WINAPI*)(RuntimeSelf, TaskQueue*, void*, decltype(&on_association), u64*);
+    using Find = HRESULT(WINAPI*)(RuntimeSelf, const u8*, void**);
+    Association change = {};
+    u64 token;
+    CHECK(runtime_method<Register>(g_runtime_api_XUserDevice, 4)(nullptr, queue, &change,
+                                                                  on_association, &token) == S_OK);
+    CHECK(!change.new_id);
+    run_port(queue, TASK_PORT_COMPLETION);
+    CHECK(!change.old_id && change.new_id);
+    CHECK(!memcmp(change.device, gameinput_virtual_gamepad_id(), sizeof(change.device)));
+    void* user = nullptr;
+    auto find = runtime_method<Find>(g_runtime_api_XUserDevice, 3);
+    CHECK(find(nullptr, change.device, &user) == S_OK);
+    u64 id = 0;
+    CHECK(xuser<FnGetId>(9)(nullptr, user, &id) == S_OK && id == change.new_id);
+    xuser<FnCloseHandle>(4)(nullptr, user);
+    change.device[0] ^= 1;
+    CHECK(find(nullptr, change.device, &user) == E_GAMEUSER_USER_NOT_FOUND && !user);
+    CHECK(runtime_method<Unsubscribe>(g_runtime_api_XUserDevice, 5)(nullptr, token, true));
 }
 
 void test_user() {
@@ -260,6 +347,8 @@ void test_user() {
 
     test_offline_fallback();
     test_user_events(queue);
+    test_selection(queue);
+    test_association(queue);
     test_find_user();
     test_add_by_id(queue);
     test_privileges(queue);

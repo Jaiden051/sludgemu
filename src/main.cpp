@@ -340,10 +340,23 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
 
     if (opt.xbox_sign_in) {
         HRESULT hr = xuser_sign_in(self_dir, title.title_id);
-        if (FAILED(hr))
-            LOG_W("xgr", "Xbox sign-in unavailable (0x%08lx); starting offline", (unsigned long)hr);
-        else
-            LOG_I("xgr", "using the signed-in Windows Gaming Runtime account");
+        if (FAILED(hr)) {
+            const wchar_t* reason = L"Windows could not sign in the selected Xbox user.";
+            if (hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND))
+                reason = L"Windows could not find the Xbox identity. Check the host application's "
+                         L"registered title ID. Signing into the Xbox app alone is not sufficient.";
+            else if (hr == HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND))
+                reason = L"Install the matching sludgemu_account.dll and Windows Gaming Runtime.";
+            else if (hr == E_ACCESSDENIED)
+                reason = L"Access denied. The host must be authorized for the requested title ID.";
+            else if (hr == E_INVALIDARG)
+                reason = L"Check the title ID and that the account DLL matches this build.";
+            _snwprintf(error, ARRAY_COUNT(error), L"Xbox sign-in failed (0x%08lX).\n%s\n\n"
+                       L"To play offline, launch without --xbox-sign-in.", (unsigned long)hr, reason);
+            error_box(L"%s", error);
+            return 1;
+        }
+        LOG_I("xgr", "using the signed-in Windows Gaming Runtime account");
     }
     SetCurrentDirectoryW(title.dir);
     host_timer_init();

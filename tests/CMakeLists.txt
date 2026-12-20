@@ -69,6 +69,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/common/str.cpp
     ${PROJECT_SOURCE_DIR}/src/core/memory.cpp
     ${PROJECT_SOURCE_DIR}/src/core/memory_tracking.cpp
+    ${PROJECT_SOURCE_DIR}/src/core/title.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/console_layout.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/formats.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/image_formats.cpp
@@ -115,6 +116,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xma_decoder.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/agility.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/indirect_check.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/game_save.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/game_save_store.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/launch.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/display_timeout.cpp

@@ -4,8 +4,10 @@
 #include "common/types.h"
 
 // Private DLL boundary. Neither a native XUserHandle nor a native XAsyncBlock is a guest handle.
-// A session is selected once, before any title code runs, and never swaps accounts in flight.
-enum class AccountCall { Token, TokenWide, Picture, ResolvePrivilege, ResolveIssue, ResolveIssueWide };
+// Only a title-authorized provider can supply this table. Selection never retargets a live handle.
+struct AccountUser;
+enum class AccountCall { Token, TokenWide, Picture, ResolvePrivilege, ResolveIssue, ResolveIssueWide,
+                         Add, AddById, SignOut };
 struct AccountRequest {
     AccountCall call;
     u32 options;
@@ -16,23 +18,37 @@ struct AccountRequest {
     const void* headers;
     usize body_size;
     const void* body;
+    AccountUser* user;
+    u64 xuid;
 };
 
 struct AccountOperation;
 using AccountCompletion = void (*)(void* context, HRESULT status, usize bytes);
 struct HostAccount {
     u64 xuid;
-    HRESULT (*state)(u32*);
-    HRESULT (*age)(u32*);
-    HRESULT (*guest)(bool*);
-    HRESULT (*gamertag)(u32, usize, char*, usize*);
-    HRESULT (*privilege)(u32, u32, bool*, u32*);
+    HRESULT (*state)(AccountUser*, u32*);
+    HRESULT (*age)(AccountUser*, u32*);
+    HRESULT (*guest)(AccountUser*, bool*);
+    HRESULT (*gamertag)(AccountUser*, u32, usize, char*, usize*);
+    HRESULT (*privilege)(AccountUser*, u32, u32, bool*, u32*);
     HRESULT (*connectivity)(void*);
     HRESULT (*start)(const AccountRequest&, AccountCompletion, void*, AccountOperation**);
     HRESULT (*result)(AccountOperation*, usize, void*);
     void (*cancel)(AccountOperation*);
     void (*release)(AccountOperation*);
     void (*shutdown)();
+    bool (*valid)(AccountUser*);
+    HRESULT (*duplicate)(AccountUser*, AccountUser**);
+    void (*close)(AccountUser*);
+    s32 (*compare)(AccountUser*, AccountUser*);
+    HRESULT (*max_users)(u32*);
+    HRESULT (*find)(u64, bool by_local_id, AccountUser**);
+    HRESULT (*id)(AccountUser*, bool local, u64*);
+    bool (*store)(AccountUser*);
+    bool (*sign_out_present)();
+    u64 initial_local_id;
+    HRESULT (*deferral)(void**);
+    void (*close_deferral)(void*);
 };
-using AccountChange = void (*)(u32 event);
+using AccountChange = void (*)(u64 local_id, u32 event);
 using AccountSignIn = HRESULT (*)(u32 title_id, HostAccount* account, usize size, AccountChange change);

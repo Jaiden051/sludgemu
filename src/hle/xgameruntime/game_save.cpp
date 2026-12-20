@@ -90,7 +90,7 @@ static void free_update(SaveUpdate* u) {
 
 // --- the work behind each call -----------------------------------------------------------------------
 
-static HRESULT open_provider(const char* config, SaveProvider** out) {
+static HRESULT open_provider(u64 xuid, const char* config, SaveProvider** out) {
     wchar_t saves[MAX_PATH];
     if (!title_data_dir(L"saves", saves, MAX_PATH))
         return E_SAVE_NO_ACCESS;
@@ -101,7 +101,7 @@ static HRESULT open_provider(const char* config, SaveProvider** out) {
     if (!p)
         return E_OUTOFMEMORY;
     SavesLock lock;
-    if (!save_open_provider(prefixed, xuser_session_id(), config, p->root, SAVE_PATH_MAX)) {
+    if (!save_open_provider(prefixed, xuid, config, p->root, SAVE_PATH_MAX)) {
         free(p);
         return E_SAVE_NO_ACCESS;
     }
@@ -237,6 +237,7 @@ static const char* const k_op_names[] = {
 
 struct SaveOp {
     SaveOpKind kind;
+    u64 xuid; // Captured at submission, before the user handle can close or selection can change.
     const SaveProvider* provider;
     const SaveContainerHandle* container;
     const SaveUpdate* update;
@@ -264,7 +265,7 @@ static HRESULT run_op(SaveOp* op, usize* result_size) {
     *result_size = 0;
     switch (op->kind) {
     case OP_INITIALIZE:
-        hr = open_provider(op->text, &op->made);
+        hr = open_provider(op->xuid, op->text, &op->made);
         *result_size = sizeof(SaveProvider*);
         break;
     case OP_QUOTA:
@@ -359,12 +360,19 @@ static HRESULT WINAPI XGameSaveInitializeProvider(RuntimeSelf, void* user, const
     if (!provider)
         return E_INVALIDARG;
     *provider = nullptr;
-    return open_provider(config, provider);
+    u64 xuid;
+    HRESULT hr = xuser_save_id(user, &xuid);
+    return FAILED(hr) ? hr : open_provider(xuid, config, provider);
 }
 
 static HRESULT WINAPI XGameSaveInitializeProviderAsync(RuntimeSelf, void* user, const char* config,
                                                        bool sync_on_demand, XAsyncBlock* async) {
+    u64 xuid;
+    HRESULT hr = xuser_save_id(user, &xuid);
+    if (FAILED(hr))
+        return hr;
     SaveOp* op = new_op(OP_INITIALIZE);
+    op->xuid = xuid;
     op->text = config ? copy_string(config) : nullptr;
     return begin_op(op, async);
 }

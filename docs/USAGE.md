@@ -61,10 +61,19 @@ does not register the guest's package or copy its configuration to the host.
 Only run trusted titles: the title runs in the same process and can access the
 signed-in account, and crash dumps from such a run are sensitive.
 
-If the DLL or sign-in is unavailable, sludgemu logs a warning and starts
-offline. Saves are partitioned by XUID, with no migration of existing saves
-and no cloud sync. Sign-in does not imply online play; online compatibility is
-not claimed.
+With `--xbox-sign-in`, the launch requires a successful native sign-in. If the
+DLL is missing or sign-in fails, sludgemu shows an actionable dialog with the
+error code and stops before running the guest. Omit the flag to play offline.
+Saves are partitioned by XUID, with no migration of existing saves and no
+cloud sync. Sign-in does not imply online play; online compatibility is not
+claimed.
+
+For an authorized launch the title can request account selection through
+XUser. Changing the selected user doesn't move open saves to the new account.
+A launcher browser login would require a separately registered application,
+a registered redirect URI and approval for the requested Xbox services.
+That consent would identify a launcher profile only; it cannot authorize
+a title or supply that title's request signatures.
 
 ## Environment variables
 
