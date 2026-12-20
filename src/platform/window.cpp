@@ -7,6 +7,7 @@
 #include "common/str.h"
 #include "gpu/overlay.h"
 #include "hle/kernel/overrides.h"
+#include "hle/xgameruntime/display_timeout.h"
 
 #define MIN_CLIENT_WIDTH 320
 #define MIN_CLIENT_HEIGHT 180
@@ -195,6 +196,10 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SYSKEYUP:
         if (wp == g_window.overlay_key->vk || wp == g_window.settings_key->vk)
             return 0;
+        break;
+    case WM_ACTIVATE:
+        if (hwnd == g_window.hwnd)
+            display_timeout_set_active(LOWORD(wp) != WA_INACTIVE);
         break;
     case WM_SHOWWINDOW:
         if (wp && window_is_fullscreen() && g_window.fullscreen_message)

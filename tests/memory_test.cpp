@@ -4323,6 +4323,7 @@ void test_root_deserializer();
 void test_queue_abi();
 void test_command_list_abi();
 void test_pixel_link();
+void test_launch();
 void test_pad_script();
 void test_task_queue();
 void test_hid_pad();
@@ -4444,6 +4445,7 @@ int main(int argc, char** argv) {
     test_queue_abi();
     test_command_list_abi();
     test_pixel_link();
+    test_launch();
     test_pad_script();
     test_task_queue();
     test_hid_pad();

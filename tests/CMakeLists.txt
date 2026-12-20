@@ -40,6 +40,7 @@ add_executable(sludgemu_tests
     rt_standin_test.cpp
     view_records_test.cpp
     placed_targets_test.cpp
+    launch_test.cpp
     pad_script_test.cpp
     task_queue_test.cpp
     hid_pad_test.cpp
@@ -115,6 +116,8 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/gpu/agility.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/indirect_check.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/game_save_store.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/launch.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/display_timeout.cpp
     ${PROJECT_SOURCE_DIR}/src/loader/tls_donor_pool.cpp
 )
 sludge_shader(sludgemu_tests ../src/gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_cs)

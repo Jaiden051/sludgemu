@@ -10,6 +10,8 @@
 #include "core/console_profile.h"
 #include "core/title.h"
 #include "gpu/presenter.h"
+#include "hle/xgameruntime/display_timeout.h"
+#include "hle/xgameruntime/launch.h"
 
 // --- XGame ---------------------------------------------------------------------------------------
 
@@ -324,9 +326,9 @@ static const GUID k_XLaunch_iids[] = {
     {0x1b339674, 0x328d, 0x4283, {0xa2, 0x00, 0x31, 0x71, 0xf1, 0x8d, 0x36, 0x39}},
 };
 static const RuntimeMethod k_XLaunch_methods[] = {
-    {3, "XLaunchUri", nullptr},
-    {4, "XDisplayAcquireTimeoutDeferral", nullptr},
-    {5, "XDisplayCloseTimeoutDeferralHandle", nullptr},
+    {3, "XLaunchUri", (void*)&XLaunchUri},
+    {4, "XDisplayAcquireTimeoutDeferral", (void*)&XDisplayAcquireTimeoutDeferral},
+    {5, "XDisplayCloseTimeoutDeferralHandle", (void*)&XDisplayCloseTimeoutDeferralHandle},
 };
 extern const RuntimeApi g_runtime_api_XLaunch =
     RUNTIME_API("XLaunch", &k_XLaunch_provider, k_XLaunch_iids, k_XLaunch_methods);

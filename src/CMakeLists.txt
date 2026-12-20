@@ -274,6 +274,10 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/xgameruntime/async.h
     hle/xgameruntime/async.cpp
     hle/xgameruntime/system.cpp
+    hle/xgameruntime/display_timeout.cpp
+    hle/xgameruntime/display_timeout.h
+    hle/xgameruntime/launch.cpp
+    hle/xgameruntime/launch.h
     hle/xgameruntime/user.cpp
     hle/xgameruntime/game_save.cpp
     hle/xgameruntime/game_save_store.h
@@ -394,7 +398,7 @@ add_custom_command(OUTPUT ${overlay_icon}
     COMMENT "Embedding sludgemu32.png as overlay icon pixels")
 target_sources(sludgemu PRIVATE ${overlay_icon})
 target_link_libraries(sludgemu PRIVATE sludge_shader agility sludge_options shell32 user32 hid cfgmgr32 winmm synchronization delayimp
-    dstorage libdeflate::libdeflate_static opus addrlib xaudio2 d3d12 dxgi dxc fidelityfx streamline_headers imgui implot)
+    runtimeobject dstorage libdeflate::libdeflate_static opus addrlib xaudio2 d3d12 dxgi dxc fidelityfx streamline_headers imgui implot)
 
 # Loaded only when a title uses DirectStorage or XAudio2.
 target_link_options(sludgemu PRIVATE /DELAYLOAD:dstorage.dll /DELAYLOAD:xaudio2_9.dll)
