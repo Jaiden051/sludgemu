@@ -336,6 +336,12 @@ static void log_timeout_detection() {
           has_delay ? delay_text : "unset (2 s)");
 }
 
+static u32 g_device_sdk_version;
+
+u32 console_device_sdk_version() {
+    return g_device_sdk_version;
+}
+
 HRESULT console_create_device(void* adapter, const ConsoleDeviceParams* params, REFIID iid, void** out) {
     if (!params)
         return E_INVALIDARG;
@@ -344,6 +350,7 @@ HRESULT console_create_device(void* adapter, const ConsoleDeviceParams* params, 
           params->graphics_queue_ring_bytes);
 
     if (!g_device) {
+        g_device_sdk_version = params->version;
         ID3D12Device13* desktop = gpu_device();
         if (!desktop)
             return DXGI_ERROR_UNSUPPORTED;

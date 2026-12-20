@@ -4319,6 +4319,7 @@ void test_command_fixups();
 void test_profile();
 void test_overlay();
 void test_root_deserializer();
+void test_queue_abi();
 void test_pixel_link();
 void test_pad_script();
 void test_hid_pad();
@@ -4434,6 +4435,7 @@ int main(int argc, char** argv) {
     test_dlss_params();
     test_command_fixups();
     test_root_deserializer();
+    test_queue_abi();
     test_pixel_link();
     test_pad_script();
     test_hid_pad();

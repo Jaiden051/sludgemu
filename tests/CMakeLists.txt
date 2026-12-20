@@ -51,6 +51,7 @@ add_executable(sludgemu_tests
     dlss_params_test.cpp
     command_fixups_test.cpp
     root_deserializer_test.cpp
+    queue_abi_test.cpp
     pixel_link_test.cpp
     game_save_test.cpp
     profile_test.cpp
@@ -94,6 +95,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/gpu/depth_plane_pass.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/command_args.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/command_fixups.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/d3d12/d3d12_tables.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/console_object.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/root_deserializer.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/pixel_link.cpp

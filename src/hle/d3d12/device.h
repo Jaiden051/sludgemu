@@ -28,6 +28,8 @@ struct ConsoleDeviceParams {
 static_assert(sizeof(ConsoleDeviceParams) == 80, "console device parameters layout");
 
 HRESULT console_create_device(void* adapter, const ConsoleDeviceParams* params, REFIID iid, void** out);
+// SDK version the title passed to D3D12XboxCreateDevice.
+u32 console_device_sdk_version();
 
 // Device entries beyond creating the core objects (device_x.cpp): resource and pipeline variants,
 // residency, features, footprints, and the console's debugging and tuning entries.
