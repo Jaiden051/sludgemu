@@ -98,6 +98,7 @@ export interface LauncherState {
   defaults: Profile;
   profiles: { [id: string]: Profile };
   hotkeys: Hotkeys;
+  offlineSaves: boolean;
 }
 
 export interface Diagnostics {

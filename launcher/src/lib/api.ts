@@ -89,6 +89,10 @@ export function saveDefaults(profile: Profile, hotkeys: Hotkeys): Promise<void> 
   return call("save_defaults", { profile, hotkeys }) as Promise<void>;
 }
 
+export function saveOfflineSaves(offline: boolean): Promise<void> {
+  return call("save_offline_saves", { offline }) as Promise<void>;
+}
+
 export interface LaunchPreview {
   exeLabel: string;
   titlePathLabel: string;

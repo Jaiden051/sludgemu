@@ -161,6 +161,18 @@ async fn save_defaults(app: tauri::AppHandle, profile: Profile, hotkeys: Hotkeys
     .map_err(|e| format!("Save failed: {}", e))?
 }
 
+#[tauri::command]
+async fn save_offline_saves(app: tauri::AppHandle, offline: bool) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        config::with_config(&app, true, |cfg| {
+            cfg.offline_saves = offline;
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| format!("Save failed: {}", e))?
+}
+
 /// Rust-owned launch preview (args + env) for the UI; the frontend has no
 /// second copy of the CLI mapping.
 #[tauri::command]
@@ -290,6 +302,7 @@ pub fn run() {
             clear_artwork_cache,
             open_app_data_folder,
             save_defaults,
+            save_offline_saves,
             preview_launch,
             launch_title,
             achievements::get_openxbl_status,

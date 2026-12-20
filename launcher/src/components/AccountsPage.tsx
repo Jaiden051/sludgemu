@@ -1,46 +1,72 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CircleUserRound, LoaderCircle, RefreshCw } from "lucide-react";
-import { accountAction, cancelAccount } from "@/lib/api";
+import { accountAction, cancelAccount, saveOfflineSaves } from "@/lib/api";
 import type { AccountAction, AccountProfile } from "@/lib/api";
+import { profileNotice } from "@/lib/account";
 import type { TitleEntry } from "@/lib/types";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
 // Keep the request alive across tab changes. Only verified profile data reaches the webview.
-interface AccountState {
+interface AccountSnapshot {
   profile: AccountProfile | null;
-  busy: AccountAction | null;
   error: string;
+}
+
+interface AccountState extends AccountSnapshot {
+  busy: AccountAction | null;
   offline: boolean;
   setOffline: (offline: boolean) => void;
   run: (action: AccountAction) => Promise<void>;
   cancel: () => Promise<void>;
+  // The outcome of the request in flight, if any: Play waits for a restore rather than refusing.
+  settled: () => Promise<AccountSnapshot>;
 }
 
-export function useAccount(): AccountState {
+// `savedOffline`: the offline choice from the launcher settings, once they are loaded.
+export function useAccount(savedOffline: boolean | undefined): AccountState {
   const [profile, setProfile] = useState<AccountProfile | null>(null);
   const [busy, setBusy] = useState<AccountAction | null>("restore");
-  const [offline, setOffline] = useState(false);
+  const [offline, setOfflineState] = useState(false);
   const [error, setError] = useState("");
-  const pending = useRef(false);
-  const run = useCallback(async (action: AccountAction) => {
-    if (pending.current) return;
-    pending.current = true;
+  const pending = useRef<Promise<void> | null>(null);
+  const latest = useRef<AccountSnapshot>({ profile: null, error: "" });
+  useEffect(() => {
+    if (savedOffline !== undefined) setOfflineState(savedOffline);
+  }, [savedOffline]);
+  // Remembered across launcher starts; a failure to store it leaves this session's choice in place.
+  const setOffline = useCallback((next: boolean) => {
+    setOfflineState(next);
+    saveOfflineSaves(next).catch((e) => setError(`Offline choice not saved: ${String(e)}`));
+  }, []);
+  const run = useCallback((action: AccountAction) => {
+    if (pending.current) return pending.current;
     setBusy(action);
     setError("");
-    try {
-      const next = await accountAction(action);
-      // A declined switch leaves the existing account and its protected grant intact.
-      if (!next.error || next.name || action === "restore") setProfile(next);
-      if (next.ready && (action === "signin" || action === "xbox")) setOffline(false);
+    const request = (async () => {
+      // The helper missing or failing leaves no verified profile: Play uses offline saves then.
+      const next: AccountSnapshot = { profile: action === "restore" ? null : latest.current.profile, error: "" };
+      try {
+        const answer = await accountAction(action);
+        // A declined switch leaves the existing account and its protected grant intact.
+        if (!answer.error || answer.name || action === "restore") next.profile = answer;
+        if (answer.ready && (action === "signin" || action === "xbox")) setOffline(false);
+        next.error = answer.error;
+      } catch (e) {
+        next.error = String(e);
+      }
+      latest.current = next;
+      setProfile(next.profile);
       setError(next.error);
-    } catch (e) {
-      if (action === "restore") setProfile(null);
-      setError(String(e));
-    } finally {
-      pending.current = false;
+      pending.current = null;
       setBusy(null);
-    }
+    })();
+    pending.current = request;
+    return request;
+  }, [setOffline]);
+  const settled = useCallback(async () => {
+    while (pending.current) await pending.current;
+    return latest.current;
   }, []);
   useEffect(() => {
     void run("restore");
@@ -50,7 +76,14 @@ export function useAccount(): AccountState {
     const timer = window.setTimeout(() => void run("restore"), 45 * 60 * 1000);
     return () => window.clearTimeout(timer);
   }, [profile, busy, error, run]);
-  return { profile, busy, error, offline, setOffline, run, cancel: () => cancelAccount().catch((e) => setError(String(e))) };
+  return { profile, busy, error, offline, setOffline, run, settled,
+    cancel: () => cancelAccount().catch((e) => setError(String(e))) };
+}
+
+// Above the library: a signed-in profile that could not be verified. Play still works, with offline saves.
+export function AccountNotice({ account }: { account: AccountState }) {
+  const text = account.busy ? "" : profileNotice(account.offline, account.profile, account.error);
+  return text ? <p role="status" className="border-b border-border px-4 py-2 text-xs text-muted-foreground">{text}</p> : null;
 }
 
 interface Props {
@@ -98,21 +131,20 @@ export function AccountsPage({ account, titles, launching, onNativeLaunch }: Pro
               {profile.tag ? <><RefreshCw />Refresh profile</> : "Connect Xbox"}
             </Button> : null}
           </div>
-          {profile?.name || error ? (
-            <div className="space-y-2 p-5">
-              <label className="flex items-center gap-2 text-sm font-medium">
-                <input type="checkbox" checked={account.offline} disabled={launching}
-                  onChange={(e) => account.setOffline(e.target.checked)} />
-                Use my offline saves for this launch
-              </label>
-              <p className="text-xs leading-relaxed text-muted-foreground">
-                {account.offline ? "Play will use the original offline player." :
-                  !profile?.ready ? "Refresh your account or choose offline saves before playing." :
-                  profile.xuid ? "Play uses this Xbox profile, its own saves and the assigned controller. Online services require separate game authorization." :
-                  "Play uses separate local saves for this Microsoft account. Connect Xbox to share your gamertag and use Xbox profile saves."}
-              </p>
-            </div>
-          ) : null}
+          <div className="space-y-2 p-5">
+            <label className="flex items-center gap-2 text-sm font-medium">
+              <input type="checkbox" checked={account.offline} disabled={launching}
+                onChange={(e) => account.setOffline(e.target.checked)} />
+              Always use my offline saves
+            </label>
+            <p className="text-xs leading-relaxed text-muted-foreground">
+              {account.offline ? "Play uses the original offline player." :
+                !profile?.ready ? (profile?.name ? "Not verified: Play uses offline saves until refreshed." :
+                  "Play uses offline saves.") :
+                profile.xuid ? "Play uses this Xbox profile, its own saves and the assigned controller. Online services require separate game authorization." :
+                "Play uses separate local saves for this Microsoft account. Connect Xbox to share your gamertag and use Xbox profile saves."}
+            </p>
+          </div>
           {busy || error ? (
             <div role="status" className="flex items-center gap-3 px-5 py-3 text-xs">
               {busy ? <LoaderCircle className="size-4 animate-spin text-primary" /> : null}

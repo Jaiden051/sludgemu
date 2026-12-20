@@ -22,6 +22,7 @@ import {
   saveDefaults,
   saveProfile,
 } from "@/lib/api";
+import { playMode } from "@/lib/account";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -38,7 +39,7 @@ import { AddGameDialog, GameDialog, ManageDialog, TechDialog } from "@/component
 import { GameSettingsPage } from "@/components/GameSettingsPage";
 import type { ConfirmState } from "@/components/GameSettingsPage";
 import { SettingsPage } from "@/components/SettingsPage";
-import { AccountsPage, useAccount } from "@/components/AccountsPage";
+import { AccountNotice, AccountsPage, useAccount } from "@/components/AccountsPage";
 import { VirtualGrid } from "@/components/VirtualGrid";
 import { DiagnosticsPanel } from "@/components/DiagnosticsPanel";
 
@@ -68,7 +69,7 @@ export function App() {
   const [confirmDialog, setConfirmDialog] = useState<ConfirmState | null>(null);
   const [removeTarget, setRemoveTarget] = useState<TitleEntry | null>(null);
   const [formDirty, setFormDirty] = useState(false);
-  const account = useAccount();
+  const account = useAccount(state?.offlineSaves);
 
   useEffect(() => {
     getState()
@@ -180,14 +181,16 @@ export function App() {
     try {
       const saved = state?.profiles[id] ?? state?.defaults;
       if (saved && !sameProfile(draft, saved)) await saveProfile(id, draft);
+      let profile = account.profile;
       if (!xboxSignIn && !account.offline) {
-        if (account.busy) throw new Error("Wait for the account check to finish before playing.");
-        if (!account.profile?.ready && (account.error || account.profile?.name))
-          throw new Error("Open Accounts to refresh your profile or select offline saves.");
+        // A sign-in the user started is theirs to finish; a restore is only waited for. Without a verified
+        // profile afterwards (no session, helper missing or failed) Play uses offline saves: the Accounts
+        // page and the library notice say why.
+        if (account.busy && account.busy !== "restore")
+          throw new Error("Finish the account request in Accounts first.");
+        profile = (await account.settled()).profile;
       }
-      const mode = xboxSignIn
-        ? (account.profile?.xuid ? "linked" : "native")
-        : (!account.offline && account.profile?.ready ? "profile" : "offline");
+      const mode = xboxSignIn ? (profile?.xuid ? "linked" : "native") : playMode(account.offline, profile);
       await launchTitle(id, mode);
       await getCurrentWindow().close();
     } catch (e) {
@@ -298,6 +301,9 @@ export function App() {
               transition={{ duration: 0.15 }}
               className="flex min-h-0 flex-1 flex-col"
             >
+              {tab === "library" ? (
+                <AccountNotice account={account} />
+              ) : null}
               {tab === "library" ? (
                 editorTitle ? (
                   <GameSettingsPage

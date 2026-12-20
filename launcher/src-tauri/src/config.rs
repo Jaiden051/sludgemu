@@ -181,6 +181,7 @@ pub struct LauncherState {
     pub defaults: Profile,
     pub profiles: BTreeMap<String, Profile>,
     pub hotkeys: Hotkeys,
+    pub offline_saves: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,6 +193,9 @@ pub struct ConfigFile {
     pub profiles: BTreeMap<String, Profile>,
     #[serde(default)]
     pub hotkeys: Hotkeys,
+    /// Play with the original offline player even when a launcher profile is signed in.
+    #[serde(default)]
+    pub offline_saves: bool,
 }
 
 impl Default for ConfigFile {
@@ -202,6 +206,7 @@ impl Default for ConfigFile {
             titles: Vec::new(),
             profiles: BTreeMap::new(),
             hotkeys: Hotkeys::default(),
+            offline_saves: false,
         }
     }
 }
@@ -296,6 +301,7 @@ pub fn load_state(app: &tauri::AppHandle) -> Result<LauncherState, String> {
             defaults: cfg.defaults.clone(),
             profiles: cfg.profiles.clone(),
             hotkeys: cfg.hotkeys.clone(),
+            offline_saves: cfg.offline_saves,
         })
     })
 }
@@ -366,6 +372,21 @@ mod tests {
     #[test]
     fn default_profile_validates() {
         validate_profile(&Profile::default()).unwrap();
+    }
+
+    #[test]
+    fn offline_saves_choice_persists() {
+        let dir = std::env::temp_dir().join(format!("sludgemu-launcher-test-{}", std::process::id()));
+        let path = dir.join("launcher.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        // A config written before the choice existed loads with it off.
+        std::fs::write(&path, r#"{"version":1,"defaults":{},"titles":[],"profiles":{}}"#).unwrap();
+        let mut cfg = load_config(&path).unwrap();
+        assert!(!cfg.offline_saves);
+        cfg.offline_saves = true;
+        save_config(&path, &cfg).unwrap();
+        assert!(load_config(&path).unwrap().offline_saves);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
