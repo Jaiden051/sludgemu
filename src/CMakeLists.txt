@@ -279,6 +279,7 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/xgameruntime/launch.cpp
     hle/xgameruntime/launch.h
     hle/xgameruntime/user.cpp
+    hle/xgameruntime/launcher_profile.cpp
     hle/xgameruntime/game_save.cpp
     hle/xgameruntime/game_save_store.h
     hle/xgameruntime/game_save_store.cpp

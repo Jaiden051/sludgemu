@@ -125,7 +125,7 @@ void test_game_save() {
     CHECK(!save_valid_container_name("a..b"));
 
     wchar_t root[SAVE_PATH_MAX];
-    CHECK(save_open_provider(saves, 0x0009000000000001ull, "", root, SAVE_PATH_MAX));
+    CHECK(save_open_provider(saves, L"0009000000000001", "", root, SAVE_PATH_MAX));
     wchar_t expected_root[SAVE_PATH_MAX];
     _snwprintf(expected_root, SAVE_PATH_MAX, L"%s\\0009000000000001\\default\\", saves);
     CHECK(wcscmp(root, expected_root) == 0);
@@ -145,7 +145,7 @@ void test_game_save() {
     CHECK(blob_is(dir, "Player", "checkpoint", "one"));
     // A different sign-in must neither inherit nor overwrite the offline checkpoint.
     wchar_t other_root[SAVE_PATH_MAX], other_dir[SAVE_PATH_MAX];
-    CHECK(save_open_provider(saves, 0x0009000000000002ull, "", other_root, SAVE_PATH_MAX));
+    CHECK(save_open_provider(saves, L"0009000000000002", "", other_root, SAVE_PATH_MAX));
     save_container_dir(other_root, "Player", other_dir, SAVE_PATH_MAX);
     CHECK(save_container_read(other_dir, "Player", &c) == S_FALSE);
     SaveChange separate = put("checkpoint", "other");
@@ -224,7 +224,7 @@ void test_game_save() {
     write(path, "Old", 3);
     _snwprintf(path, SAVE_PATH_MAX, L"%s\\blob%%2E1", old);
     write(path, "old data", 8);
-    CHECK(save_open_provider(saves, 0x0009000000000001ull, nullptr, root, SAVE_PATH_MAX));
+    CHECK(save_open_provider(saves, L"0009000000000001", nullptr, root, SAVE_PATH_MAX));
     CHECK(!exists(old));
     save_container_dir(root, "Old/slot", dir2, SAVE_PATH_MAX);
     CHECK(blob_is(dir2, "Old/slot", "blob.1", "old data"));

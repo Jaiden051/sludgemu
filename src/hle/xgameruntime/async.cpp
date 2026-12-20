@@ -63,7 +63,7 @@ static void state_add_ref(AsyncState* s) {
 static void state_release(AsyncState* s) {
     if (InterlockedDecrement(&s->refs) == 0) {
         if (s->account_op)
-            g_host_account.release(s->account_op);
+            g_account.native.release(s->account_op);
         task_queue_release(s->queue);
         free(s);
     }
@@ -208,7 +208,7 @@ enum : LONG { ACCOUNT_STARTING, ACCOUNT_STARTED, ACCOUNT_CANCEL_REQUESTED };
 
 static void cancel_account(AsyncState* s) {
     if (!s->completing)
-        g_host_account.cancel(s->account_op);
+        g_account.native.cancel(s->account_op);
     complete(s, E_ABORT, 0);
 }
 
@@ -219,7 +219,7 @@ static HRESULT CALLBACK account_provider(XAsyncOp op, const XAsyncProviderData* 
         s->context = s;
         state_add_ref(s); // submission: completion can run inline before start returns
         state_add_ref(s); // host completion
-        HRESULT hr = g_host_account.start(*request, account_completed, s, &s->account_op);
+        HRESULT hr = g_account.native.start(*request, account_completed, s, &s->account_op);
         if (FAILED(hr))
             state_release(s); // no host callback
         else if (InterlockedCompareExchange(&s->account_phase, ACCOUNT_STARTED, ACCOUNT_STARTING) ==
@@ -230,7 +230,7 @@ static HRESULT CALLBACK account_provider(XAsyncOp op, const XAsyncProviderData* 
     }
     auto* s = (AsyncState*)data->context;
     if (op == XASYNC_OP_GET_RESULT)
-        return g_host_account.result(s->account_op, data->buffer_size, data->buffer);
+        return g_account.native.result(s->account_op, data->buffer_size, data->buffer);
     return S_OK;
 }
 

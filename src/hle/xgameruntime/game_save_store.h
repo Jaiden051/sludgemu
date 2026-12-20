@@ -45,9 +45,9 @@
 // and has no "..", 256 characters at most.
 bool save_valid_container_name(const char* name);
 
-// The folder of the provider for user `xuid` and service configuration `config` (null or empty: none)
+// The folder for a provider-generated user key and service configuration `config` (null or empty: none)
 // under `saves` (with a trailing backslash), created. Converts containers of the older layout.
-bool save_open_provider(const wchar_t* saves, u64 xuid, const char* config, wchar_t* root, usize cap);
+bool save_open_provider(const wchar_t* saves, const wchar_t* user, const char* config, wchar_t* root, usize cap);
 
 // The folder of container `name` under provider folder `root` (trailing backslash), without one.
 void save_container_dir(const wchar_t* root, const char* name, wchar_t* out, usize cap);

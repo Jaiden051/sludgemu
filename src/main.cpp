@@ -58,6 +58,7 @@
 struct Options {
     bool console;
     bool xbox_sign_in;
+    bool launcher_profile;
     bool break_on_stub;
     bool gpu_debug;
     bool gpu_dred;
@@ -150,6 +151,8 @@ static bool parse_options(int argc, wchar_t** argv, Options* opt) {
             opt->console = true;
         } else if (wcscmp(a, L"--xbox-sign-in") == 0) {
             opt->xbox_sign_in = true;
+        } else if (wcscmp(a, L"--launcher-profile") == 0) {
+            opt->launcher_profile = true;
         } else if (wcsncmp(a, L"--upscaler=", 11) == 0) {
             const wchar_t* mode = a + 11;
             if (wcscmp(mode, L"fsr") != 0 && wcscmp(mode, L"dlss") != 0) {
@@ -306,6 +309,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
             L"Usage: sludgemu.exe [--console] [--log-level=LEVEL] <package directory | title exe> [-- args]",
             L"sludgemu", MB_OK | MB_ICONINFORMATION);
         return 1;
+    }
+
+    // Consume the private launch pipe before console allocation or guest code can change stdin.
+    if (opt.launcher_profile) {
+        HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+        if (opt.xbox_sign_in || !xuser_read_profile(input)) {
+            error_box(L"%s", L"Cannot load the selected launcher profile. Check Accounts before playing.");
+            return 1;
+        }
+        SetStdHandle(STD_INPUT_HANDLE, nullptr);
+        CloseHandle(input);
     }
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

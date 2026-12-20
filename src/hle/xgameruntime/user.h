@@ -2,7 +2,26 @@
 
 #include "hle/xgameruntime/host_account.h"
 
-extern HostAccount g_host_account;
+enum class AccountKind { Offline, Microsoft, XboxProfile, NativeGdk };
+
+struct ProfileImage {
+    const u8* png;
+    u32 size;
+};
+
+// A launch pins exactly one provider. Only NativeGdk has title-service capabilities.
+struct AccountProvider {
+    AccountKind kind;
+    HostAccount native;
+    u64 local_xuid;
+    char tags[4][101];
+    ProfileImage pictures[4];
+    wchar_t microsoft_folder[69];
+    volatile LONG state;
+    bool native_session() const { return kind == AccountKind::NativeGdk; }
+};
+extern AccountProvider g_account;
+bool xuser_read_profile(HANDLE pipe);
 HRESULT xuser_sign_in(const wchar_t* exe_dir, const char* title_id);
 void xuser_notify_change(u64 local_id, u32 event);
 
@@ -11,5 +30,8 @@ void xuser_notify_change(u64 local_id, u32 event);
 // in them), so saves move between layers unchanged.
 #define LOCAL_USER_XUID 0x0009000000000001ull
 
-HRESULT xuser_save_id(const void* user, u64* xuid);
+struct SaveOwner {
+    wchar_t folder[69];
+};
+HRESULT xuser_save_owner(const void* user, SaveOwner* owner);
 bool xuser_is_local(const void* user);

@@ -273,8 +273,8 @@ static_assert(sizeof(NetworkingConnectivityHint) == 16, "NetworkingConnectivityH
 static HRESULT WINAPI XNetworkingGetConnectivityHint(RuntimeSelf, NetworkingConnectivityHint* hint) {
     if (!hint)
         return E_INVALIDARG;
-    if (g_host_account.xuid)
-        return g_host_account.connectivity(hint);
+    if (g_account.native_session())
+        return g_account.native.connectivity(hint);
     memset(hint, 0, sizeof(*hint));
     hint->connectivity_level = 1; // None
     hint->network_initialized = true;

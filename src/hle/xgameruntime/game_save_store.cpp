@@ -713,9 +713,8 @@ static void migrate(const wchar_t* root, const char* name, const wchar_t* old) {
     LOG_I("xgr", "game save: container %s moved to the versioned layout", name);
 }
 
-bool save_open_provider(const wchar_t* saves, u64 xuid, const char* config, wchar_t* root, usize cap) {
-    wchar_t user[24], folder[SAVE_PATH_MAX];
-    _snwprintf(user, 24, L"%016llX", xuid);
+bool save_open_provider(const wchar_t* saves, const wchar_t* user, const char* config, wchar_t* root, usize cap) {
+    wchar_t folder[SAVE_PATH_MAX];
     // An empty id names no configuration: as a folder it would be the user's folder itself.
     encode_name(config && config[0] ? config : "default", folder, SAVE_PATH_MAX, SAVE_PATH_MAX);
     wchar_t path[SAVE_PATH_MAX];

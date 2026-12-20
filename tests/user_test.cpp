@@ -3,6 +3,8 @@
 // failure through the operation's queue rather than inventing a token or an entitlement. Everything
 // goes through the runtime's ABI tables, on a manual task queue, so what runs is the production code.
 
+#include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include "hle/input/gameinput.h"
 #include "hle/xgameruntime/async.h"
@@ -251,8 +253,8 @@ static void test_offline_fallback() {
     CHECK(xuser_sign_in(missing, "100000000") == E_INVALIDARG);
     HRESULT hr = xuser_sign_in(missing, "0x1234ABCD");
     CHECK(FAILED(hr) && hr != E_INVALIDARG);
-    u64 id;
-    CHECK(xuser_save_id(nullptr, &id) == S_OK && id == LOCAL_USER_XUID);
+    SaveOwner owner;
+    CHECK(xuser_save_owner(nullptr, &owner) == S_OK && !wcscmp(owner.folder, L"0009000000000001"));
 }
 
 static void test_selection(TaskQueue* queue) {
@@ -334,6 +336,96 @@ static void test_association(TaskQueue* queue) {
     change.device[0] ^= 1;
     CHECK(find(nullptr, change.device, &user) == E_GAMEUSER_USER_NOT_FOUND && !user);
     CHECK(runtime_method<Unsubscribe>(g_runtime_api_XUserDevice, 5)(nullptr, token, true));
+}
+
+// Separate process: exercise the actual launch transport and guest ABI without loading a title.
+// No account values, including the save key, are printed.
+static void CALLBACK track_signout(void* context, u64 id, u32 event) {
+    CHECK(id == 1);
+    auto* sequence = (u32*)context;
+    *sequence = *sequence * 10 + event;
+}
+
+int test_account_fixture(bool wait_for_signout) {
+    if (!xuser_read_profile(GetStdHandle(STD_INPUT_HANDLE)))
+        return 2;
+    TaskQueue* queue = nullptr;
+    if (FAILED(xtask_queue<FnQueueCreate>(12)(nullptr, TASK_DISPATCH_MANUAL, TASK_DISPATCH_MANUAL, &queue)))
+        return 3;
+    using Add = HRESULT(WINAPI*)(RuntimeSelf, u32, XAsyncBlock*);
+    using Tag = HRESULT(WINAPI*)(RuntimeSelf, void*, u32, usize, char*, usize*);
+    using Picture = HRESULT(WINAPI*)(RuntimeSelf, void*, u32, XAsyncBlock*);
+    using Result = HRESULT(WINAPI*)(RuntimeSelf, XAsyncBlock*, usize, void*, usize*);
+    XAsyncBlock block = {};
+    block.queue = queue;
+    CHECK(xuser<Add>(7)(nullptr, 1, &block) == S_OK);
+    run_port(queue, TASK_PORT_WORK);
+    void *user = nullptr, *found = nullptr;
+    CHECK(xuser<FnAddByIdResult>(8)(nullptr, &block, &user) == S_OK && user);
+    CHECK(xuser<FnFindUserById>(12)(nullptr, LOCAL_USER_XUID, &found) == E_GAMEUSER_USER_NOT_FOUND);
+    test_association(queue);
+    SaveOwner owner = {};
+    CHECK(xuser_save_owner(user, &owner) == S_OK);
+    CHECK(xuser_save_owner(nullptr, &owner) == E_INVALIDARG);
+    u64 id = 0;
+    HRESULT identity = xuser<FnGetId>(11)(nullptr, user, &id);
+    auto tag = runtime_method<Tag>(g_runtime_api_XUserGamertag, 3);
+    char text[101] = {};
+    if (g_account.kind == AccountKind::Microsoft) {
+        CHECK(FAILED(identity) && !id);
+        CHECK(FAILED(tag(nullptr, user, 0, sizeof(text), text, nullptr)));
+        CHECK(!wcsncmp(owner.folder, L"MSA-", 4) && wcslen(owner.folder) == 68);
+    } else {
+        CHECK(identity == S_OK && id && id != LOCAL_USER_XUID && id == g_account.local_xuid);
+        CHECK(xuser<FnFindUserById>(12)(nullptr, id, &found) == S_OK && found == user);
+        CHECK(_wcstoui64(owner.folder, nullptr, 16) == id);
+        for (u32 i = 0; i < 4; ++i) {
+            usize used = 0;
+            CHECK(tag(nullptr, user, i, sizeof(text), text, &used) == S_OK);
+            CHECK(!strcmp(text, g_account.tags[i]) && used == strlen(text) + 1);
+            HRESULT hr = xuser<Picture>(16)(nullptr, user, i, &block);
+            if (!g_account.pictures[i].size) {
+                CHECK(hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
+                continue;
+            }
+            CHECK(hr == S_OK);
+            run_port(queue, TASK_PORT_WORK);
+            usize n = 0;
+            CHECK(xuser<FnAsyncResultSize>(17)(nullptr, &block, &n) == S_OK && n == g_account.pictures[i].size);
+            void* buffer = malloc(n);
+            CHECK(xuser<Result>(18)(nullptr, &block, n, buffer, &used) == S_OK && used == n);
+            CHECK(n && !memcmp(buffer, g_account.pictures[i].png, n));
+            free(buffer);
+        }
+    }
+    bool has = true;
+    CHECK(xuser<FnCheckPrivilege>(20)(nullptr, user, 0, 254, &has, nullptr) ==
+          HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE) && !has);
+    CHECK(xuser<FnTokenAsync<char>>(23)(nullptr, user, 0, "GET", "https://example.invalid/", 0,
+                                         nullptr, 0, nullptr, &block) == S_OK);
+    run_port(queue, TASK_PORT_WORK);
+    CHECK(xtask_queue<FnAsyncStatus>(3)(nullptr, &block, false) == E_GAMEUSER_FAILED_TO_GET_TOKEN);
+    if (wait_for_signout) {
+        u32 sequence = 0;
+        u64 token = 0;
+        CHECK(xuser<Subscribe>(33)(nullptr, queue, &sequence, track_signout, &token) == S_OK);
+        puts("ready");
+        fflush(stdout);
+        for (int i = 0; i < 2; ++i)
+            CHECK(xtask_queue<FnQueueDispatch>(16)(nullptr, queue, TASK_PORT_COMPLETION, 5000));
+        CHECK(sequence == 12);
+        CHECK(xuser<Unsubscribe>(34)(nullptr, token, true));
+        using State = HRESULT(WINAPI*)(RuntimeSelf, void*, u32*);
+        u32 state;
+        CHECK(xuser<State>(14)(nullptr, user, &state) == S_OK && state == 2);
+        CHECK(xuser_save_owner(user, &owner) == (HRESULT)0x89245101L);
+        using Find = HRESULT(WINAPI*)(RuntimeSelf, const u8*, void**);
+        CHECK(runtime_method<Find>(g_runtime_api_XUserDevice, 3)(nullptr, gameinput_virtual_gamepad_id(),
+                                                                 &found) == E_GAMEUSER_USER_NOT_FOUND);
+    }
+    xuser<FnCloseHandle>(4)(nullptr, user);
+    xtask_queue<FnQueueClose>(17)(nullptr, queue);
+    return g_failures ? 1 : 0;
 }
 
 void test_user() {
