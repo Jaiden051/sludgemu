@@ -571,7 +571,10 @@ bool graphics_pipeline_describe(const PipelineFixedState& fixed, const PipelineO
                                                      : D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
         e.InstanceDataStepRate = f.element_per_instance[i] ? f.element_step_rate[i] : 0;
     }
-    d.InputLayout = {out->elements, element_count};
+    // Field by field: assigning a braced temporary copies its padding (4 bytes after NumElements) from
+    // wherever the compiler built it, which unoptimized builds do on the stack.
+    d.InputLayout.pInputElementDescs = out->elements;
+    d.InputLayout.NumElements = element_count;
     d.IBStripCutValue = f.strip_cut;
     d.PrimitiveTopologyType = f.topology_type ? f.topology_type : D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     d.NumRenderTargets = o.render_target_count;
