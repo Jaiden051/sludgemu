@@ -35,13 +35,6 @@ bool overlay_active();
 // The presenter reports only successful native presents, under its lock.
 void overlay_presented(u64 now_us);
 
-// Permanently disables the overlay. The presenter calls this at entry when a present arrives
-// on any queue other than the swap chain's: the shared presenter fence can then be satisfied
-// by that queue's Signal while this queue's work still runs, voiding the backend ring gate
-// (see overlay.cpp). Latching before that present draws or signals keeps every recorded draw
-// safe; the overlay simply never draws again.
-void overlay_second_queue_seen();
-
 // Consumes pending hotkey presses (platform/window.cpp) and the SLUDGE_OVERLAY=1 activation.
 // Called once per presenter_present under the presenter lock. While nothing is visible this is
 // the toggle-counter reads only: no timestamp or delta processing happens until the HUD is

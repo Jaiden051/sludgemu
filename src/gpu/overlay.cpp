@@ -63,10 +63,9 @@
 // with no completion wait. Safety here is by construction:
 // - NumFramesInFlight is presenter_frame_count(), the swap chain's frame count (no local copy).
 // - RenderDrawData is called exactly once per successfully submitted present, in presenter
-//   order, always on the same queue. Draws on other queues are skipped, and any present ever
-//   arriving on a second queue disables the overlay permanently at presenter entry
-//   (overlay_second_queue_seen): the shared presenter fence can be satisfied by a second
-//   queue's Signal while this queue's work still runs, which would void the gate below.
+//   order, always on the same queue. Draws on other queues are skipped: the presenter draws
+//   on the swap chain's own queue, and the presenter fence is only ever signalled there, so
+//   the gate below cannot be satisfied by another queue's work.
 // - The presenter draws into back buffer f only after its fence reached frame_fence[f], the
 //   signal of the last submitted present that used f - which, with both rings advancing once
 //   per submitted present, is exactly the present that last used this backend slot.
@@ -1154,21 +1153,6 @@ void overlay_presented(u64 now_us) {
 
 bool overlay_panel_open() {
     return g_overlay.panel != 0 && g_overlay.initialized != 0 && g_overlay.failed == 0;
-}
-
-void overlay_second_queue_seen() {
-    OverlayState* g = &g_overlay;
-    if (g->failed)
-        return;
-    // Fail closed, permanently: the presenter fence is signalled by every queue that submits
-    // through it, so its completion can be satisfied by a second queue's Signal while this
-    // queue's work (which reads the backend ring slots) is still executing. Latching here -
-    // at presenter entry, before that present draws or signals - means no ring slot is ever
-    // reused after a foreign signal could have satisfied the gate. See the file header.
-    flag_set(&g->failed, 1);
-    flag_set(&g->panel, 0);
-    flag_set(&g->active, 0);
-    LOG_E("overlay", "disabled permanently: a present arrived on a second queue");
 }
 
 void overlay_poll_toggles() {

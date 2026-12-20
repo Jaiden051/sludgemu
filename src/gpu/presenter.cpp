@@ -51,6 +51,13 @@ struct Presenter {
     ID3D12Fence* fence;
     u64 fence_value;
     u64 frame_fence[FRAME_COUNT]; // when each back buffer's last frame is done
+    // The swap chain's own direct queue: the presenter's lists run there, never on a title queue (a
+    // back buffer may only be written by the queue its swap chain was created on).
+    u32 slot;
+    // One incoming fence per back buffer: a source queue signals it after the work that produced the
+    // planes, the presentation queue waits for it before drawing. Reused once the frame completed.
+    ID3D12Fence* incoming[FRAME_COUNT];
+    u64 incoming_value[FRAME_COUNT];
 };
 
 static Presenter g_presenter = {SRWLOCK_INIT};
@@ -122,13 +129,101 @@ static void acquire_buffers(Presenter* p) {
 
 static void capture_init();
 
-static bool setup(Presenter* p, ID3D12CommandQueue* queue) {
+// Releases whatever setup created, after a failure: the presenter never retries, so nothing may stay
+// half-built (a registered queue slot, a swap chain on a released queue, fences).
+static void release_setup(Presenter* p) {
+    if (p->native_swap_chain && p->native_swap_chain != p->swap_chain)
+        p->native_swap_chain->Release();
+    p->native_swap_chain = nullptr;
+    if (p->swap_chain) {
+        p->swap_chain->Release();
+        p->swap_chain = nullptr;
+    }
+    for (u32 i = 0; i < FRAME_COUNT; i++) {
+        if (p->buffers[i]) {
+            p->buffers[i]->Release();
+            p->buffers[i] = nullptr;
+        }
+        if (p->allocators[i]) {
+            p->allocators[i]->Release();
+            p->allocators[i] = nullptr;
+        }
+        if (p->incoming[i]) {
+            p->incoming[i]->Release();
+            p->incoming[i] = nullptr;
+        }
+    }
+    if (p->list) {
+        p->list->Release();
+        p->list = nullptr;
+    }
+    if (p->fence) {
+        p->fence->Release();
+        p->fence = nullptr;
+    }
+    if (p->opaque) {
+        p->opaque->Release();
+        p->opaque = nullptr;
+    }
+    if (p->blend) {
+        p->blend->Release();
+        p->blend = nullptr;
+    }
+    if (p->root_signature) {
+        p->root_signature->Release();
+        p->root_signature = nullptr;
+    }
+    if (p->srv_heap) {
+        p->srv_heap->Release();
+        p->srv_heap = nullptr;
+    }
+    if (p->rtv_heap) {
+        p->rtv_heap->Release();
+        p->rtv_heap = nullptr;
+    }
+    if (p->slot != GPU_NO_QUEUE) {
+        gpu_queue_unregister(p->slot);
+        p->slot = GPU_NO_QUEUE;
+    }
+    if (p->queue) {
+        p->queue->Release();
+        p->queue = nullptr;
+    }
+}
+
+static bool setup_resources(Presenter* p) {
     capture_init();
+    p->slot = GPU_NO_QUEUE;
     ID3D12Device13* device = gpu_device();
     IDXGIFactory6* factory = gpu_factory();
     HWND hwnd = window_main();
     if (!device || !factory || !hwnd)
         return false;
+
+    // The presentation queue: the swap chain is created on it, so only it may write the back buffers.
+    // Under Streamline the swap chain goes through the proxy device, whose queues Streamline tracks.
+    {
+        D3D12_COMMAND_QUEUE_DESC qd = {D3D12_COMMAND_LIST_TYPE_DIRECT};
+        ID3D12Device* create_device = streamline_active() ? streamline_proxy_device() : device;
+        if (!create_device || FAILED(create_device->CreateCommandQueue(&qd, IID_PPV_ARGS(&p->queue)))) {
+            LOG_E("present", "cannot create the presentation queue");
+            return false;
+        }
+        gpu_set_name(p->queue, "presentation");
+        p->slot = gpu_queue_register(p->queue);
+        if (p->slot == GPU_NO_QUEUE) {
+            LOG_E("present", "no queue slot for the presentation queue");
+            return false;
+        }
+        // The planes are reserved textures: the presentation work follows their tile mappings, as title
+        // work does.
+        gpu_queue_follow_tiles(p->slot);
+        for (u32 i = 0; i < FRAME_COUNT; i++)
+            if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&p->incoming[i])))) {
+                LOG_E("present", "cannot create the present fences");
+                return false;
+            }
+    }
 
     BOOL tearing = FALSE;
     factory->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof(tearing));
@@ -165,7 +260,7 @@ static bool setup(Presenter* p, ID3D12CommandQueue* queue) {
         native_factory->Release();
     }
     IDXGISwapChain1* sc1 = nullptr;
-    HRESULT hr = create_factory->CreateSwapChainForHwnd(queue, hwnd, &sd, nullptr, nullptr, &sc1);
+    HRESULT hr = create_factory->CreateSwapChainForHwnd(p->queue, hwnd, &sd, nullptr, nullptr, &sc1);
     if (create_factory != factory)
         create_factory->Release();
     if (FAILED(hr)) {
@@ -236,12 +331,17 @@ static bool setup(Presenter* p, ID3D12CommandQueue* queue) {
         FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&p->fence))))
         return false;
 
-    p->queue = queue;
-    queue->AddRef();
-    LOG_I("present", "swap chain %ux%u, %s", p->width, p->height,
+    LOG_I("present", "swap chain %ux%u on its own queue, %s", p->width, p->height,
           p->tearing ? "tearing allowed" : "no tearing");
     window_ensure_visible();
     return true;
+}
+
+static bool setup(Presenter* p) {
+    if (setup_resources(p))
+        return true;
+    release_setup(p);
+    return false;
 }
 
 // Graphics debugger captures. Under RenderDoc (renderdoccmd or its UI launching us) or PIX (pixtool or
@@ -711,14 +811,13 @@ void presenter_signal_completed(u64 value, HANDLE event) {
         SetEvent(event);
 }
 
-// Counts the present's submission on the queue's slot, with `list` or nothing (a present dropped still
-// signals a number reserved for it: later numbers would otherwise complete before it).
-static void submit_present(ID3D12CommandQueue* queue, u32 slot, u64 number, ID3D12CommandList* list) {
-    u32 count = list ? 1 : 0;
+// Completes the present's submission number on the source queue's slot. The drawing runs on the
+// presentation queue, so nothing is recorded on the slot here: a present dropped still signals the
+// number reserved for it (later numbers would otherwise complete before it), and a direct present
+// (number 0) has no reserved number to complete.
+static void submit_present(ID3D12CommandQueue* queue, u32 slot, u64 number) {
     if (number)
-        gpu_queue_execute_reserved(queue, slot, number, count, &list);
-    else if (list)
-        gpu_queue_execute(queue, slot, count, &list);
+        gpu_queue_execute_reserved(queue, slot, number, 0, nullptr);
 }
 
 const void* presenter_root_signature(usize* size) {
@@ -733,20 +832,15 @@ u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const Pre
     AcquireSRWLockExclusive(&p->lock);
     // Two volatile reads while the overlay was never activated (see gpu/overlay.h).
     overlay_poll_toggles();
-    if (!p->swap_chain && !p->failed && !setup(p, queue)) {
+    if (!p->swap_chain && !p->failed && !setup(p)) {
         LOG_E("present", "presentation unavailable; frames are dropped");
         p->failed = true;
     }
     if (p->failed) {
-        submit_present(queue, slot, number, nullptr);
+        submit_present(queue, slot, number);
         ReleaseSRWLockExclusive(&p->lock);
         return 0;
     }
-    if (queue != p->queue) {
-        overlay_second_queue_seen();
-        LOG_W_ONCE("present", "presents from a second queue go through the first one's swap chain");
-    }
-
     // The presenter never waits for the GPU: the present comes from a title's submission path, and the
     // GPU may be waiting for title work submitted after it. While the GPU is a whole swap chain of
     // presents behind (the back buffer's allocator and descriptors still in use), or a resize waits for
@@ -754,7 +848,7 @@ u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const Pre
     u32 frame = p->swap_chain->GetCurrentBackBufferIndex();
     if (!fit_window(p) || p->fence->GetCompletedValue() < p->frame_fence[frame]) {
         LOG_W_ONCE("present", "the GPU is behind the presents; presents are dropped until it catches up");
-        submit_present(queue, slot, number, nullptr);
+        submit_present(queue, slot, number);
         ReleaseSRWLockExclusive(&p->lock);
         return 0;
     }
@@ -792,7 +886,7 @@ u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const Pre
     f32 display[4] = {(w - dw) * 0.5f, (h - dh) * 0.5f, (w + dw) * 0.5f, (h + dh) * 0.5f};
     OverlayBackdrop panel = {};
     bool drew_overlay = overlay_active() &&
-                        overlay_prepare(queue, BACK_FORMAT, p->hdr, p->width, p->height, present_us, panel);
+                        overlay_prepare(p->queue, BACK_FORMAT, p->hdr, p->width, p->height, present_us, panel);
     for (u32 i = 0; i < count && i < PRESENT_MAX_PLANES; i++)
         if (planes[i].texture)
             draw_plane(p, frame, i, planes[i], display, panel);
@@ -808,8 +902,18 @@ u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const Pre
     plane_barriers(p->list, planes, count, false);
     buffer_barrier(p->list, buffer, false);
     HRESULT hr = p->list->Close();
-    if (SUCCEEDED(hr)) {
-        submit_present(queue, slot, number, p->list);
+    bool submitted = SUCCEEDED(hr);
+    u64 value = 0;
+    if (submitted) {
+        // The source queue signals this back buffer's incoming fence after the work that produced the
+        // planes; the presentation queue waits for it and runs the presenter's list, then presents and
+        // signals the presenter fence. The source queue waits for that value, so its later work (and the
+        // reserved number) runs after the present, and the planes stay alive until then.
+        u64 ready = ++p->incoming_value[frame];
+        gpu_queue_signal_on(queue, p->incoming[frame], ready);
+        gpu_queue_wait_on(p->queue, p->incoming[frame], ready);
+        ID3D12CommandList* lists[1] = {p->list};
+        gpu_queue_execute(p->queue, p->slot, 1, lists);
         capture_frame(); // called under the presenter lock
         UINT flags = p->unsynced && p->tearing ? DXGI_PRESENT_ALLOW_TEARING : 0;
         hr = p->swap_chain->Present(p->unsynced ? 0 : 1, flags);
@@ -819,14 +923,22 @@ u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const Pre
         if (FAILED(hr) && !gpu_device_lost(hr))
             LOG_E("present", "Present failed (0x%08lx)", (unsigned long)hr);
         watch_refresh(p);
+        value = ++p->fence_value;
+        gpu_queue_signal_on(p->queue, p->fence, value);
+        p->frame_fence[frame] = value;
+        gpu_queue_wait_on(queue, p->fence, value);
+        // Nothing was drawn here: the number reserved for the present still completes, after the wait.
+        submit_present(queue, slot, number);
     } else {
         LOG_E("present", "presentation list failed to close (0x%08lx)", (unsigned long)hr);
-        submit_present(queue, slot, number, nullptr);
+        submit_present(queue, slot, number);
+        value = ++p->fence_value;
+        gpu_queue_signal_on(p->queue, p->fence, value);
+        p->frame_fence[frame] = value;
     }
-    queue->Signal(p->fence, ++p->fence_value);
-    p->frame_fence[frame] = p->fence_value;
-    u64 value = p->fence_value;
-    if (capture) {
+    // A capture copy is only recorded into the list: on a failed close it never ran, so the readback
+    // buffer holds an older frame.
+    if (capture && submitted) {
         wait_frame(p, value);
         capture_write(capture_index);
     }
