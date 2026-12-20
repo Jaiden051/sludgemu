@@ -3,7 +3,8 @@
 // the driver: deleted, and the pipeline compiled again; a damaged file is never handed to the driver; stores
 // of other drivers are removed when the store opens. Concurrent makers of one description under different
 // keys share a single driver creation, each holding a reference it releases on its own, and a creation that
-// fails is retried. Skipped without a D3D12 device.
+// fails is retried; a waiter of higher priority lends it to the creating thread until the creation is done.
+// Skipped without a D3D12 device.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -181,6 +182,93 @@ static void concurrent_make_round(ID3D12Device* device, const D3D12_COMPUTE_PIPE
             blob->Release();
         shared->Release();
     }
+}
+
+// A waiter of higher priority than the thread creating the same description lends it that priority while
+// it waits (it would otherwise wait behind a starved below-normal worker), and the owner gets its own back.
+struct LendMake {
+    ID3D12Device* device;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC desc;
+    PipelineDigest digest;
+    HANDLE entered; // the owner is inside its creation
+    HANDLE release; // the owner may finish it
+    volatile LONG calls;
+};
+
+static HRESULT create_blocking(void* context, const D3D12_CACHED_PIPELINE_STATE& cached,
+                               ID3D12PipelineState** out) {
+    auto* m = (LendMake*)context;
+    InterlockedIncrement(&m->calls);
+    SetEvent(m->entered);
+    WaitForSingleObject(m->release, 30000);
+    D3D12_COMPUTE_PIPELINE_STATE_DESC d = m->desc;
+    d.CachedPSO = cached;
+    return m->device->CreateComputePipelineState(&d, IID_PPV_ARGS(out));
+}
+
+struct LendWorker {
+    LendMake* make;
+    u64 key;
+    ID3D12PipelineState* pso;
+    PipelineOrigin origin;
+    HRESULT hr;
+    int priority_after; // the thread's priority once the make returned
+};
+
+static DWORD WINAPI lend_make_worker(void* p) {
+    auto* w = (LendWorker*)p;
+    w->hr = pipeline_store_make(w->key, w->make->digest, create_blocking, w->make, &w->pso, &w->origin);
+    w->priority_after = GetThreadPriority(GetCurrentThread());
+    return 0;
+}
+
+static void priority_lend_round(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc) {
+    LendMake m = {device, desc, {}, CreateEventW(nullptr, TRUE, FALSE, nullptr),
+                  CreateEventW(nullptr, TRUE, FALSE, nullptr), 0};
+    CHECK(m.entered && m.release);
+    m.digest.parts[0] = pipeline_digest_hash(desc.CS.pShaderBytecode, desc.CS.BytecodeLength);
+    m.digest.parts[1] = 0x1e4d; // a description the live cache can't hold from the rounds before
+    m.digest.parts[PIPELINE_DIGEST_SIGNATURE] = pipeline_digest_signature(desc.pRootSignature);
+    LendWorker owner = {&m, 101}, waiter = {&m, 102};
+    HANDLE owner_thread = CreateThread(nullptr, 0, lend_make_worker, &owner, CREATE_SUSPENDED, nullptr);
+    CHECK(owner_thread);
+    if (!owner_thread || !m.entered || !m.release)
+        abort();
+    SetThreadPriority(owner_thread, THREAD_PRIORITY_BELOW_NORMAL);
+    ResumeThread(owner_thread);
+    CHECK(WaitForSingleObject(m.entered, 30000) == WAIT_OBJECT_0);
+    HANDLE waiter_thread = CreateThread(nullptr, 0, lend_make_worker, &waiter, CREATE_SUSPENDED, nullptr);
+    CHECK(waiter_thread);
+    if (!waiter_thread)
+        abort();
+    SetThreadPriority(waiter_thread, THREAD_PRIORITY_ABOVE_NORMAL);
+    ResumeThread(waiter_thread);
+    // The waiter lends its priority once it found the owner; poll for it (no other signal exists).
+    bool lent = false;
+    for (u32 i = 0; i < 3000 && !lent; i++) {
+        lent = GetThreadPriority(owner_thread) == THREAD_PRIORITY_ABOVE_NORMAL;
+        if (!lent)
+            Sleep(10);
+    }
+    CHECK(lent);
+    SetEvent(m.release);
+    // Never tear down the device or borrowed DXIL underneath a stuck worker.
+    if (WaitForSingleObject(owner_thread, 30000) != WAIT_OBJECT_0 ||
+        WaitForSingleObject(waiter_thread, 30000) != WAIT_OBJECT_0)
+        abort();
+    CloseHandle(owner_thread);
+    CloseHandle(waiter_thread);
+    CloseHandle(m.entered);
+    CloseHandle(m.release);
+    CHECK(m.calls == 1);
+    CHECK(SUCCEEDED(owner.hr) && owner.pso && owner.origin == PIPELINE_COMPILED);
+    CHECK(owner.priority_after == THREAD_PRIORITY_BELOW_NORMAL);
+    CHECK(SUCCEEDED(waiter.hr) && waiter.pso == owner.pso && waiter.origin == PIPELINE_FROM_STORE);
+    CHECK(waiter.priority_after == THREAD_PRIORITY_ABOVE_NORMAL);
+    if (owner.pso)
+        owner.pso->Release();
+    if (waiter.pso)
+        waiter.pso->Release();
 }
 
 void test_pipeline_store() {
@@ -444,6 +532,7 @@ void test_pipeline_store() {
     pipeline_store_close();
     concurrent_make_round(g.device, da, false);
     concurrent_make_round(g.device, db, true);
+    priority_lend_round(g.device, da);
     pipeline_store_close();
     shader_cache_close();
     remove_tree(root);
