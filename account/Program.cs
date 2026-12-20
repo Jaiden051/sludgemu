@@ -1,11 +1,24 @@
+using System.Drawing;
+using System.Drawing.Imaging;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
-internal record Session(string Id, string Refresh, string? XboxRefresh);
+internal record Session(string Id, string Refresh, string? XboxRefresh, Guid Generation = default)
+{
+    // One session may have several running guests. Signal the old handles, never replace
+    // their identity with the next account or write grants to a shared profile file.
+    internal void NotifySignOut()
+    {
+        if (Generation != Guid.Empty &&
+            EventWaitHandle.TryOpenExisting($@"Local\SludgeMu.SignOut.{Generation:N}", out var signal)) {
+            using (signal) signal.Set();
+        }
+    }
+}
 internal record Profile(string Id, string Name);
-internal record XboxProfile(ulong Xuid, string Tag, string? Picture);
+internal record XboxProfile(ulong Xuid, string Tag, string? Picture, string Modern, string Suffix, string Unique);
 
 internal static class Vault
 {
@@ -81,9 +94,13 @@ internal static class Broker
         if (users.GetArrayLength() != 1 || !ulong.TryParse(users[0].Required("id"), out ulong id) || id == 0)
             throw new AccountError("Xbox did not return a unique profile.");
         string? tag = null, picture = null;
+        string modern = "", suffix = "", unique = "";
         foreach (var item in users[0].GetProperty("settings").EnumerateArray()) {
             switch (item.Required("id")) {
                 case "Gamertag": tag = item.Required("value"); break;
+                case "ModernGamertag": modern = item.GetProperty("value").GetString() ?? ""; break;
+                case "ModernGamertagSuffix": suffix = item.GetProperty("value").GetString() ?? ""; break;
+                case "UniqueModernGamertag": unique = item.GetProperty("value").GetString() ?? ""; break;
                 case "GameDisplayPicRaw":
                     if (item.TryGetProperty("value", out var value) && Uri.TryCreate(value.GetString(), UriKind.Absolute, out var uri)
                         && uri.Scheme == "https" && uri.IsDefaultPort && uri.UserInfo == "" && uri.Host.EndsWith(".xboxlive.com", StringComparison.OrdinalIgnoreCase))
@@ -91,7 +108,7 @@ internal static class Broker
                     break;
             }
         }
-        return new(id, tag ?? throw new AccountError("Xbox gamertag unavailable."), picture);
+        return new(id, tag ?? throw new AccountError("Xbox gamertag unavailable."), picture, modern, suffix, unique);
     }
 
     static async Task<XboxProfile> XboxMe(JsonElement token)
@@ -106,45 +123,110 @@ internal static class Broker
         }, "Xbox services did not authorize this application or account.");
         string hash = service.GetProperty("DisplayClaims").GetProperty("xui")[0].Required("uhs");
         using var request = new HttpRequestMessage(HttpMethod.Get,
-            "https://profile.xboxlive.com/users/me/profile/settings?settings=Gamertag,GameDisplayPicRaw");
+            "https://profile.xboxlive.com/users/me/profile/settings?settings=Gamertag,GameDisplayPicRaw,ModernGamertag,ModernGamertagSuffix,UniqueModernGamertag");
         request.Headers.Add("x-xbl-contract-version", "2");
         request.Headers.Add("Authorization", "XBL3.0 x=" + hash + ";" + service.Required("Token"));
         using var response = await OAuth.Http.SendAsync(request);
-        if (!response.IsSuccessStatusCode) throw new AccountError("Xbox profile access denied or unavailable.");
+        if (!response.IsSuccessStatusCode) throw new AccountError($"Xbox profile: HTTP {(int)response.StatusCode}.");
         return ParseProfile(await response.Content.ReadFromJsonAsync<JsonElement>());
     }
 
     // Hand the webview only a bounded inline image, never a remote URL, token or clickable scheme.
-    static async Task<string> Gamerpic(string url)
+    static async Task<byte[][]> Gamerpic(string url)
     {
-        using var response = await OAuth.Http.GetAsync(url);
-        if (!response.IsSuccessStatusCode) return "";
-        string? type = response.Content.Headers.ContentType?.MediaType;
-        if (type is not ("image/jpeg" or "image/png")) return "";
-        return $"data:{type};base64," + Convert.ToBase64String(await response.Content.ReadAsByteArrayAsync());
+        try {
+            using var response = await OAuth.Http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+            if (!response.IsSuccessStatusCode)
+                throw new AccountError($"Gamerpic: HTTP {(int)response.StatusCode}.");
+            string? type = response.Content.Headers.ContentType?.MediaType;
+            if (type is not ("image/jpeg" or "image/png"))
+                throw new AccountError("Gamerpic: unexpected image format.");
+            // The raw 1080px image can exceed the JSON client's 1 MiB cap. Bound this download
+            // separately, then expose only a thumbnail to the webview and GDK-sized PNGs to XUser.
+            const int limit = 8 * 1024 * 1024;
+            if (response.Content.Headers.ContentLength > limit)
+                throw new AccountError("Gamerpic exceeds the image download limit.");
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            await response.Content.LoadIntoBufferAsync(limit, deadline.Token);
+            using var data = await response.Content.ReadAsStreamAsync(deadline.Token);
+            using var image = Image.FromStream(data);
+            if (image.Width > 4096 || image.Height > 4096)
+                throw new AccountError("Gamerpic dimensions exceed the image limit.");
+            return new[] { 64, 208, 424, 1080 }.Select(size => {
+                using var resized = new Bitmap(image, size, size);
+                using var png = new MemoryStream();
+                resized.Save(png, ImageFormat.Png);
+                return png.ToArray();
+            }).ToArray();
+        } catch (HttpRequestException ex) {
+            throw new AccountError($"Gamerpic: {ex.HttpRequestError} ({ex.InnerException?.GetType().Name ?? "HTTP"}).");
+        } catch (OperationCanceledException) {
+            throw new AccountError("Gamerpic: download timed out.");
+        }
     }
 
     static readonly CancellationTokenSource Cancel = new();
-    static string Picture = "";
+    static byte[][]? Pictures;
+    static Session? Selected;
+
+    // SMU1 is a one-launch identity snapshot, never an authorization grant. Microsoft-only
+    // sessions get a domain-separated local save key, not an XUID, email or real name.
+    internal static byte[] Snapshot(Session session, XboxProfile? xbox, byte[][]? pictures)
+    {
+        using var buffer = new MemoryStream();
+        using var writer = new BinaryWriter(buffer);
+        writer.Write("SMU1"u8);
+        writer.Write(Encoding.ASCII.GetBytes(session.Generation.ToString("N")));
+        writer.Write(xbox?.Xuid ?? 0);
+        if (xbox == null) {
+            writer.Write(SHA256.HashData(Encoding.UTF8.GetBytes("sludgemu:msa:" + session.Id)));
+        } else {
+            foreach (var tag in new[] { xbox.Tag, xbox.Modern, xbox.Suffix, xbox.Unique }) {
+                var bytes = Encoding.UTF8.GetBytes(tag);
+                writer.Write(bytes.Length);
+                writer.Write(bytes);
+            }
+            for (int i = 0; i < 4; i++) {
+                byte[] bytes = pictures?[i] ?? [];
+                writer.Write(bytes.Length);
+                writer.Write(bytes);
+            }
+        }
+        return buffer.ToArray();
+    }
 
     // One active account. Switching replaces it only after Microsoft has verified the new identity.
     // Never combine Microsoft Graph and Xbox scopes, or associate accounts based on display names.
     static async Task Run(string action, string path)
     {
-        if (action == "signout") { Vault.Forget(path); return; }
+        Session? old;
+        try { old = Vault.Read(path); }
+        catch (Exception ex) when (action == "signout" && ex is CryptographicException or JsonException) {
+            Vault.Forget(path);
+            return;
+        }
+        if (action == "signout") {
+            Vault.Forget(path);
+            old?.NotifySignOut();
+            return;
+        }
         bool login = action == "signin";
-        Session? old = login ? null : Vault.Read(path);
         if (!login && old == null) {
             if (action != "restore") throw new AccountError("Sign in with Microsoft first.");
             return;
         }
         var token = login ? await OAuth.SignIn(OAuth.Microsoft, Cancel.Token) : await OAuth.Refresh(old!.Refresh, OAuth.Microsoft);
         var profile = await Me(token);
-        if (old != null && old.Id != profile.Id) throw new AccountError("Microsoft account changed. Sign in again.");
-        var session = new Session(profile.Id, RefreshValue(token, old?.Refresh), old?.XboxRefresh);
+        if (!login && old!.Id != profile.Id) throw new AccountError("Microsoft account changed. Sign in again.");
+        bool same = old?.Id == profile.Id;
+        Guid generation = same && old!.Generation != Guid.Empty ? old.Generation : Guid.NewGuid();
+        var session = new Session(profile.Id, RefreshValue(token, same ? old!.Refresh : null),
+                                  same ? old!.XboxRefresh : null, generation);
         Cancel.Token.ThrowIfCancellationRequested();
         if (session != old) Vault.Save(path, session);
         Name = profile.Name;
+        if (!same) old?.NotifySignOut();
+        if (session.XboxRefresh == null) Selected = session;
         if (action != "xbox" && session.XboxRefresh == null) return;
         try {
             var xbox = action == "xbox" ? await OAuth.SignIn(OAuth.Xbox, Cancel.Token) : await OAuth.Refresh(session.XboxRefresh!, OAuth.Xbox);
@@ -156,9 +238,16 @@ internal static class Broker
             }
             var identity = await XboxMe(xbox);
             Cancel.Token.ThrowIfCancellationRequested();
-            if (refresh != session.XboxRefresh) Vault.Save(path, session with { XboxRefresh = refresh });
+            if (refresh != session.XboxRefresh) {
+                var linked = session with { XboxRefresh = refresh,
+                    Generation = session.XboxRefresh == null ? Guid.NewGuid() : session.Generation };
+                Vault.Save(path, linked);
+                if (linked.Generation != session.Generation) session.NotifySignOut();
+                session = linked;
+            }
+            Selected = session;
             Xbox = identity;
-            if (identity.Picture != null) Picture = await Gamerpic(identity.Picture);
+            if (identity.Picture != null) Pictures = await Gamerpic(identity.Picture);
         } catch (AccountError ex) { Error = "Xbox: " + ex.Message; }
     }
 
@@ -199,7 +288,9 @@ internal static class Broker
         Console.OutputEncoding = new UTF8Encoding(false);
         Console.Write(JsonSerializer.Serialize(new {
             name = Field(Name), tag = Field(Xbox?.Tag ?? ""), xuid = Xbox?.Xuid.ToString() ?? "",
-            picture = Picture, error = Field(Error)
+            picture = Pictures == null ? "" : "data:image/png;base64," + Convert.ToBase64String(Pictures[0]),
+            snapshot = Selected == null ? "" : Convert.ToBase64String(Snapshot(Selected, Xbox, Pictures)),
+            error = Field(Error)
         }));
         return Error.Length == 0 ? 0 : 1;
     }

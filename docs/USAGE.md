@@ -41,7 +41,7 @@ otherwise (override with `--model=`).
 
 ## Xbox sign-in
 
-SludgeMu starts offline by default and never signs in unless you pass
+The command line starts offline by default. To request native sign-in, pass
 `--xbox-sign-in`; the opt-in applies to that launch only.
 
 The sign-in support lives in a separate `sludgemu_account.dll` that must sit
@@ -73,8 +73,9 @@ XUser. Changing the selected user doesn't move open saves to the new account.
 **Launcher → Accounts** offers a separate Microsoft browser login and optional
 Xbox profile consent. Neither authorizes a title or supplies request signatures.
 **Launch with Xbox sign-in** requests the same one-launch GDK flow as
-`--xbox-sign-in`. Regular Library launches stay offline regardless of the
-launcher account. See [launcher accounts](../launcher/README.md#accounts).
+`--xbox-sign-in`. Regular **Play** uses the selected launcher profile without
+native sign-in. Choose **Use my offline saves for this launch** to play as the
+original local player. See [launcher accounts](../launcher/README.md#accounts).
 
 ## Environment variables
 

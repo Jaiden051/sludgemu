@@ -3,7 +3,30 @@ use crate::paths::{canonical_stripped, check_max_path};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+#[derive(serde::Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+pub enum AccountMode {
+    Offline,
+    Profile,
+    Native,
+}
+
+fn spawn_runtime(command: &mut Command, snapshot: Option<&[u8]>) -> Result<std::process::Child, String> {
+    if snapshot.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    let mut child = command.spawn().map_err(|e| format!("Cannot start sludgemu.exe: {}", e))?;
+    if let Some(bytes) = snapshot {
+        let mut pipe = child.stdin.take().ok_or("Missing launcher profile pipe.")?;
+        pipe.write_all(&(bytes.len() as u32).to_le_bytes())
+            .and_then(|_| pipe.write_all(bytes))
+            .map_err(|_| "The runtime did not accept the selected profile.")?;
+    }
+    Ok(child)
+}
 
 /// Mirrors the single authoritative mapping in this module; the frontend
 /// renders previews from Rust (preview_launch) instead of duplicating it.
@@ -208,7 +231,7 @@ pub fn launch_blocking(
     entry: &TitleEntry,
     profile: &Profile,
     hotkeys: &Hotkeys,
-    xbox_sign_in: bool,
+    mode: AccountMode,
 ) -> Result<u32, String> {
     validate_profile(profile)?;
     validate_hotkeys(hotkeys)?;
@@ -216,13 +239,20 @@ pub fn launch_blocking(
     let title_exe = resolve_launch_target(entry)?;
     let args = build_args(profile, &title_exe.display().to_string());
     let mut command = Command::new(&exe);
-    if xbox_sign_in {
-        if !exe.with_file_name("sludgemu_account.dll").is_file() {
-            return Err("Native Xbox sign-in requires the optional Windows GDK account DLL.".into());
+    let snapshot = match mode {
+        AccountMode::Profile => {
+            command.arg("--launcher-profile");
+            Some(crate::account::selection()?)
         }
-        // One explicit launch only. No browser profile or credential crosses this boundary.
-        command.arg("--xbox-sign-in");
-    }
+        AccountMode::Offline => None,
+        AccountMode::Native => {
+            if !exe.with_file_name("sludgemu_account.dll").is_file() {
+                return Err("Native Xbox sign-in requires the optional Windows GDK account DLL.".into());
+            }
+            command.arg("--xbox-sign-in");
+            None
+        }
+    };
     command.args(&args);
     for (key, value) in build_env(profile).into_iter().chain(build_hotkey_env(hotkeys)) {
         command.env(key, value);
@@ -232,9 +262,7 @@ pub fn launch_blocking(
             command.current_dir(dir);
         }
     }
-    let child = command
-        .spawn()
-        .map_err(|e| format!("Cannot start sludgemu.exe: {}", e))?;
+    let child = spawn_runtime(&mut command, snapshot.as_ref().map(|s| s.as_slice()))?;
     Ok(child.id())
 }
 

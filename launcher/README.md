@@ -25,7 +25,15 @@ Only run trusted software: DPAPI does not isolate processes running as you.
 
 **Connect Xbox** requests a separate grant. Select the same Microsoft account.
 Gamertag, gamerpic and XUID depend on Xbox service authorization and availability.
-Neither login changes a game's saves or user. Library play remains offline.
+**Play** passes the selected profile to the runtime through a private launch pipe,
+not a token, browser cookie or refresh grant. With Microsoft alone you get a
+separate local save folder but no Xbox ID. Connecting Xbox selects the Xbox
+profile's save folder and makes its identity available to the guest. The
+virtual controller follows that user. Neither grant authorizes title services.
+Signing out or switching accounts notifies running sessions without changing
+ownership of open saves. Launch again to use the new account.
+To use the original local player, sign out or select **Use my offline saves
+for this launch**. A failed restore does not silently select different saves.
 For a trusted game, **Launch with Xbox sign-in** explicitly opts into the
 [separate Windows GDK flow](../docs/USAGE.md#xbox-sign-in) for one launch.
 

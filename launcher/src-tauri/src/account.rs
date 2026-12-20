@@ -1,6 +1,7 @@
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::process::{ChildStdin, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 // The webview can request a fixed action, never an executable, authority, scope or URL.
 #[derive(Clone, Copy, Deserialize)]
@@ -21,9 +22,43 @@ pub struct Profile {
     xuid: String,
     picture: String,
     error: String,
+    #[serde(skip_serializing)]
+    snapshot: String,
+    #[serde(skip_deserializing)]
+    ready: bool,
 }
 
 static ACTIVE: Mutex<Option<ChildStdin>> = Mutex::new(None);
+static SELECTED: Mutex<Option<Arc<Vec<u8>>>> = Mutex::new(None);
+
+pub fn selection() -> Result<Arc<Vec<u8>>, String> {
+    let active = ACTIVE.lock().map_err(|_| "Account manager unavailable")?;
+    if active.is_some() {
+        return Err("Wait for the account request to finish.".into());
+    }
+    SELECTED.lock().map_err(|_| "Account manager unavailable")?.clone()
+        .ok_or_else(|| "No verified profile. Check Accounts before playing.".into())
+}
+
+fn snapshot(profile: &Profile) -> Result<Option<Arc<Vec<u8>>>, String> {
+    let invalid = "Invalid launcher profile. Refresh the account.";
+    if profile.snapshot.is_empty() {
+        return if profile.xuid.is_empty() && (profile.name.is_empty() || !profile.error.is_empty()) {
+            Ok(None)
+        } else {
+            Err(invalid.into())
+        };
+    }
+    let bytes = STANDARD.decode(&profile.snapshot).map_err(|_| invalid)?;
+    if profile.name.is_empty() || !(76..=8 * 1024 * 1024).contains(&bytes.len()) || !bytes.starts_with(b"SMU1") {
+        return Err(invalid.into());
+    }
+    let id = u64::from_le_bytes(bytes[36..44].try_into().unwrap());
+    if id != profile.xuid.parse::<u64>().unwrap_or(0) || (id == 0 && bytes.len() != 76) {
+        return Err(invalid.into());
+    }
+    Ok(Some(Arc::new(bytes)))
+}
 
 #[tauri::command]
 pub fn cancel_account() -> Result<(), String> {
@@ -82,9 +117,21 @@ fn run(action: Action) -> Result<Profile, String> {
     *active = child.stdin.take();
     drop(active);
     let result = child.wait_with_output();
-    ACTIVE.lock().map_err(|_| "Account manager unavailable")?.take();
+    let mut active = ACTIVE.lock().map_err(|_| "Account manager unavailable")?;
+    active.take();
+    let mut selected = SELECTED.lock().map_err(|_| "Account manager unavailable")?;
+    if matches!(action, Action::Restore) {
+        *selected = None;
+    }
     let output = result.map_err(|_| "Cannot read account status.")?;
-    decode(&output.stdout, output.status.code())
+    let mut profile = decode(&output.stdout, output.status.code())?;
+    // A canceled switch retains the previous selection. A failed restore must never
+    // accidentally select another user's save folder.
+    if profile.error.is_empty() || !profile.name.is_empty() {
+        *selected = snapshot(&profile)?;
+    }
+    profile.ready = selected.is_some();
+    Ok(profile)
 }
 
 #[tauri::command]
@@ -99,16 +146,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn private_snapshot_never_reaches_webview() {
+        let mut bytes = vec![0; 76];
+        bytes[..4].copy_from_slice(b"SMU1");
+        let mut profile = Profile {
+            name: "test".into(), xuid: String::new(), tag: String::new(), picture: String::new(),
+            error: String::new(), ready: false, snapshot: STANDARD.encode(&bytes),
+        };
+        assert_eq!(snapshot(&profile).unwrap().unwrap().as_slice(), &bytes);
+        assert!(serde_json::to_value(&profile).unwrap().get("snapshot").is_none());
+        profile.xuid = "42".into();
+        assert!(snapshot(&profile).is_err());
+    }
+
+    #[test]
     fn reject_invalid_or_unexpected_helper_output() {
         for bytes in [
-            r#"{"name":"a","tag":"","xuid":"","picture":"","error":"","token":"unexpected"}"#,
-            r#"{"name":"","tag":"a","xuid":"2","picture":"","error":""}"#,
-            r#"{"name":"a","tag":"b","xuid":"0","picture":"","error":""}"#,
-            r#"{"name":"a","tag":"b","xuid":"1","picture":"https://invalid.example","error":""}"#,
+            r#"{"name":"a","tag":"","xuid":"","picture":"","snapshot":"","error":"","token":"unexpected"}"#,
+            r#"{"name":"","tag":"a","xuid":"2","picture":"","snapshot":"","error":""}"#,
+            r#"{"name":"a","tag":"b","xuid":"0","picture":"","snapshot":"","error":""}"#,
+            r#"{"name":"a","tag":"b","xuid":"1","picture":"https://invalid.example","snapshot":"","error":""}"#,
         ] {
             assert!(decode(bytes.as_bytes(), Some(0)).is_err());
         }
-        let denied = br#"{"name":"a","tag":"","xuid":"","picture":"","error":"Xbox denied"}"#;
+        let denied = br#"{"name":"a","tag":"","xuid":"","picture":"","snapshot":"","error":"Xbox denied"}"#;
         assert!(decode(denied, Some(0)).is_err());
         assert_eq!(decode(denied, Some(1)).unwrap().name, "a");
     }

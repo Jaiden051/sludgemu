@@ -65,12 +65,14 @@ export function previewLaunch(id: string, profile: Profile): Promise<LaunchPrevi
   return call("preview_launch", { id, profile }) as Promise<LaunchPreview>;
 }
 
-export function launchTitle(id: string, xboxSignIn: boolean): Promise<{ pid: number }> {
-  return call("launch_title", { id, xboxSignIn }) as Promise<{ pid: number }>;
+export type AccountMode = "profile" | "offline" | "native";
+export function launchTitle(id: string, mode: AccountMode): Promise<{ pid: number }> {
+  return call("launch_title", { id, mode }) as Promise<{ pid: number }>;
 }
 
 export type AccountAction = "restore" | "signin" | "signout" | "xbox";
 export interface AccountProfile {
+  ready: boolean;
   name: string;
   tag: string;
   xuid: string;

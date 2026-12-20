@@ -11,13 +11,16 @@ interface AccountState {
   profile: AccountProfile | null;
   busy: AccountAction | null;
   error: string;
+  offline: boolean;
+  setOffline: (offline: boolean) => void;
   run: (action: AccountAction) => Promise<void>;
   cancel: () => Promise<void>;
 }
 
 export function useAccount(): AccountState {
   const [profile, setProfile] = useState<AccountProfile | null>(null);
-  const [busy, setBusy] = useState<AccountAction | null>(null);
+  const [busy, setBusy] = useState<AccountAction | null>("restore");
+  const [offline, setOffline] = useState(false);
   const [error, setError] = useState("");
   const pending = useRef(false);
   const run = useCallback(async (action: AccountAction) => {
@@ -29,6 +32,7 @@ export function useAccount(): AccountState {
       const next = await accountAction(action);
       // A declined switch leaves the existing account and its protected grant intact.
       if (!next.error || next.name || action === "restore") setProfile(next);
+      if (next.ready && (action === "signin" || action === "xbox")) setOffline(false);
       setError(next.error);
     } catch (e) {
       if (action === "restore") setProfile(null);
@@ -46,7 +50,7 @@ export function useAccount(): AccountState {
     const timer = window.setTimeout(() => void run("restore"), 45 * 60 * 1000);
     return () => window.clearTimeout(timer);
   }, [profile, busy, error, run]);
-  return { profile, busy, error, run, cancel: () => cancelAccount().catch((e) => setError(String(e))) };
+  return { profile, busy, error, offline, setOffline, run, cancel: () => cancelAccount().catch((e) => setError(String(e))) };
 }
 
 interface Props {
@@ -94,6 +98,21 @@ export function AccountsPage({ account, titles, launching, onNativeLaunch }: Pro
               {profile.tag ? <><RefreshCw />Refresh profile</> : "Connect Xbox"}
             </Button> : null}
           </div>
+          {profile?.name || error ? (
+            <div className="space-y-2 p-5">
+              <label className="flex items-center gap-2 text-sm font-medium">
+                <input type="checkbox" checked={account.offline} disabled={launching}
+                  onChange={(e) => account.setOffline(e.target.checked)} />
+                Use my offline saves for this launch
+              </label>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                {account.offline ? "Play will use the original offline player." :
+                  !profile?.ready ? "Refresh your account or choose offline saves before playing." :
+                  profile.xuid ? "Play uses this Xbox profile, its own saves and the assigned controller. Online services require separate game authorization." :
+                  "Play uses separate local saves for this Microsoft account. Connect Xbox to share your gamertag and use Xbox profile saves."}
+              </p>
+            </div>
+          ) : null}
           {busy || error ? (
             <div role="status" className="flex items-center gap-3 px-5 py-3 text-xs">
               {busy ? <LoaderCircle className="size-4 animate-spin text-primary" /> : null}
@@ -107,9 +126,9 @@ export function AccountsPage({ account, titles, launching, onNativeLaunch }: Pro
           <ShieldCheck className="size-4 shrink-0" />Windows protects your session on this PC. Signing out clears it here, not in your browser.
         </p>
         <section className="space-y-3 rounded-xl border border-border p-5">
-          <h2 className="text-sm font-medium">In-game Xbox sign-in</h2>
+          <h2 className="text-sm font-medium">Native GDK sign-in (optional)</h2>
           <p className="text-xs leading-relaxed text-muted-foreground">
-            Library play stays offline. A launcher profile doesn’t change your saves or controller. For a trusted game with an authorized Windows GDK identity, choose an Xbox user at launch. Saves follow that user.
+            Only for trusted games with an authorized Windows GDK host identity. This opens a separate Xbox user picker instead of using your launcher account.
           </p>
           {titles.length ? <div className="flex items-center gap-3">
             <Select value={selected} onValueChange={setSelected}>

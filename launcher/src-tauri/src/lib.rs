@@ -181,7 +181,7 @@ async fn preview_launch(
 }
 
 #[tauri::command]
-async fn launch_title(app: tauri::AppHandle, id: String, xbox_sign_in: bool) -> Result<LaunchOut, String> {
+async fn launch_title(app: tauri::AppHandle, id: String, mode: launch::AccountMode) -> Result<LaunchOut, String> {
     validate_id(&id)?;
     let pid = tauri::async_runtime::spawn_blocking(move || {
         let (entry, profile, hotkeys) = config::with_config(&app, false, |cfg| {
@@ -193,7 +193,7 @@ async fn launch_title(app: tauri::AppHandle, id: String, xbox_sign_in: bool) -> 
                 .unwrap_or_else(|| cfg.defaults.clone());
             Ok((entry, profile, cfg.hotkeys.clone()))
         })?;
-        launch::launch_blocking(&entry, &profile, &hotkeys, xbox_sign_in)
+        launch::launch_blocking(&entry, &profile, &hotkeys, mode)
     })
     .await
     .map_err(|e| format!("Launch failed: {}", e))??;

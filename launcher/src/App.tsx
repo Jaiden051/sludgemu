@@ -180,7 +180,12 @@ export function App() {
     try {
       const saved = state?.profiles[id] ?? state?.defaults;
       if (saved && !sameProfile(draft, saved)) await saveProfile(id, draft);
-      await launchTitle(id, xboxSignIn);
+      if (!xboxSignIn && !account.offline) {
+        if (account.busy) throw new Error("Wait for the account check to finish before playing.");
+        if (!account.profile?.ready && (account.error || account.profile?.name))
+          throw new Error("Open Accounts to refresh your profile or select offline saves.");
+      }
+      await launchTitle(id, xboxSignIn ? "native" : !account.offline && account.profile?.ready ? "profile" : "offline");
       await getCurrentWindow().close();
     } catch (e) {
       setLaunching(null);
