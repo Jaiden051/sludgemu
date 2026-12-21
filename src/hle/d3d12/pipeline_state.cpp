@@ -36,6 +36,7 @@
 
 #include "common/log.h"
 #include "common/profile.h"
+#include "gpu/compiler_prime.h"
 #include "gpu/formats.h"
 #include "gpu/gpu.h"
 #include "gpu/pipeline_admission.h"
@@ -151,6 +152,7 @@ void console_pipeline_state_init() {
         warm_log_load_bad(shader_cache_folder(), book_hash(what, sizeof(what)));
     }
     graphics_pipeline_init(g_device);
+    compiler_prime(g_device);
     load_known_variants();
     cold_compile_init();
 }

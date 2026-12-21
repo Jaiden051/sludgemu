@@ -169,6 +169,10 @@ bool gpu_job_queue_background(void (*job)(void* context), void* context);
 struct ShaderSchedule;
 ShaderSchedule shader_programs_schedule();
 
+// The digest DXIL of ours carries for this device's runtime (after shader_programs_init).
+enum DxilHashMode : u8;
+DxilHashMode shader_programs_dxil_hash();
+
 // The job the calling worker runs (nonzero), or 0 for threads outside the pool.
 u32 gpu_job_worker();
 

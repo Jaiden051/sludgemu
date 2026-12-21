@@ -1713,6 +1713,10 @@ void shader_programs_shrink_dxil() {
     (void)shrink_dxil();
 }
 
+DxilHashMode shader_programs_dxil_hash() {
+    return g_dxil_hash;
+}
+
 bool shader_programs_init(ID3D12Device* device, const ShaderTarget& target, const wchar_t* cache_root) {
     rdna_init();
     g_target = target;
