@@ -5,6 +5,7 @@
 // Entry point property tags (DxilConstants.h kDxil*Tag).
 enum PropertyTag : u32 {
     TAG_SHADER_FLAGS = 0,
+    TAG_GS_STATE = 1,
     TAG_NUM_THREADS = 4,
     TAG_MS_STATE = 9,
     TAG_AS_STATE = 10,
@@ -331,6 +332,12 @@ bool dxil_shader_metadata(DxilModule* m, DxilValue entry, const DxilShaderDesc& 
                            dxil_md_i32(m, d.max_primitives), dxil_md_i32(m, d.mesh_topology),
                            dxil_md_i32(m, d.payload_bytes)};
         props[n++] = dxil_md_i32(m, TAG_MS_STATE);
+        props[n++] = dxil_md_node(m, state, 5);
+    } else if (d.kind == DXIL_SHADER_GEOMETRY) {
+        // Input primitive, most vertices, active streams, stream topology, instances.
+        DxilMd state[5] = {dxil_md_i32(m, d.gs_input_primitive), dxil_md_i32(m, d.max_vertices),
+                           dxil_md_i32(m, 1), dxil_md_i32(m, d.gs_output_topology), dxil_md_i32(m, 1)};
+        props[n++] = dxil_md_i32(m, TAG_GS_STATE);
         props[n++] = dxil_md_node(m, state, 5);
     } else if (d.kind == DXIL_SHADER_AMPLIFICATION) {
         DxilMd state[2] = {threads_node(m, d), dxil_md_i32(m, d.payload_bytes)};

@@ -223,12 +223,12 @@ const PipelineFixedState* pipeline_fixed_intern(const PipelineFixedState& raw);
 void pipeline_fixed_release(const PipelineFixedState* state);
 
 // Describes the desktop pipeline of a console graphics pipeline drawn to `outputs`: `first` the vertex
-// (or, `mesh`, the mesh) program, `pixel` the pixel program (nullptr: none), `rect_gs` the rectangle list
-// geometry shader for its vertex program (shader_rect_list_gs; needed when `outputs.rect_list` is set on
-// a vertex pipeline, else ignored). False only when that geometry shader is missing.
+// (or, `mesh`, the mesh) program, `pixel` the pixel program (nullptr: none), `gs` the geometry shader of a
+// vertex pipeline (nullptr: none): its own, or the rectangle list one for its vertex program
+// (shader_rect_list_gs) when `outputs.rect_list` is set. False only when the latter is missing.
 bool graphics_pipeline_describe(const PipelineFixedState& fixed, const PipelineOutputs& outputs, bool mesh,
                                 ID3D12RootSignature* signature, const ShaderBinary& first,
-                                const ShaderBinary* pixel, const D3D12_SHADER_BYTECODE* rect_gs,
+                                const ShaderBinary* pixel, const D3D12_SHADER_BYTECODE* gs,
                                 GraphicsPipelineDesc* out);
 
 // What a description says, part by part, without its pointers (gpu/pipeline_store.h): the digest the

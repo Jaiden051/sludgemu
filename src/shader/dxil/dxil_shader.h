@@ -209,11 +209,16 @@ struct DxilShaderDesc {
     DxilSignature inputs;
     DxilSignature outputs;
     DxilSignature primitives; // mesh per-primitive outputs (PSG1)
-    // Mesh.
+    // Mesh and geometry.
     u32 max_vertices;
     u32 max_primitives;
     u32 mesh_topology; // 1 = lines, 2 = triangles
     u32 payload_bytes;
+    // Geometry: the input primitive (D3D_PRIMITIVE: 1 points, 2 lines, 3 triangles, 6 and 7 with adjacency)
+    // and the output topology of stream 0, the only one (D3D_PRIMITIVE_TOPOLOGY: 1 point list, 3 line
+    // strip, 5 triangle strip).
+    u32 gs_input_primitive;
+    u32 gs_output_topology;
 };
 
 // The SFI0 feature bits (D3D_SHADER_REQUIRES_*) implied by module shader flags.

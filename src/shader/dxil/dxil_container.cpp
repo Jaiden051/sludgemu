@@ -399,6 +399,16 @@ static bool write_psv(DxilBytes* out, const DxilShaderDesc& d, u32 groupshared_b
                 info[1] = 1; // SampleFrequency
         }
         break;
+    case DXIL_SHADER_GEOMETRY: {
+        const u32 streams = 1;
+        memcpy(info + 0, &d.gs_input_primitive, 4);
+        memcpy(info + 4, &d.gs_output_topology, 4);
+        memcpy(info + 8, &streams, 4);
+        for (u32 i = 0; i < d.outputs.count; i++)
+            if (d.outputs.elements[i].kind == DXIL_SEM_POSITION)
+                info[12] = 1; // OutputPositionPresent
+        break;
+    }
     case DXIL_SHADER_MESH: {
         memcpy(info + 0, &groupshared_bytes, 4);
         // +4: groupshared bytes dependent on the view id (no view instancing)
@@ -429,6 +439,9 @@ static bool write_psv(DxilBytes* out, const DxilShaderDesc& d, u32 groupshared_b
     if (d.kind == DXIL_SHADER_MESH) {
         info[26] = (u8)prim_vectors;
         info[27] = (u8)d.mesh_topology;
+    } else if (d.kind == DXIL_SHADER_GEOMETRY) {
+        u16 v = (u16)d.max_vertices;
+        memcpy(info + 26, &v, 2);
     }
     info[28] = (u8)d.inputs.count;
     info[29] = (u8)d.outputs.count;

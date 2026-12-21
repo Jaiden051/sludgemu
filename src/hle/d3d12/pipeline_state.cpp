@@ -558,7 +558,7 @@ static const u8 k_subobject_align[30] = {8, 8, 8, 8, 8, 8, 8, 8, 4, 4, 4, 4, 8, 
 
 struct StreamPipeline {
     ConsoleRootSignature* root_signature;
-    D3D12_SHADER_BYTECODE vs, ps, ms, cs;
+    D3D12_SHADER_BYTECODE vs, gs, ps, ms, cs;
     D3D12_INPUT_LAYOUT_DESC layout; // the title's, valid while the pipeline is made
     PipelineFixedState fixed;
     D3D12_RT_FORMAT_ARRAY targets; // the render target formats the pipeline is made for (console formats)
@@ -638,14 +638,16 @@ static bool read_stream(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, StreamPipe
         case STREAM_CS:
             memcpy(&out->cs, p, sizeof(out->cs));
             break;
+        case STREAM_GS:
+            memcpy(&out->gs, p, sizeof(out->gs));
+            break;
         case STREAM_DS:
         case STREAM_HS:
-        case STREAM_GS:
         case STREAM_AS: {
             D3D12_SHADER_BYTECODE b;
             memcpy(&b, p, sizeof(b));
             if (b.BytecodeLength) {
-                *why = "tessellation, geometry or amplification stages";
+                *why = "tessellation or amplification stages";
                 return false;
             }
             break;
@@ -711,7 +713,8 @@ static void fetch_layout(const D3D12_INPUT_LAYOUT_DESC& layout, const ConsoleCon
             u32 rank = 0;
             for (u32 j = 0; j < vs.input_count; j++)
                 rank += vs.inputs[j].used && vs.inputs[j].reg < in.reg;
-            u32 vgpr = CONTAINER_FETCH_FIRST_VGPR + 4u * rank;
+            u32 vgpr =
+                (vs.es_item_dwords ? CONTAINER_ES_FETCH_FIRST_VGPR : CONTAINER_FETCH_FIRST_VGPR) + 4u * rank;
             if (in.used && vgpr + 4 <= 256) {
                 info->fetch_vgpr[i] = (u8)vgpr;
                 info->fetch_components[i] = in.mask & 8 ? 4 : in.mask & 4 ? 3 : in.mask & 2 ? 2 : 1;
@@ -771,7 +774,47 @@ static bool request_stream_pixel(ConsolePipelineState* pso, const StreamPipeline
     return true;
 }
 
-// Programs from the stream's vertex and pixel shader containers.
+// The user SGPRs of a geometry pipeline's vertex and geometry shaders: placed as a mesh shader's.
+static void geometry_user_data(const ConsolePipelineState* pso, ShaderInfo* info) {
+    u32 root_end = console_user_data_layout(pso->root_signature->layout, CONSOLE_MESH_FIRST_ROOT_SGPR, info);
+    info->user_sgpr_first = CONSOLE_MESH_FIRST_USER_SGPR;
+    info->user_sgprs = (u8)(root_end - CONSOLE_MESH_FIRST_USER_SGPR);
+}
+
+// The geometry program of a stream pipeline whose vertex shader is `vs`, and the pixel program, its inputs
+// linked to the geometry shader's outputs.
+static bool request_stream_geometry(ConsolePipelineState* pso, const StreamPipeline& sp,
+                                    const ConsoleContainerShader& vs, const char** why) {
+    ConsoleContainerShader gs;
+    if (!console_container_open(sp.gs.pShaderBytecode, sp.gs.BytecodeLength, SHADER_GEOMETRY, &gs, why))
+        return false;
+    ShaderInfo info;
+    memset(&info, 0, sizeof(info));
+    info.stage = SHADER_GEOMETRY;
+    info.vgpr_count = gs.vgpr_count;
+    info.initial_float_mode = gs.float_mode;
+    info.has_initial_float_mode = true;
+    geometry_user_data(pso, &info);
+    info.wave_size = gs.wave32 ? 32 : 64;
+    info.vs_out_cntl = gs.vs_out_cntl;
+    info.es_item_dwords = vs.es_item_dwords;
+    info.gs_input_vertices = gs.gs_input_vertices;
+    info.gs_output_topology = gs.gs_output_topology;
+    info.gs_vertex_dwords = gs.gs_vertex_dwords;
+    info.gs_max_vertices = gs.gs_max_vertices;
+    info.gs_lane_dwords = gs.gs_lane_dwords;
+    info.gs_position_reg = gs.gs_position_reg;
+    info.gs_layer_reg = gs.gs_layer_reg;
+    info.gs_viewport_reg = gs.gs_viewport_reg;
+    for (u32 i = 0; i < gs.slot_count; i++)
+        info.gs_param_reg[gs.slots[i].slot] = (u8)(gs.slots[i].row + 1);
+    pso->programs[2] = shader_program_get(gs.code, gs.code_size, info);
+    bool pixel = request_stream_pixel(pso, sp, gs, nullptr, why);
+    console_container_close(&gs);
+    return pixel && pso->programs[2] != nullptr;
+}
+
+// Programs from the stream's vertex, geometry and pixel shader containers.
 static bool request_stream_programs(ConsolePipelineState* pso, const StreamPipeline& sp,
                                     const PipelineFixedState& fixed, const char** why) {
     ConsoleContainerShader vs;
@@ -781,22 +824,36 @@ static bool request_stream_programs(ConsolePipelineState* pso, const StreamPipel
         prof_record(PROF_CONTAINER_PARSE, prof_qpc_to_us(prof_now_qpc() - ct0), 0, "shader", "container_vs");
     if (!opened)
         return false;
+    bool geometry = sp.gs.pShaderBytecode && sp.gs.BytecodeLength;
+    if (geometry != (vs.es_item_dwords != 0)) {
+        *why = geometry ? "a geometry shader after a vertex shader not compiled to feed one"
+                        : "a vertex shader compiled to feed a geometry shader without one";
+        console_container_close(&vs);
+        return false;
+    }
     ShaderInfo info;
     memset(&info, 0, sizeof(info));
     info.stage = SHADER_VERTEX;
     info.vgpr_count = vs.vgpr_count;
     info.initial_float_mode = vs.float_mode;
     info.has_initial_float_mode = true;
-    console_user_data_layout(pso->root_signature->layout, CONSOLE_FIRST_ROOT_SGPR_GRAPHICS, &info);
-    info.user_sgprs = vs.user_sgprs;
+    if (vs.es_item_dwords) {
+        geometry_user_data(pso, &info);
+        info.wave_size = vs.wave32 ? 32 : 64;
+        info.es_item_dwords = vs.es_item_dwords;
+    } else {
+        console_user_data_layout(pso->root_signature->layout, CONSOLE_FIRST_ROOT_SGPR_GRAPHICS, &info);
+        info.user_sgprs = vs.user_sgprs;
+    }
     info.vs_out_cntl = vs.vs_out_cntl;
     info.element_count = fixed.element_count;
     memcpy(info.elements, fixed.elements, sizeof(info.elements));
     fetch_layout(sp.layout, vs, &info);
     pso->programs[0] = shader_program_get(vs.code, vs.code_size, info);
-    bool pixel = request_stream_pixel(pso, sp, vs, nullptr, why);
+    bool rest = geometry ? request_stream_geometry(pso, sp, vs, why)
+                         : request_stream_pixel(pso, sp, vs, nullptr, why);
     console_container_close(&vs);
-    return pixel && pso->programs[0] != nullptr;
+    return rest && pso->programs[0] != nullptr;
 }
 
 // Programs from the stream's mesh and pixel shader containers. The mesh shader runs in the geometry stage,
@@ -940,6 +997,7 @@ HRESULT console_create_graphics_pipeline_state(ConsoleDevice*, const D3D12_GRAPH
     memset(&sp, 0, sizeof(sp));
     sp.root_signature = (ConsoleRootSignature*)desc->pRootSignature;
     sp.vs = desc->VS;
+    sp.gs = desc->GS;
     sp.ps = desc->PS;
     sp.layout = desc->InputLayout;
     default_fixed_state(&sp.fixed);
@@ -952,8 +1010,8 @@ HRESULT console_create_graphics_pipeline_state(ConsoleDevice*, const D3D12_GRAPH
     sp.fixed.topology_type = desc->PrimitiveTopologyType;
     const char* why = nullptr;
     bool readable = true;
-    if (desc->GS.BytecodeLength || desc->HS.BytecodeLength || desc->DS.BytecodeLength) {
-        why = "tessellation or geometry stages";
+    if (desc->HS.BytecodeLength || desc->DS.BytecodeLength) {
+        why = "tessellation stages";
         readable = false;
     } else if (!desc->VS.pShaderBytecode || !desc->VS.BytecodeLength) {
         why = "no vertex shader";
@@ -1009,8 +1067,7 @@ HRESULT console_derive_pipeline_state(ConsoleDevice*, void* source, u32 count, c
         new_pipeline_state(src->compute, src->root_signature, src->packet, sizeof(src->packet));
     pso->translated = src->translated;
     pso->mesh = src->mesh;
-    pso->programs[0] = src->programs[0];
-    pso->programs[1] = src->programs[1];
+    memcpy(pso->programs, src->programs, sizeof(pso->programs));
     if (!src->compute && src->fixed) {
         PipelineFixedState fixed = *src->fixed;
         const DerivedState* d = (const DerivedState*)descs;
@@ -1048,14 +1105,14 @@ HRESULT console_derive_pipeline_state(ConsoleDevice*, void* source, u32 count, c
 // --- desktop pipelines -------------------------------------------------------------------------------
 
 static bool programs_ready(const ConsolePipelineState* pso) {
-    for (u32 i = 0; i < 2; i++)
+    for (u32 i = 0; i < PIPELINE_PROGRAMS; i++)
         if (pso->programs[i] && pso->programs[i]->state != PROGRAM_READY)
             return false;
     return true;
 }
 
 static bool programs_failed(const ConsolePipelineState* pso) {
-    for (u32 i = 0; i < 2; i++)
+    for (u32 i = 0; i < PIPELINE_PROGRAMS; i++)
         if (pso->programs[i] && pso->programs[i]->state == PROGRAM_FAILED)
             return true;
     return false;
@@ -1081,9 +1138,11 @@ void console_pipeline_report_skip(ConsolePipelineState* pso, bool graphics) {
     } else if (programs_failed(pso)) {
         const ShaderProgram* a = pso->programs[0];
         const ShaderProgram* b = pso->programs[1];
-        snprintf(reason, sizeof(reason), "a program failed: %016llx %s, %016llx %s",
+        const ShaderProgram* c = pso->programs[2];
+        snprintf(reason, sizeof(reason), "a program failed: %016llx %s, %016llx %s, %016llx %s",
                  a ? (unsigned long long)a->key : 0ull, a && a->state == PROGRAM_FAILED ? "failed" : "ok",
-                 b ? (unsigned long long)b->key : 0ull, b && b->state == PROGRAM_FAILED ? "failed" : "ok");
+                 b ? (unsigned long long)b->key : 0ull, b && b->state == PROGRAM_FAILED ? "failed" : "ok",
+                 c ? (unsigned long long)c->key : 0ull, c && c->state == PROGRAM_FAILED ? "failed" : "ok");
     } else {
         snprintf(reason, sizeof(reason), "its desktop pipeline could not be made (see above)");
     }
@@ -1131,31 +1190,38 @@ static ID3D12PipelineState* make_graphics(const ConsolePipelineState* pso, const
     }
     const ShaderBinary* firstp = shader_program_binary_lock(pso->programs[0]);
     const ShaderBinary* psp = psprog ? shader_program_binary_lock(psprog) : nullptr;
-    if (!firstp || (psprog && !psp)) {
-        // binary_lock returns with the lock held even on failure: release both unconditionally.
+    ShaderProgram* gsprog = pso->programs[2];
+    const ShaderBinary* gsp = gsprog ? shader_program_binary_lock(gsprog) : nullptr;
+    auto unlock = [&] {
+        if (gsprog)
+            shader_program_binary_unlock(gsprog);
         if (psprog)
             shader_program_binary_unlock(psprog);
         shader_program_binary_unlock(pso->programs[0]);
+    };
+    if (!firstp || (psprog && !psp) || (gsprog && !gsp)) {
+        // binary_lock returns with the lock held even on failure: release all unconditionally.
+        unlock();
         *result = E_FAIL; // its DXIL is gone (logged)
         return nullptr;
     }
     const ShaderBinary& first = *firstp;
     const ShaderBinary* ps = psp;
     const D3D12_SHADER_BYTECODE* gs = nullptr;
-    if (o.rect_list && !pso->mesh) {
+    D3D12_SHADER_BYTECODE geometry;
+    if (gsp) {
+        geometry = {gsp->dxil, gsp->dxil_size};
+        gs = &geometry;
+    } else if (o.rect_list && !pso->mesh) {
         gs = shader_rect_list_gs(first.vs_param_mask);
         if (!gs) {
-            shader_program_binary_unlock(pso->programs[0]);
-            if (psprog)
-                shader_program_binary_unlock(psprog);
+            unlock();
             *result = E_FAIL;
             return nullptr;
         }
     }
     if (!pso->fixed) {
-        shader_program_binary_unlock(pso->programs[0]);
-        if (psprog)
-            shader_program_binary_unlock(psprog);
+        unlock();
         *result = E_FAIL;
         return nullptr;
     }
@@ -1188,12 +1254,12 @@ static ID3D12PipelineState* make_graphics(const ConsolePipelineState* pso, const
               pso->mesh ? "ms" : "vs", (unsigned long long)pso->programs[0]->key, first.dxil_size,
               psprog ? (unsigned long long)psprog->key : 0ull, ps ? ps->dxil_size : 0);
         dump_failed_pso_blob(key, pso->mesh ? "ms" : "vs", pso->programs[0]->key, first.dxil, first.dxil_size);
+        if (gsp)
+            dump_failed_pso_blob(key, "gs", gsprog->key, gsp->dxil, gsp->dxil_size);
         if (ps && psprog)
             dump_failed_pso_blob(key, "ps", psprog->key, ps->dxil, ps->dxil_size);
     }
-    shader_program_binary_unlock(pso->programs[0]);
-    if (psprog)
-        shader_program_binary_unlock(psprog);
+    unlock();
     return desktop;
 }
 
@@ -1251,8 +1317,8 @@ static ID3D12PipelineState* create_compute(const ConsolePipelineState* pso, ID3D
 // variants don't differ by depth target). Programs must be ready.
 static u8 variant_key_flags(const ConsolePipelineState* pso) {
     u8 flags = 0;
-    if (pso->mesh)
-        flags |= VARIANT_KEY_IGNORE_RECT; // the mesh shader decides what it draws
+    if (pso->mesh || pso->programs[2])
+        flags |= VARIANT_KEY_IGNORE_RECT; // the mesh or geometry shader decides what it draws
     const ShaderProgram* ps = pso->programs[1];
     if (!ps)
         flags |= VARIANT_KEY_IGNORE_QUAD;
@@ -1379,7 +1445,8 @@ static u32 compile_priority(void* context, u64* rank) {
 static u64 programs_dxil_bytes(const ConsolePipelineState* pso, const PipelineVariant* v) {
     const ShaderProgram* pixel = v->outputs.quad_mask ? pso->quad_program : pso->programs[1];
     return (pso->programs[0] ? (u64)pso->programs[0]->binary.dxil_size : 0) +
-           (pixel ? pixel->binary.dxil_size : 0);
+           (pixel ? pixel->binary.dxil_size : 0) +
+           (pso->programs[2] ? pso->programs[2]->binary.dxil_size : 0);
 }
 
 static bool is_small_urgent_graphics(const ConsolePipelineState* pso, const PipelineVariant* v) {
@@ -1989,6 +2056,24 @@ static u32 cold_ahead_band(u64 identity, u64 key) {
     return band;
 }
 
+// The inline samplers of the pipeline's programs, each stage's for that stage, with `pixel` as the pixel
+// program. Returns how many programs have any.
+static u32 program_samplers(const ConsolePipelineState* pso, const ShaderProgram* pixel,
+                            SamplerSet sets[PIPELINE_PROGRAMS]) {
+    const D3D12_SHADER_VISIBILITY stages[PIPELINE_PROGRAMS] = {pso->compute ? D3D12_SHADER_VISIBILITY_ALL
+                                                               : pso->mesh  ? D3D12_SHADER_VISIBILITY_MESH
+                                                                            : D3D12_SHADER_VISIBILITY_VERTEX,
+                                                               D3D12_SHADER_VISIBILITY_PIXEL,
+                                                               D3D12_SHADER_VISIBILITY_GEOMETRY};
+    u32 count = 0;
+    for (u32 i = 0; i < PIPELINE_PROGRAMS; i++) {
+        const ShaderProgram* p = i == 1 ? pixel : pso->programs[i];
+        if (p && p->binary.sampler_count)
+            sets[count++] = {p->binary.samplers, p->binary.sampler_count, stages[i]};
+    }
+    return count;
+}
+
 // Builds an added variant. Runs on worker threads; the programs are ready. `urgent`: a draw or dispatch
 // asked for it (it isn't being built ahead). Even a stored blob can trigger seconds of driver work.
 // Keep speculative loads on the bounded driver pool so they can't occupy all translation workers
@@ -1997,17 +2082,8 @@ static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool ur
                           bool count_ahead, bool allow_defer, bool drawn_before = false) {
     // The programs' inline samplers go to the root signature, each stage's for that stage (a quad sample
     // mask variant's pixel program is the one translated for it).
-    SamplerSet sets[2];
-    u32 set_count = 0;
-    for (u32 i = 0; i < 2; i++) {
-        const ShaderProgram* p = i == 1 && v->outputs.quad_mask ? pso->quad_program : pso->programs[i];
-        if (p && p->binary.sampler_count)
-            sets[set_count++] = {p->binary.samplers, p->binary.sampler_count,
-                                 pso->compute ? D3D12_SHADER_VISIBILITY_ALL
-                                 : i == 1     ? D3D12_SHADER_VISIBILITY_PIXEL
-                                 : pso->mesh  ? D3D12_SHADER_VISIBILITY_MESH
-                                              : D3D12_SHADER_VISIBILITY_VERTEX};
-    }
+    SamplerSet sets[PIPELINE_PROGRAMS];
+    u32 set_count = program_samplers(pso, v->outputs.quad_mask ? pso->quad_program : pso->programs[1], sets);
     ID3DBlob* serialized = nullptr;
     ID3D12RootSignature* signature =
         console_root_signature_desktop(pso->root_signature, sets, set_count, v->outputs.quad_mask != 0, &serialized);
@@ -2220,10 +2296,10 @@ static ShaderWaitResult wait_program(const ConsolePipelineState* pso, ShaderProg
 }
 
 static ShaderWaitResult wait_programs(ConsolePipelineState* pso, ShaderWait* wait, bool* begun) {
-    for (u32 i = 0; i < 2; i++)
+    for (u32 i = 0; i < PIPELINE_PROGRAMS; i++)
         if (pso->programs[i])
             shader_program_hurry(pso->programs[i]);
-    for (u32 i = 0; i < 2; i++) {
+    for (u32 i = 0; i < PIPELINE_PROGRAMS; i++) {
         ShaderWaitResult r = wait_program(pso, pso->programs[i], wait, begun);
         if (r != SHADER_WAIT_READY)
             return r;
@@ -2755,7 +2831,8 @@ static void CALLBACK recipe_job_tp(PTP_CALLBACK_INSTANCE, void* context) {
 // before the title starts, and it is counted. Runs on the worker that made it.
 static void note_graphics_pipeline(const ConsolePipelineState* pso, const PipelineOutputs& outputs,
                                    ID3DBlob* signature, u32 driver_ms) {
-    if (!pso->identity || !pso->programs[0] || !pso->fixed)
+    // (Recipes hold no geometry shader: those pipelines are made when drawn, or ahead by their identity.)
+    if (!pso->identity || !pso->programs[0] || !pso->fixed || pso->programs[2])
         return;
     BookRecipe r;
     memset(&r, 0, sizeof(r));
@@ -2788,7 +2865,7 @@ static void note_graphics_pipeline(const ConsolePipelineState* pso, const Pipeli
 
 static u64 pipeline_identity(const ConsolePipelineState* pso) {
     u64 h = hash_u64(0xcbf29ce484222325ull, pso->compute);
-    for (u32 i = 0; i < 2; i++)
+    for (u32 i = 0; i < PIPELINE_PROGRAMS; i++)
         h = hash_u64(h, pso->programs[i] ? pso->programs[i]->key : 0);
     if (!pso->compute && pso->fixed)
         h = pipeline_fixed_hash(*pso->fixed, h);
@@ -2834,7 +2911,7 @@ static void prepare_job(void* context) {
     ConsolePipelineState* pso = job->pso;
     // Runs again once a program not built yet is (its build may wait for memory, or come last as one of
     // the costliest).
-    for (u32 i = 0; i < 2; i++)
+    for (u32 i = 0; i < PIPELINE_PROGRAMS; i++)
         if (pso->programs[i] && shader_program_then(pso->programs[i], prepare_job, job))
             return;
     // Each batch uses one signature. A quad translation must never hold up the base batch.
@@ -2845,17 +2922,8 @@ static void prepare_job(void* context) {
     bool delegated_ahead = false;
     if (programs_ready(pso) && desktop_signature_exists(pso) &&
         (!quad || (pixel && pixel->state == PROGRAM_READY))) {
-        SamplerSet sets[2];
-        u32 set_count = 0;
-        for (u32 i = 0; i < 2; i++) {
-            const ShaderProgram* p = i == 1 ? pixel : pso->programs[0];
-            if (p && p->binary.sampler_count)
-                sets[set_count++] = {p->binary.samplers, p->binary.sampler_count,
-                                     pso->compute ? D3D12_SHADER_VISIBILITY_ALL
-                                     : i == 1     ? D3D12_SHADER_VISIBILITY_PIXEL
-                                     : pso->mesh  ? D3D12_SHADER_VISIBILITY_MESH
-                                                  : D3D12_SHADER_VISIBILITY_VERTEX};
-        }
+        SamplerSet sets[PIPELINE_PROGRAMS];
+        u32 set_count = program_samplers(pso, pixel, sets);
         ID3DBlob* serialized = nullptr;
         console_root_signature_desktop(pso->root_signature, sets, set_count, quad, &serialized);
         u32 worker = gpu_job_worker();

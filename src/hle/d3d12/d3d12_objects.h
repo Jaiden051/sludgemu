@@ -1107,6 +1107,8 @@ struct ShaderProgram;
 
 // PipelineVariant and its store are in gpu/graphics_pipeline.h (included above).
 
+#define PIPELINE_PROGRAMS 3
+
 // A pipeline state: the console's packet for it (public; title code copies it into command lists)
 // and its translation: shader programs, fixed-function state and desktop pipelines, made when a
 // draw first uses a set of output formats (draws wait for them), or ahead of it where the formats
@@ -1119,7 +1121,8 @@ struct ConsolePipelineState {
     bool compute;
     bool mesh;                  // graphics: a mesh pipeline (programs: mesh, pixel); drawn by DispatchMesh
     bool translated;            // programs were requested (otherwise draws with it are skipped)
-    ShaderProgram* programs[2]; // graphics: vertex, pixel (may be null); compute: compute
+    // Graphics: vertex, pixel (may be null), geometry (null without one); compute: compute.
+    ShaderProgram* programs[PIPELINE_PROGRAMS];
     // Graphics pipelines: normalized fixed-function state interned (pipeline_fixed_intern), one
     // reference held here and released when this pipeline state is destroyed; nullptr for compute
     // or untranslated pipelines.

@@ -178,6 +178,7 @@ struct IrTranslator {
     IrVal thread[2];    // the console flat thread index of each half's lane
     IrArray lds;     // groupshared memory, program_lds_bytes / 4 dwords; ~0u without LDS
     u32 lds_dwords;  // its size, which LDS accesses are bounded to (see translate_ir_memory.cpp)
+    bool lds_wraps;  // accesses past the end start over (see ti_geometry_lds)
 
     // How the program orders memory between waves (plan_memory_ordering, before building): the DXIL
     // barrier bits that fence unordered access memory where the program syncs or invalidates caches (0 when
@@ -283,10 +284,16 @@ struct IrTranslator {
     u8 input_instance_id;
     u8 input_barycentrics; // pixel shaders: SV_Barycentrics' element (0xFF: not declared)
     u8 input_front_face;
+    u8 input_layer;     // the parameter holding the render target array index
     bool store_outputs; // the exit stores the outputs (graphics stages but pixel shaders without any)
     IrVar out_position[4];
     IrVar out_clip[8], out_cull[8]; // components of the clip and cull distance arrays
     IrVar out_param[32][4];
+    // Geometry pipelines (translate_ir_graphics.cpp): the ES's item or the geometry shader's input vertices'
+    // items, the geometry shader's ring and its count of emitted vertices.
+    IrArray geometry_lds;
+    IrArray geometry_ring;
+    IrVar geometry_emitted;
     IrVar out_target[8][4];
     IrVar out_depth;
 
@@ -586,6 +593,10 @@ bool ti_graphics_finish(IrTranslator& x);
 // After ir_optimize: the signatures' usage masks and the description's stage fields; false with the reason
 // for what the stage can't run.
 bool ti_graphics_describe(IrTranslator& x, DxilShaderDesc& s);
+// Geometry pipelines: the local array the ES's and the geometry shader's next LDS access is on, and the
+// geometry shader's messages (emit, cut, done; false with the reason).
+void ti_geometry_lds(IrTranslator& x, bool writes);
+bool ti_geometry_message(IrTranslator& x, const RdnaInst& in);
 
 // Mesh shaders (translate_ir_mesh.cpp), in the order the driver calls them:
 // - ti_mesh_outputs, before building: the vertex outputs the exports of the reached blocks declare (as the

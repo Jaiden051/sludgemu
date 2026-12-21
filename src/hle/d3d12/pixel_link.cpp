@@ -186,6 +186,9 @@ static bool link_by_slots(const ConsoleContainerShader& exporter, const ConsoleC
 
 void console_link_pixel_inputs(const ConsoleContainerShader& exporter, const ConsoleContainerShader& ps,
                                ShaderInfo* info) {
+    for (u32 k = 0; exporter.gs_layer_reg && k < exporter.slot_count; k++)
+        if (exporter.slots[k].row + 1 == exporter.gs_layer_reg)
+            info->ps_layer_param = (u8)(exporter.slots[k].slot + 1);
     u8 sig_link[32] = {};
     u32 used = 0;
     bool sig_complete = true;
@@ -227,6 +230,11 @@ void console_link_pixel_inputs(const ConsoleContainerShader& exporter, const Con
     bool ps_f16 = false;
     bool ps_f16_high = false;
     u32 exported = scan_exported_params(exporter.code, exporter.code_size, vs_mask);
+    // Geometry shaders export nothing themselves: the vertices they emit do, whole registers.
+    for (u32 k = 0; exporter.gs_vertex_dwords && k < exporter.slot_count; k++) {
+        exported |= 1u << exporter.slots[k].slot;
+        vs_mask[exporter.slots[k].slot] = 0xF;
+    }
     u32 read_attrs = scan_pixel_attrs(ps.code, ps.code_size, ps_mask, &ps_f16, &ps_f16_high);
     if (!read_attrs || !exported)
         return;

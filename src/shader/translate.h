@@ -58,6 +58,16 @@
 // - Clip and cull distances: PA_CL_VS_OUT_CNTL (ShaderInfo::vs_out_cntl) says which position exports
 //   after pos0 hold them and which distances clip or cull (see emit_export).
 //
+// Geometry pipelines run their vertex shader as the console's export shader (ES) and their geometry shader
+// (GS) together in the geometry stage, handing vertices over through LDS: the ES writes its outputs to an
+// item of LDS per vertex, the GS reads the items of its primitive's vertices (at offsets it starts with in
+// v0, v1 and v4) and writes each vertex it emits to its lane's part of a ring in LDS before telling the
+// hardware with s_sendmsg. On desktop the ES is a vertex shader and the GS a geometry shader, each with
+// its LDS in a local array: the ES's item (whatever lane it is, its writes land in its own item, so their
+// place in the item is the address modulo the item's size) becomes its outputs, the input vertices fill
+// the GS's array before it starts, and each emit outputs the vertex the ring holds at that place (see
+// translate_ir_graphics.cpp). Only the IR front end translates them.
+//
 // Mesh shaders (console geometry-stage programs of mesh pipelines) run with exact lanes as compute
 // does. The console hardware puts what a thread exports in the output slot of its index in the group, so
 // each desktop thread writes the vertices and primitives of its console lanes; the group declares the
@@ -73,6 +83,7 @@ enum ShaderStage : u8 {
     SHADER_PIXEL,
     SHADER_COMPUTE,
     SHADER_MESH,
+    SHADER_GEOMETRY,
 };
 
 // What a root parameter places in user SGPRs.
@@ -209,6 +220,29 @@ struct ShaderInfo {
     // their signatures link: a desktop mesh shader group outputs at most 32 KiB, which declaring every export
     // whole exceeds.
     u8 mesh_param_link[32];
+    // Geometry pipelines (see the model above): in the vertex shader (the ES) and the geometry shader alike,
+    // the dwords of the LDS item a vertex's outputs take, output register r's components at dwords 4r..4r+3;
+    // 0 elsewhere. Both stages start their user SGPRs at s8 (user_sgpr_first) with root parameters from s16,
+    // as mesh shaders do.
+    u8 es_item_dwords;
+    // Geometry shaders: the vertices of an input primitive (1, 2 or 3; 4 and 6 with adjacency), the output
+    // topology (D3D12_PRIMITIVE_TOPOLOGY_TYPE: 1 points, 2 lines, 3 triangles) and the most vertices one
+    // emits; the ring a lane writes them to, gs_vertex_dwords per vertex (laid out as the items) and
+    // gs_lane_dwords per lane.
+    u8 gs_input_vertices;
+    u8 gs_output_topology;
+    u8 gs_vertex_dwords;
+    u16 gs_max_vertices;
+    u16 gs_lane_dwords;
+    // Geometry shaders: 1 + the ring register holding the position, the render target array index and the
+    // viewport index (0: none), and 1 + the register parameter export i holds (0: not exported).
+    u8 gs_position_reg;
+    u8 gs_layer_reg;
+    u8 gs_viewport_reg;
+    u8 gs_param_reg[32];
+    // Pixel shaders after a geometry shader: 1 + the parameter export holding the render target array index
+    // (0: none), which the console gives them in the ancillary input.
+    u8 ps_layer_param;
 };
 
 // Mesh shaders: groups along X per row of a desktop dispatch. A translated mesh program's group is

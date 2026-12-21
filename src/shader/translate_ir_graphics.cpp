@@ -140,6 +140,196 @@ static DxilInterpolation dxil_interpolation(Interpolation mode) {
     }
 }
 
+// --- geometry pipelines ------------------------------------------------------------------------------
+//
+// The ES and the geometry shader (see translate.h). Their LDS accesses are all of the hand-over: the ES
+// writes its item (whatever its lane and wave, the place in the item is the address modulo its size), the
+// geometry shader reads its input vertices' items (at the offsets its VGPRs start with: vertex i's at
+// i items) and writes the ring (its lane's part: the address modulo the part's size, the ring starting
+// at 0, the offset s2 and the driver's table give). Each is a local array. On desktop the ES's item is its
+// outputs, P<r> for register r; the geometry shader's inputs are the same, and each emit outputs the ring's
+// vertex of that number, as a vertex shader's outputs (SV_Position, the parameters, then the render target
+// array and viewport indices) so that the pixel shader links with it as with a vertex shader.
+
+// The geometry stage's registers: s3 holds the wave's ES and geometry shader lane counts (bits 7:0 and
+// 15:8), the wave's number for messages (23:16) and its place in the group (27:24); the geometry shader
+// starts with its input vertices' offsets in dwords (16 bits each: v0 vertices 0 and 1, v1 2 and 3, v4 4
+// and 5), the primitive ID in v2 and its instance in v3; the ES with its vertex ID in v5 and instance ID in
+// v8.
+#define GEOMETRY_WAVE_INFO_SGPR 3
+#define ES_VERTEX_ID_VGPR       5
+#define ES_INSTANCE_ID_VGPR     8
+#define GS_PRIMITIVE_ID_VGPR    2
+
+static bool is_es(const ShaderInfo& info) {
+    return info.stage == SHADER_VERTEX && info.es_item_dwords;
+}
+
+// The ES's outputs and the geometry shader's inputs: P<r>, a row per register of the item.
+static void add_item_elements(IrTranslator& x, DxilSigElement* list, u32* count) {
+    for (u32 r = 0; r < x.t.info->es_item_dwords / 4u; r++)
+        add_element(x, list, count,
+                    sig_element("P", r, DXIL_SEM_ARBITRARY, DXIL_COMP_F32, DXIL_INTERP_LINEAR, 4));
+}
+
+// The ring register an output element of the geometry shader takes its value from.
+static u32 ring_register(const ShaderInfo& info, const DxilSigElement& e) {
+    switch (e.kind) {
+    case DXIL_SEM_POSITION:
+        return info.gs_position_reg - 1u;
+    case DXIL_SEM_RENDER_TARGET_ARRAY_INDEX:
+        return info.gs_layer_reg - 1u;
+    case DXIL_SEM_VIEWPORT_ARRAY_INDEX:
+        return info.gs_viewport_reg - 1u;
+    default:
+        return info.gs_param_reg[e.semantic_index & 31] - 1u;
+    }
+}
+
+// The geometry shader's signatures, before emission: its emits store the outputs.
+static bool prepare_geometry(IrTranslator& x) {
+    const ShaderInfo& info = *x.t.info;
+    if (!info.gs_position_reg || !info.gs_input_vertices || info.gs_input_vertices > 6 ||
+        info.es_item_dwords % 4 || info.es_item_dwords > 128) {
+        translator_fail(x.t, "geometry shader with %u input vertices of %u dwords%s", info.gs_input_vertices,
+                        info.es_item_dwords, info.gs_position_reg ? "" : " and no position");
+        return false;
+    }
+    u32 n = 0;
+    add_item_elements(x, x.desc->inputs, &n);
+    x.input_count = (u8)n;
+    if (!pack_signature(x, x.desc->inputs, n))
+        return false;
+    DxilSigElement* out = x.desc->outputs;
+    n = 0;
+    add_element(
+        x, out, &n,
+        sig_element(k_position, 0, DXIL_SEM_POSITION, DXIL_COMP_F32, DXIL_INTERP_LINEAR_NOPERSPECTIVE, 4));
+    for (u32 i = 0; i < 32; i++)
+        if (info.gs_param_reg[i])
+            add_element(x, out, &n,
+                        sig_element("P", i, DXIL_SEM_ARBITRARY, DXIL_COMP_F32, DXIL_INTERP_LINEAR, 4));
+    if (info.gs_layer_reg)
+        add_element(x, out, &n,
+                    sig_element("SV_RenderTargetArrayIndex", 0, DXIL_SEM_RENDER_TARGET_ARRAY_INDEX,
+                                DXIL_COMP_U32, DXIL_INTERP_CONSTANT, 1));
+    if (info.gs_viewport_reg)
+        add_element(x, out, &n,
+                    sig_element("SV_ViewportArrayIndex", 0, DXIL_SEM_VIEWPORT_ARRAY_INDEX, DXIL_COMP_U32,
+                                DXIL_INTERP_CONSTANT, 1));
+    if (x.t.failed || !pack_signature(x, out, n))
+        return false;
+    for (u32 i = 0; i < n; i++)
+        if (ring_register(info, out[i]) * 4 + out[i].cols > info.gs_vertex_dwords) {
+            translator_fail(x.t, "geometry shader output %s%u outside the ring's vertex", out[i].name,
+                            out[i].semantic_index);
+            return false;
+        }
+    x.desc->desc.outputs = {out, n};
+    return true;
+}
+
+// The prologue's part for the ES and the geometry shader: the stage's SGPRs (user data from s16 at slot 8,
+// the lane counts the code makes EXEC from), the geometry shader's VGPRs and LDS, the ES's item. The ES's
+// vertex VGPRs are the vertex shader's, elsewhere.
+static void geometry_prologue(IrTranslator& x) {
+    Translator& t = x.t;
+    const ShaderInfo& info = *t.info;
+    IrModule* m = x.m;
+    u32 shift = CONSOLE_MESH_FIRST_ROOT_SGPR - CONSOLE_FIRST_ROOT_SGPR_GRAPHICS;
+    u32 lanes = t.wave32 ? 32 : 64;
+    for (u32 r = 0; r < 128; r++) {
+        IrVal v = x.k(0);
+        if (r >= CONSOLE_MESH_FIRST_ROOT_SGPR && r < mesh_user_end(info))
+            v = ti_user_data(x, r - shift);
+        else if (r == GEOMETRY_WAVE_INFO_SGPR)
+            v = x.k(lanes | lanes << 8);
+        ir_var_write(m, x.sgpr_var[r], v);
+    }
+    u32 item = info.es_item_dwords;
+    if (is_es(info)) {
+        x.geometry_lds = ir_array(m, IR_ARRAY_LOCAL, item);
+        for (u32 i = 0; i < item; i++)
+            ir_store(m, x.geometry_lds, x.k(i), x.k(0));
+        return;
+    }
+    // Input vertex i's item at dword i * item: its offset (VGPR halves), then its registers.
+    u32 vertices = info.gs_input_vertices;
+    x.geometry_lds = ir_array(m, IR_ARRAY_LOCAL, vertices * item);
+    for (u32 v = 0; v < vertices; v++)
+        for (u32 d = 0; d < item; d++) {
+            IrVal args[4] = {x.k(d / 4), x.k(0), x.k(d % 4), x.k(v)};
+            ir_store(m, x.geometry_lds, x.k(v * item + d),
+                     x.as_u(ir_dxop(m, DXOP_LoadInput, IR_F32, args, 4)));
+        }
+    static const u8 k_offset_vgpr[6] = {0, 0, 1, 1, 4, 4};
+    IrVal offsets[3] = {x.k(0), x.k(0), x.k(0)};
+    for (u32 v = 0; v < vertices; v++) {
+        u32 r = k_offset_vgpr[v], slot = r == 4 ? 2 : r;
+        offsets[slot] = x.bor(offsets[slot], x.k(v * item << (v % 2 * 16)));
+    }
+    ir_var_write(m, x.vgpr_var[0][0], offsets[0]);
+    ir_var_write(m, x.vgpr_var[1][0], offsets[1]);
+    ir_var_write(m, x.vgpr_var[4][0], offsets[2]);
+    ir_var_write(m, x.vgpr_var[GS_PRIMITIVE_ID_VGPR][0], ir_dxop(m, DXOP_PrimitiveID, IR_I32, nullptr, 0));
+    x.geometry_ring = ir_array(m, IR_ARRAY_LOCAL, info.gs_lane_dwords);
+    for (u32 i = 0; i < info.gs_lane_dwords; i++)
+        ir_store(m, x.geometry_ring, x.k(i), x.k(0));
+    x.geometry_emitted = ir_var(m, IR_I32);
+    ir_var_write(m, x.geometry_emitted, x.k(0));
+}
+
+// The array an LDS access of a geometry pipeline is on (x.lds), and whether its addresses wrap in it.
+void ti_geometry_lds(IrTranslator& x, bool writes) {
+    const ShaderInfo& info = *x.t.info;
+    bool ring = writes && !is_es(info);
+    x.lds = ring ? x.geometry_ring : x.geometry_lds;
+    x.lds_wraps = ring || is_es(info);
+    x.lds_dwords = ring          ? info.gs_lane_dwords
+                   : is_es(info) ? info.es_item_dwords
+                                 : info.gs_input_vertices * info.es_item_dwords;
+}
+
+// s_sendmsg in the geometry shader: GS (2) with its operation in bits 5:4 (1 cut, 2 emit, 3 emit and cut)
+// and stream in 9:8, GS_DONE (3). An emit outputs the ring's vertex of the lane's count of emits, as the
+// console driver's code after the program exports the ring's vertices in order; past the most vertices
+// the hardware drops them.
+bool ti_geometry_message(IrTranslator& x, const RdnaInst& in) {
+    Translator& t = x.t;
+    const ShaderInfo& info = *t.info;
+    u32 message = (u32)in.simm16 & 0xF, operation = ((u32)in.simm16 >> 4) & 3;
+    if (info.stage != SHADER_GEOMETRY || (message != 2 && message != 3) || ((u32)in.simm16 & 0x300)) {
+        translator_fail(t, "s_sendmsg 0x%x", in.simm16 & 0xFFFF);
+        return false;
+    }
+    if (message == 3 || operation == 0)
+        return true;
+    IrModule* m = x.m;
+    IrVal exec = ti_exec_cond(x);
+    if (operation & 2) {
+        IrVal emitted = ir_var_read(m, x.geometry_emitted);
+        ti_begin_guard(x, x.land(exec, x.icmp(IR_ICMP_ULT, emitted, x.k(info.gs_max_vertices))));
+        IrVal base = x.mul(emitted, x.k(info.gs_vertex_dwords));
+        const DxilSignature& s = x.desc->desc.outputs;
+        for (u32 id = 0; id < s.count; id++) {
+            const DxilSigElement& e = s.elements[id];
+            for (u32 c = 0; c < e.cols; c++) {
+                IrVal v = ir_load(m, x.geometry_ring, x.add(base, x.k(ring_register(info, e) * 4 + c)));
+                store_output(x, id, c, e.component_type == DXIL_COMP_U32 ? v : x.as_f(v));
+            }
+        }
+        x.dx(DXOP_EmitStream, IR_VOID, x.k(0));
+        ir_var_write(m, x.geometry_emitted, x.add(emitted, x.k(1)));
+        ti_end_guard(x);
+    }
+    if (operation & 1) {
+        ti_begin_guard(x, exec);
+        x.dx(DXOP_CutStream, IR_VOID, x.k(0));
+        ti_end_guard(x);
+    }
+    return true;
+}
+
 // --- pixel shader attributes -------------------------------------------------------------------------
 
 // What an interpolation instruction reads (emit_interpolation's decisions): the attribute's slot (after
@@ -224,6 +414,35 @@ static bool ps_input_live(const Translator& t, PsInput input) {
     return false;
 }
 
+// The render target array index's place in the ancillary input.
+#define ANCILLARY_LAYER_SHIFT 16
+#define ANCILLARY_LAYER_BITS  13
+
+// Whether the program takes nothing but the render target array index from the ancillary input (the sample
+// index and shading rate are there too): every read before its register is reused (in program order, as
+// vgpr_live_in) is a bit field extract of the index.
+static bool ancillary_layer_only(const Translator& t) {
+    u32 reg = t.ps_input_vgpr[PS_ANCILLARY];
+    auto covers = [reg](const RdnaOperand& o) {
+        return o.kind == OPND_VGPR && reg - o.reg < (o.count ? o.count : 1u);
+    };
+    for (u32 i = 0; i < t.program.count; i++) {
+        const RdnaInst& in = t.program.insts[i];
+        // Inline integers from 0 are encoded from 128.
+        bool layer = in.op == OP_V_BFE_U32 && covers(in.src[0]) && in.src[1].kind == OPND_INLINE &&
+                     in.src[1].reg == 128 + ANCILLARY_LAYER_SHIFT && in.src[2].kind == OPND_INLINE &&
+                     in.src[2].reg == 128 + ANCILLARY_LAYER_BITS;
+        for (u32 k = 0; k < in.num_src && !layer; k++)
+            if (covers(in.src[k]))
+                return false;
+        if (relative_vgpr_read(t, in, reg))
+            return false;
+        if (covers(in.dst[0]))
+            return true;
+    }
+    return true;
+}
+
 // The attributes the program reads and how (what emission records in t.attribute_modes, attribute_halves
 // and ps_attribute_mask, from the instructions emission will see), then the input signature of
 // write_attribute_declarations.
@@ -258,8 +477,9 @@ static bool prepare_pixel(IrTranslator& x) {
     static const PsInput k_untranslated[] = {PS_PERSP_PULL_MODEL, PS_LINE_STIPPLE, PS_ANCILLARY};
     static const char* const k_untranslated_names[] = {"pull-model interpolation", "line stipple",
                                                        "ancillary"};
+    bool layer = t.info->ps_layer_param && ps_input_live(t, PS_ANCILLARY) && ancillary_layer_only(t);
     for (u32 i = 0; i < ARRAY_COUNT(k_untranslated); i++) {
-        if (ps_input_live(t, k_untranslated[i])) {
+        if (ps_input_live(t, k_untranslated[i]) && !(k_untranslated[i] == PS_ANCILLARY && layer)) {
             translator_fail(t, "pixel shader reads the %s input, which is not translated",
                             k_untranslated_names[i]);
             return false;
@@ -278,6 +498,8 @@ static bool prepare_pixel(IrTranslator& x) {
                 param_halves |= 1u << param;
         }
     }
+    if (layer)
+        param_modes[t.info->ps_layer_param - 1] |= 1u << INTERP_FLAT;
     u8 interpolated_modes = 0; // modes mixed attributes need barycentrics for
     u32 param_mixed = 0;
     for (u32 param = 0; param < 32; param++) {
@@ -306,14 +528,14 @@ static bool prepare_pixel(IrTranslator& x) {
     DxilSigElement* in = x.desc->inputs;
     u32 n = 0;
     memset(x.input_id, NO_ELEMENT, sizeof(x.input_id));
-    x.input_barycentrics = x.input_front_face = NO_ELEMENT;
+    x.input_barycentrics = x.input_front_face = x.input_layer = NO_ELEMENT;
     add_element(
         x, in, &n,
         sig_element(k_position, 0, DXIL_SEM_POSITION, DXIL_COMP_F32, DXIL_INTERP_LINEAR_NOPERSPECTIVE, 4));
     // Linked attributes (see ShaderInfo::ps_input_param) go in export order, after placeholders for the
     // exports before them no attribute reads. Multiple PS slots mapped to the same VS export share one
     // signature element (avoiding duplicate P<param> semantics).
-    u32 linked_end = 0;
+    u32 linked_end = layer ? t.info->ps_layer_param : 0;
     for (u32 i = 0; i < 32; i++)
         if (t.attribute_modes[i] && t.info->ps_input_param[i] > linked_end)
             linked_end = t.info->ps_input_param[i];
@@ -334,6 +556,8 @@ static bool prepare_pixel(IrTranslator& x) {
                 if (modes & (1u << m))
                     single = (Interpolation)m;
             u8 id = (u8)n;
+            if (layer && param + 1 == t.info->ps_layer_param)
+                x.input_layer = id;
             add_element(x, in, &n,
                         sig_element("P", param, DXIL_SEM_ARBITRARY, DXIL_COMP_F32,
                                     dxil_interpolation(mixed ? INTERP_FLAT : single), cols));
@@ -489,9 +713,11 @@ static bool prepare_vertex(IrTranslator& x) {
 
 bool ti_graphics_prepare(IrTranslator& x) {
     Translator& t = x.t;
-    // Vertex and pixel shaders have no group shared memory on desktop.
+    if (t.info->stage == SHADER_GEOMETRY)
+        return prepare_geometry(x);
+    // Vertex and pixel shaders have no group shared memory on desktop (the ES's is its outputs).
     const Program& p = t.program;
-    for (u32 b = 0; b < p.block_count; b++) {
+    for (u32 b = 0; b < p.block_count && !t.info->es_item_dwords; b++) {
         if (!t.block_reached[b])
             continue;
         for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++) {
@@ -531,15 +757,18 @@ void ti_graphics_prologue(IrTranslator& x) {
         exec = x.sel(ir_dxop(x.m, DXOP_IsHelperLane, IR_I1, nullptr, 0), x.k(0), x.k(0xFFFFFFFFu));
     ir_var_write(x.m, x.sgpr_var[SRC_EXEC_LO], exec);
     ir_var_write(x.m, x.sgpr_var[SRC_EXEC_HI], exec);
-    // Input VGPRs: the vertex and instance index, or the pixel's position, facing and coverage.
+    // Input VGPRs: the vertex and instance index, or the pixel's position, facing and coverage (the
+    // geometry shader's: geometry_prologue).
+    u32 vertex_vgpr = info.es_item_dwords ? ES_VERTEX_ID_VGPR : 0;
+    u32 instance_vgpr = info.es_item_dwords ? ES_INSTANCE_ID_VGPR : 3;
     for (u32 r = 0; r < 256; r++) {
         IrVal init = x.k(0);
-        if (!pixel) {
-            if (r == 0)
+        if (info.stage == SHADER_VERTEX) {
+            if (r == vertex_vgpr)
                 init = load_input(x, x.input_vertex_id, 0, IR_I32);
-            else if (r == 3)
+            else if (r == instance_vgpr)
                 init = load_input(x, x.input_instance_id, 0, IR_I32);
-        } else {
+        } else if (pixel) {
             for (u32 i = PS_POS_X; i <= PS_POS_W; i++)
                 if (t.ps_input_vgpr[i] == r)
                     init = x.as_u(load_input(x, 0, i - PS_POS_X, IR_F32));
@@ -552,6 +781,8 @@ void ti_graphics_prologue(IrTranslator& x) {
                 IrVal py = ir_cast(x.m, IR_FPTOUI, IR_I32, load_input(x, 0, 1, IR_F32));
                 init = x.bor(px, x.shli(py, 16u));
             }
+            if (t.ps_input_vgpr[PS_ANCILLARY] == r && x.input_layer != NO_ELEMENT)
+                init = x.shli(x.as_u(load_input(x, x.input_layer, 0, IR_F32)), ANCILLARY_LAYER_SHIFT);
             if (t.ps_input_vgpr[PS_SAMPLE_COVERAGE] == r)
                 init = ir_dxop(x.m, DXOP_Coverage, IR_I32, nullptr, 0);
         }
@@ -566,7 +797,10 @@ void ti_graphics_prologue(IrTranslator& x) {
         t.out->ps_discards = true;
         x.dx(DXOP_Discard, IR_VOID, x.eq(covered, x.k(0)));
     }
-    x.store_outputs = !(pixel && t.ps_without_outputs);
+    if (info.es_item_dwords)
+        geometry_prologue(x);
+    // The geometry shader stores its outputs where it emits.
+    x.store_outputs = !(pixel && t.ps_without_outputs) && info.stage != SHADER_GEOMETRY;
     if (pixel) {
         zero_vars(x, &x.out_target[0][0], 32);
         zero_vars(x, &x.out_depth, 1);
@@ -805,7 +1039,12 @@ bool ti_emit_export(IrTranslator& x, const RdnaInst& in) {
     if (t.info->stage == SHADER_MESH)
         return ti_mesh_export(x, in);
     if (t.info->stage != SHADER_VERTEX && t.info->stage != SHADER_PIXEL) {
-        translator_fail(t, "export from a compute shader");
+        translator_fail(t, "export from a %s shader",
+                        t.info->stage == SHADER_GEOMETRY ? "geometry" : "compute");
+        return false;
+    }
+    if (t.info->es_item_dwords) {
+        translator_fail(t, "export from a vertex shader that feeds a geometry shader");
         return false;
     }
     IrVal c[4];
@@ -974,6 +1213,11 @@ static bool output_signature(IrTranslator& x, u32* count) {
         *count = n;
         return !t.failed;
     }
+    if (info.es_item_dwords) {
+        add_item_elements(x, out, &n);
+        *count = n;
+        return !t.failed && pack_signature(x, out, n);
+    }
     add_element(
         x, out, &n,
         sig_element(k_position, 0, DXIL_SEM_POSITION, DXIL_COMP_F32, DXIL_INTERP_LINEAR_NOPERSPECTIVE, 4));
@@ -1007,7 +1251,11 @@ static bool output_signature(IrTranslator& x, u32* count) {
 
 bool ti_graphics_finish(IrTranslator& x) {
     Translator& t = x.t;
-    if (t.info->stage == SHADER_VERTEX && !t.position_exported) {
+    if (t.info->stage == SHADER_GEOMETRY) {
+        x.desc->desc.inputs = {x.desc->inputs, x.input_count};
+        return true; // the signatures are prepare_geometry's
+    }
+    if (t.info->stage == SHADER_VERTEX && !t.position_exported && !t.info->es_item_dwords) {
         translator_fail(t, "vertex shader without a position export");
         return false;
     }
@@ -1038,6 +1286,9 @@ bool ti_graphics_finish(IrTranslator& x) {
 // distances' variables from the array's start (an element per four).
 void ti_graphics_exit(IrTranslator& x) {
     const DxilSignature& s = x.desc->desc.outputs;
+    // The ES's outputs are its item.
+    for (u32 d = 0; is_es(*x.t.info) && d < x.t.info->es_item_dwords; d++)
+        ir_var_write(x.m, x.out_param[d / 4][d % 4], x.as_f(ir_load(x.m, x.geometry_lds, x.k(d))));
     for (u32 id = 0; id < s.count; id++) {
         const DxilSigElement& e = s.elements[id];
         for (u32 c = 0; c < e.cols; c++) {
@@ -1104,7 +1355,7 @@ bool ti_graphics_describe(IrTranslator& x, DxilShaderDesc& s) {
                 continue;
             if (!pixel && needs_quads(in.aux)) {
                 snprintf(t.out->error, sizeof(t.out->error),
-                         "IR: dx.op %u needs quads (derivatives), which vertex shaders don't have", in.aux);
+                         "IR: dx.op %u needs quads (derivatives), which only pixel shaders have", in.aux);
                 return false;
             }
             if (in.aux != DXOP_LoadInput)
@@ -1119,7 +1370,16 @@ bool ti_graphics_describe(IrTranslator& x, DxilShaderDesc& s) {
     }
     for (u32 i = 0; i < x.input_count; i++)
         x.desc->inputs[i].used_mask = used[i] ? used[i] : (u8)DXIL_SIG_USED_NONE;
-    s.kind = pixel ? DXIL_SHADER_PIXEL : DXIL_SHADER_VERTEX;
+    s.kind = pixel                              ? DXIL_SHADER_PIXEL
+             : t.info->stage == SHADER_GEOMETRY ? DXIL_SHADER_GEOMETRY
+                                                : DXIL_SHADER_VERTEX;
+    if (t.info->stage == SHADER_GEOMETRY) {
+        static const u8 k_primitive[7] = {0, 1, 2, 3, 6, 0, 7}; // by input vertices (D3D_PRIMITIVE)
+        static const u8 k_topology[4] = {0, 1, 3, 5};           // by topology type (D3D_PRIMITIVE_TOPOLOGY)
+        s.gs_input_primitive = k_primitive[t.info->gs_input_vertices];
+        s.gs_output_topology = k_topology[t.info->gs_output_topology & 3];
+        s.max_vertices = t.info->gs_max_vertices;
+    }
     // Console helper lanes are lanes like any other once whole quad mode turns them on: lane reads, DPP
     // and wave reductions see them (derivatives made by hand from quad neighbours, at triangle edges).
     // Desktop wave ops leave them out unless the shader says otherwise (shader model 6.7). Which lanes run

@@ -1072,8 +1072,7 @@ bool ti_emit_instruction(IrTranslator& x, const RdnaInst& in) {
             // the count are never exported, so they stay degenerate.
             if (t.info->stage == SHADER_MESH && (in.simm16 & 0xFF) == SENDMSG_GS_ALLOC_REQ)
                 return true;
-            translator_fail(t, "s_sendmsg 0x%x", in.simm16 & 0xFFFF);
-            return false;
+            return ti_geometry_message(x, in);
         default:
             break; // branches and ends are handled with the blocks
         }
@@ -2927,9 +2926,9 @@ static bool describe(IrTranslator& x) {
     for (u32 i = 0; i < SHADER_MAX_INLINE_SAMPLERS; i++)
         if (x.inline_samplers_used & (1u << i))
             d.resources[n++] = sampler_resource(i, (t.sampler_compare >> i) & 1);
-    // Vertex shaders declaring an unordered access view (the miss record of a capped loop, a root UAV) say
-    // so, as DXC marks them and the validator checks.
-    if (t.info->stage == SHADER_VERTEX)
+    // Vertex and geometry shaders declaring an unordered access view (the miss record of a capped loop, a
+    // root UAV) say so, as DXC marks them and the validator checks.
+    if (t.info->stage == SHADER_VERTEX || t.info->stage == SHADER_GEOMETRY)
         for (u32 i = 0; i < n; i++)
             if (d.resources[i].resource_class == DXIL_CLASS_UAV)
                 flags |= DXIL_FLAG_UAVS_EVERY_STAGE;
@@ -3227,8 +3226,9 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     ir_set_fast_math(ir, false);
     // Compute waves are pinned to 32 lanes (describe: wave_size); mesh programs on GPUs whose waves may
     // exceed 32 lanes run in 32-lane subwaves (mesh_subwave), so WaveGetLaneIndex is not bounded to 32;
-    // vertex and pixel shader waves have the size the device picks.
-    bool any_wave_size = info.stage == SHADER_VERTEX || info.stage == SHADER_PIXEL ||
+    // vertex, geometry and pixel shader waves have the size the device picks.
+    bool any_wave_size = info.stage == SHADER_VERTEX || info.stage == SHADER_GEOMETRY ||
+                         info.stage == SHADER_PIXEL ||
                          (info.stage == SHADER_MESH && (target.wave_min != 32 || target.wave_max != 32));
     *recheck = false;
     *too_big = false;

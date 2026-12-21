@@ -492,7 +492,7 @@ static D3D12_BLEND_DESC desktop_blend(const D3D12_BLEND_DESC& console, const Pip
 
 bool graphics_pipeline_describe(const PipelineFixedState& fixed, const PipelineOutputs& o, bool mesh,
                                 ID3D12RootSignature* signature, const ShaderBinary& first,
-                                const ShaderBinary* pixel, const D3D12_SHADER_BYTECODE* rect_gs,
+                                const ShaderBinary* pixel, const D3D12_SHADER_BYTECODE* gs,
                                 GraphicsPipelineDesc* out) {
     // Everything zero first, padding included: the warm-up's description must be the title's byte for
     // byte, whatever the stack held.
@@ -547,11 +547,10 @@ bool graphics_pipeline_describe(const PipelineFixedState& fixed, const PipelineO
     d.pRootSignature = signature;
     d.VS = {first.dxil, first.dxil_size};
     d.PS = ps;
-    if (o.rect_list) {
-        if (!rect_gs)
-            return false;
-        d.GS = *rect_gs;
-    }
+    if (o.rect_list && !gs)
+        return false;
+    if (gs)
+        d.GS = *gs;
     d.BlendState = blend;
     d.SampleMask = sample_mask;
     d.RasterizerState = f.rasterizer;

@@ -495,6 +495,8 @@ static const char* stage_name(ShaderStage stage) {
         return "pixel";
     case SHADER_MESH:
         return "mesh";
+    case SHADER_GEOMETRY:
+        return "geometry";
     default:
         return "compute";
     }

@@ -129,7 +129,10 @@ static s32 find_instruction(const Program& p, u32 offset) {
     return lo < p.count && p.insts[lo].offset == offset ? (s32)lo : -1;
 }
 
-static bool decode_program(const void* code, u32 size, Program& p, char* error, usize error_size) {
+// `returns`: the program ends by jumping back to what called it, at an s_setpc_b64 that is no long branch
+// (a vertex shader that feeds a geometry shader: the geometry stage goes on with that one).
+static bool decode_program(const void* code, u32 size, bool returns, Program& p, char* error,
+                           usize error_size) {
     const u32* words = (const u32*)code;
     u32 dwords = size / 4;
     p.capacity = dwords + 1;
@@ -153,7 +156,11 @@ static bool decode_program(const void* code, u32 size, Program& p, char* error, 
         offset += in.dwords * 4u;
         if (in.op == OP_S_SETPC_B64) {
             u32 target = long_branch_target(p.insts, p.count - 1);
-            if (target == ~0u) {
+            if (target == ~0u && returns) {
+                in.op = OP_S_ENDPGM;
+                in.enc = ENC_SOPP;
+                in.num_src = 0;
+            } else if (target == ~0u) {
                 snprintf(error, error_size, "s_setpc_b64 at 0x%x to a computed address", in.offset);
                 return false;
             }
@@ -1953,7 +1960,11 @@ static void tags_entry(const Translator& t, const ShaderInfo& info, TagState& s)
         s.sgpr[info.resource_heap_sgpr & 127] = make_tag(TAG_HEAP, HEAP_RESOURCES | (HEAP_NO_TABLE << 1));
     if (info.sampler_heap_sgpr != NO_HEAP_SGPR)
         s.sgpr[info.sampler_heap_sgpr & 127] = make_tag(TAG_HEAP, HEAP_SAMPLERS | (HEAP_NO_TABLE << 1));
-    if (info.stage == SHADER_VERTEX) {
+    if (info.es_item_dwords) {
+        // Geometry pipelines: the driver's own table, which says where the wave's ring starts (0 here).
+        s.sgpr[8] = make_tag(TAG_VB_TABLE, 0);
+        s.sgpr[9] = make_tag(TAG_VB_TABLE, 1);
+    } else if (info.stage == SHADER_VERTEX) {
         s.sgpr[0] = make_tag(TAG_VB_TABLE, 0);
         s.sgpr[1] = make_tag(TAG_VB_TABLE, 1);
     }
@@ -3486,7 +3497,8 @@ bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderIn
     t.code_size = size;
     t.code_tag = shader_code_tag(code, size);
     t.keep_exec_guards = keep_exec_guards;
-    bool ok = decode_program(code, size, t.program, out->error, sizeof(out->error)) &&
+    bool ok = decode_program(code, size, info.stage == SHADER_VERTEX && info.es_item_dwords, t.program,
+                             out->error, sizeof(out->error)) &&
               build_blocks(t.program, out->error, sizeof(out->error)) &&
               end_endless_paths(t.program, info.stage == SHADER_COMPUTE, out->error, sizeof(out->error));
     // Ray tracing programs walk the acceleration structure's console memory themselves (see TAG_BVH), which
@@ -3551,9 +3563,9 @@ bool shader_translate(const void* code, u32 size, const ShaderInfo& info, const 
     // program would read root data the desktop signature doesn't have. The linked parameters of mesh
     // pipelines are narrower than a row, each on a row of its own (ShaderInfo::mesh_param_link), which DXC
     // doesn't keep when it packs HLSL declarations: the IR front end declares them.
-    // Quad sample masks (ShaderInfo::ps_quad_mask) are read by the IR front end only.
+    // Quad sample masks (ShaderInfo::ps_quad_mask) and geometry pipelines are the IR front end's only.
     bool unknown_root = info.stage == SHADER_MESH && info.mesh_root_end != mesh_user_end(info);
-    if (unknown_root || mesh_params_linked(info) || info.ps_quad_mask) {
+    if (unknown_root || mesh_params_linked(info) || info.ps_quad_mask || info.es_item_dwords) {
         Text keep = out->hlsl;
         memset(out, 0, sizeof(*out));
         out->hlsl = keep;
@@ -3562,6 +3574,8 @@ bool shader_translate(const void* code, u32 size, const ShaderInfo& info, const 
             snprintf(out->error, sizeof(out->error),
                      "mesh shader whose root data ends at s%u, but its user SGPRs at s%u", info.mesh_root_end,
                      mesh_user_end(info));
+        else if (info.es_item_dwords)
+            snprintf(out->error, sizeof(out->error), "a vertex or geometry shader of a geometry pipeline");
         else if (info.ps_quad_mask)
             snprintf(out->error, sizeof(out->error), "a pixel shader under a per-pixel quad sample mask");
         else
