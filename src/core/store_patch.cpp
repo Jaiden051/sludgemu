@@ -30,6 +30,7 @@
 #define MAX_SITES      16384u // power of two; sites patched or refused, never forgotten
 #define NOTE_THRESHOLD 4u     // faults before a site is worth a thunk
 #define QUEUE_SIZE     1024u
+#define PATCH_BATCH    64u
 #define PATCH_BYTES    5u     // jmp rel32
 #define MAX_GAP        MiB(1) // between two functions with unwind data: more than that isn't code
 #define MAX_MOVED      24u // bytes of instructions a patch may move (the store and up to 4 bytes' worth more)
@@ -62,6 +63,7 @@ static struct {
     u8* end_gate;
     volatile LONG64 queue[QUEUE_SIZE];
     volatile LONG queue_head, queue_tail;
+    volatile LONG queued_faults;
     HANDLE wake;
     // ntdll's walk over a process's threads: hands out the thread after `thread` (the first for none).
     LONG(NTAPI* next_thread)(HANDLE process, HANDLE thread, ACCESS_MASK access, ULONG attributes, ULONG flags,
@@ -880,14 +882,12 @@ static void refuse(Site* entry, Refusal why) {
 }
 
 static DWORD WINAPI worker(void*) {
-    static Pending pending[64];
+    static Pending pending[PATCH_BATCH];
     u64 reported_at = GetTickCount64();
     LONG reported = 0;
     for (;;) {
         WaitForSingleObject(g_sp.wake, INFINITE);
-        // Sites come in bursts (a scene's code faulting for the first time): one stop of the title's
-        // threads patches what gathered meanwhile.
-        Sleep(20);
+        InterlockedExchange(&g_sp.queued_faults, 0);
         if (GetTickCount64() - reported_at >= 10000 && g_sp.patched + g_sp.refused != reported) {
             reported_at = GetTickCount64();
             reported = g_sp.patched + g_sp.refused;
@@ -911,7 +911,7 @@ static DWORD WINAPI worker(void*) {
                 }
                 u64 rip = (u64)InterlockedExchange64(&g_sp.queue[head % QUEUE_SIZE], 0);
                 if (!rip) {
-                    more = false; // its producer hasn't written it yet: it wakes us when it has
+                    more = false; // its producer hasn't published it yet; leave it for the next batch
                     break;
                 }
                 g_sp.queue_head = head + 1;
@@ -1024,6 +1024,17 @@ void store_patch_init(const u8* code_end, StorePatchImageOf image_of) {
     g_sp.enabled = true;
 }
 
+// Stopping every thread for a handful of sites can cost more than the faults they save, especially
+// when a thread is paging in. Amortize a stop over a batch's worth of faults, not elapsed time.
+// Repeated faults on already queued sites count too: a single hot store can trigger a partial batch.
+// Cold sites can wait indefinitely; until patched they follow the ordinary write-watch path.
+static void note_queued_faults(LONG faults) {
+    constexpr LONG threshold = PATCH_BATCH * NOTE_THRESHOLD;
+    LONG total = InterlockedAdd(&g_sp.queued_faults, faults);
+    if (total >= threshold && total - faults < threshold)
+        SetEvent(g_sp.wake);
+}
+
 void store_patch_note(u64 rip) {
     if (!g_sp.enabled || rip - (u64)g_sp.arena < ARENA_SIZE)
         return; // (a patched store sent to its own address faults in its thunk)
@@ -1034,6 +1045,10 @@ void store_patch_note(u64 rip) {
     if (state == SITE_EMPTY)
         state = InterlockedCompareExchange(&s->state, SITE_COUNTING, SITE_EMPTY) == SITE_EMPTY ? SITE_COUNTING
                                                                                                : s->state;
+    if (state == SITE_QUEUED) {
+        note_queued_faults(1);
+        return;
+    }
     if (state != SITE_COUNTING || (u32)InterlockedIncrement(&s->hits) < NOTE_THRESHOLD)
         return;
     if (InterlockedCompareExchange(&s->state, SITE_QUEUED, SITE_COUNTING) != SITE_COUNTING)
@@ -1046,7 +1061,7 @@ void store_patch_note(u64 rip) {
     }
     LONG tail = InterlockedIncrement(&g_sp.queue_tail) - 1;
     InterlockedExchange64(&g_sp.queue[tail % QUEUE_SIZE], (LONG64)rip);
-    SetEvent(g_sp.wake);
+    note_queued_faults(NOTE_THRESHOLD);
 }
 
 void store_patch_counts(u32* patched, u32* refused) {
