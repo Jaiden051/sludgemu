@@ -18,6 +18,7 @@
 
 struct IndirectTest {
     Gpu g;
+    u64 mesh_program; // of mesh dispatches' checks
     ID3D12GraphicsCommandList7* list;
     ID3D12Resource* records; // upload heap: the title's records, then counts
     u8* mapped;
@@ -275,6 +276,7 @@ static u32 run(IndirectTest& t, IndirectCheckKind kind, const u32* records, u32 
     c.count_buffer = t.title;
     c.count = count == ~0u ? 0 : base + count_at;
     c.index_limit = INDEX_COUNT;
+    c.mesh_program = t.mesh_program;
     c.destination = t.scratch;
     c.offset = 256; // not at the start, as from an allocator's chunk
     bool checked = gpu_indirect_check(t.list, c);
@@ -437,6 +439,7 @@ static void expect_batched(IndirectTest& t) {
         k.count_buffer = t.title;
         k.count = cases[i].counted ? base + count_at : 0;
         k.index_limit = INDEX_COUNT;
+        k.mesh_program = 0;
         k.destination = t.scratch;
         k.offset = cases[i].offset;
     }
@@ -636,6 +639,23 @@ void test_indirect_check() {
             65535,  1,   1,   // the limit
         };
         expect(t, "mesh dispatches", INDIRECT_CHECK_DISPATCH_MESH, meshes, 7, 12, 7, ~0u, 5 + 0x38f4 + 3 + 65535, 1);
+
+        // Programs whose records hold 1 in Y and Z go without the check once a report shows it; the others,
+        // and those with no work seen yet, don't. A report takes in the copies made before it.
+        const u32 filled[] = {5, 1, 1, 0, 0, 0}, ignored[] = {3, 0, 0}, empty[] = {0, 0, 0};
+        t.mesh_program = 1;
+        expect(t, "mesh records with Y and Z", INDIRECT_CHECK_DISPATCH_MESH, filled, 2, 12, 2, ~0u, 5, 0);
+        t.mesh_program = 2;
+        expect(t, "mesh records without", INDIRECT_CHECK_DISPATCH_MESH, ignored, 1, 12, 1, ~0u, 3, 0);
+        t.mesh_program = 3;
+        expect(t, "empty mesh records", INDIRECT_CHECK_DISPATCH_MESH, empty, 1, 12, 1, ~0u, 0, 0);
+        expect(t, "empty mesh records", INDIRECT_CHECK_DISPATCH_MESH, empty, 1, 12, 1, ~0u, 0, 0);
+        CHECK(gpu_indirect_check_mesh_as_is(1));
+        CHECK(!gpu_indirect_check_mesh_as_is(2) && !gpu_indirect_check_mesh_as_is(3));
+        t.mesh_program = 1;
+        expect(t, "mesh records of both sorts", INDIRECT_CHECK_DISPATCH_MESH, ignored, 1, 12, 1, ~0u, 3, 0);
+        expect(t, "mesh records with Y and Z", INDIRECT_CHECK_DISPATCH_MESH, filled, 2, 12, 2, ~0u, 5, 0);
+        CHECK(!gpu_indirect_check_mesh_as_is(1));
     }
 
     // Every desktop device makes the batch pass's pipeline and command signature.

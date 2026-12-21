@@ -35,7 +35,7 @@ struct Check {
     uint kind;
     uint stride; // bytes from one source record to the next
     uint max_count;
-    uint index_limit; // indexed draws: indices in the bound index buffer
+    uint index_limit; // indexed draws: indices in the bound index buffer; mesh dispatches: their slot
     uint records;     // the first record in `src`
     uint count;       // the record count in `count_src`, NO_COUNT for max_count records
     uint copies;      // the first copy in `dst`
@@ -50,7 +50,13 @@ ByteAddressBuffer count_src : register(t1);    // the title's record counts
 StructuredBuffer<Check> checks : register(t2); // cs_batch: a row per group
 // Records of 20 (indexed draws), 16 (draws) or 12 bytes, then the count.
 RWByteAddressBuffer dst : register(u0);
-RWByteAddressBuffer zeroed : register(u1); // records zeroed, a dword per kind
+// Records zeroed, a dword per kind, then what mesh records hold in Y and Z, a dword of MESH_ bits per slot
+// (INDIRECT_CHECK_MESH_SLOTS in gpu/indirect_check.cpp).
+RWByteAddressBuffer zeroed : register(u1);
+
+#define KINDS        4
+#define MESH_AS_IS   1 // a record with 1 in both
+#define MESH_IGNORED 2 // a record with anything else
 
 // Instances past what keeps the draw at most MAX_DRAWN vertices (of `count` per instance) are left out.
 uint clamp_instances(uint count, uint instances) {
@@ -109,8 +115,11 @@ void check(Check p, uint i) {
     uint3 g = src.Load3(at);
     // Console mesh dispatches are one row of groups (see list_dispatch_mesh): the hardware takes X alone,
     // and producers leave Y and Z as they like (0 among them).
-    if (p.kind == KIND_DISPATCH_MESH)
+    if (p.kind == KIND_DISPATCH_MESH) {
+        if (g.x != 0)
+            zeroed.InterlockedOr((KINDS + p.index_limit) * 4, all(g.yz == 1) ? MESH_AS_IS : MESH_IGNORED);
         g.yz = uint2(1, 1);
+    }
     if (g.x == 0 || g.y == 0 || g.z == 0) {
         dst.Store3(to, uint3(0, 0, 0));
         return;

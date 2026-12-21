@@ -543,11 +543,14 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
                              : mesh                             ? INDIRECT_CHECK_DISPATCH_MESH
                                                                 : INDIRECT_CHECK_DISPATCH;
     // While nothing was skipped, every record is one the title's own work wrote: ExecuteIndirect reads
-    // them where they are, as long as the desktop signature reads records of the title's size. Mesh records
-    // always go through the check: it sets the Y and Z that console hardware ignores and titles leave at 0.
-    if (!mesh && !gpu_indirect_check_armed() && sig->byte_stride == gpu_indirect_check_record_bytes(kind)) {
+    // them where they are, as long as the desktop signature reads records of the title's size and the
+    // title fills the Y and Z of mesh records, which console hardware ignores (the check sets them to 1).
+    const ConsolePipelineState* pso = self->state.pipeline;
+    u64 mesh_program = mesh && pso && pso->programs[0] ? pso->programs[0]->key : 0;
+    if (!gpu_indirect_check_armed() && sig->byte_stride == gpu_indirect_check_record_bytes(kind) &&
+        (!mesh || gpu_indirect_check_mesh_as_is(mesh_program))) {
         if (graphics) {
-            if (!prepare(self, true))
+            if (!prepare(self, true, mesh))
                 return;
         } else {
             DeferredDispatch* deferred;
@@ -561,8 +564,8 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
                 return;
             }
         }
-        emit_pipeline_marker(self, self->desktop, graphics ? "EI GFX" : "EI CS", self->state.pipeline,
-                             max_count, 0, 0, false);
+        emit_pipeline_marker(self, self->desktop, !graphics ? "EI CS" : mesh ? "EI MS" : "EI GFX",
+                             self->state.pipeline, max_count, 0, 0, false);
         u64 dt0 = prof_enabled() ? prof_now_qpc() : 0;
         self->desktop->ExecuteIndirect(sig->desktop, max_count, args, args_off, count, count ? count_off : 0);
         if (dt0) {
@@ -585,6 +588,7 @@ static void WINAPI list_execute_indirect(ConsoleCommandList* self, void* signatu
     c.count_buffer = count;
     c.count = count ? count_va : 0;
     c.index_limit = index_limit(self->state);
+    c.mesh_program = mesh_program;
     CheckRecorded recorded = CHECK_FAILED;
     u64 it0 = prof_enabled() ? prof_now_qpc() : 0;
     u64 dm_before = it0 ? self->prof_ticks[CL_PROF_DRED_MARKER] : 0;

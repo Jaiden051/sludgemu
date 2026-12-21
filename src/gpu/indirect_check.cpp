@@ -16,7 +16,7 @@ struct CheckRow {
     u32 kind;
     u32 stride;
     u32 max_count;
-    u32 index_limit;
+    u32 index_limit; // mesh dispatches: the slot of their mesh program
     u32 records; // bytes from where the pass binds each buffer
     u32 count;   // NO_COUNT: max_count records
     u32 copies;
@@ -46,16 +46,27 @@ static_assert(sizeof(D3D12_DISPATCH_ARGUMENTS) <= INDIRECT_CHECK_BATCH_HEADER, "
 #define REPORT_SLOTS       16
 #define REPORT_INTERVAL_MS 4000
 
+// What mesh records held in Y and Z, by a hash of their mesh program: programs sharing a slot share the
+// check too when either needs it. The bits, as in the shader, are only ever added.
+#define INDIRECT_CHECK_MESH_SLOTS 4096u // power of two
+#define MESH_AS_IS                1u
+#define MESH_IGNORED              2u
+
+// Dwords of the counters: a count per kind, then the mesh slots.
+#define COUNTER_DWORDS (INDIRECT_CHECK_KINDS + INDIRECT_CHECK_MESH_SLOTS)
+static_assert(INDIRECT_CHECK_KINDS == 4, "KINDS in shaders/indirect_check.hlsl");
+
 static struct {
     ID3D12RootSignature* signature;
     ID3D12PipelineState* pipeline;
     ID3D12PipelineState* batch_pipeline;
     ID3D12CommandSignature* batch_signature; // null: every check is a pass of its own
     bool wide;                               // gpu_indirect_check_wide_dispatch
-    ID3D12Resource* counters;                // a dword per kind, written by the shader's atomics
+    ID3D12Resource* counters;                // COUNTER_DWORDS, written by the shader's atomics
     u64 counters_address;
     ID3D12Resource* readback; // REPORT_SLOTS copies of the counters
     const volatile u32* copies;
+    volatile u8 mesh_seen[INDIRECT_CHECK_MESH_SLOTS]; // MESH_ bits, as of the last report
     volatile s64 next_report; // GetTickCount64 time
     volatile long next_slot;
     volatile long logged;   // bit per kind: its zeroed records were logged
@@ -155,9 +166,9 @@ bool gpu_indirect_check_init(ID3D12Device* device) {
         return false;
     }
     g.counters = make_buffer(device, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                             D3D12_RESOURCE_STATE_COMMON, INDIRECT_CHECK_KINDS * 4);
+                             D3D12_RESOURCE_STATE_COMMON, COUNTER_DWORDS * 4);
     g.readback = make_buffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE,
-                             D3D12_RESOURCE_STATE_COPY_DEST, REPORT_SLOTS * INDIRECT_CHECK_KINDS * 4);
+                             D3D12_RESOURCE_STATE_COPY_DEST, REPORT_SLOTS * COUNTER_DWORDS * 4);
     void* mapped = nullptr;
     if (!g.counters || !g.readback || FAILED(g.readback->Map(0, nullptr, &mapped))) {
         gpu_indirect_check_shutdown();
@@ -221,8 +232,17 @@ u64 gpu_indirect_check_bytes(IndirectCheckKind kind, u32 max_count) {
     return (u64)max_count * gpu_indirect_check_record_bytes(kind) + 4;
 }
 
+static u32 mesh_slot(u64 program) {
+    return (u32)((program * 0x9E3779B97F4A7C15ull) >> 40) & (INDIRECT_CHECK_MESH_SLOTS - 1);
+}
+
+bool gpu_indirect_check_mesh_as_is(u64 program) {
+    return g.mesh_seen[mesh_slot(program)] == MESH_AS_IS;
+}
+
 static CheckRow check_row(const IndirectCheck& c) {
-    return {c.kind, c.stride, c.max_count, c.index_limit, 0, c.count ? 0 : NO_COUNT, 0, 0};
+    u32 limit = c.kind == INDIRECT_CHECK_DISPATCH_MESH ? mesh_slot(c.mesh_program) : c.index_limit;
+    return {c.kind, c.stride, c.max_count, limit, 0, c.count ? 0 : NO_COUNT, 0, 0};
 }
 
 bool gpu_indirect_check(ID3D12GraphicsCommandList7* list, const IndirectCheck& c) {
@@ -363,10 +383,19 @@ void gpu_indirect_check_counts(u32 out[INDIRECT_CHECK_KINDS]) {
         return;
     for (u32 s = 0; s < REPORT_SLOTS; s++)
         for (u32 k = 0; k < INDIRECT_CHECK_KINDS; k++) {
-            u32 v = g.copies[s * INDIRECT_CHECK_KINDS + k];
+            u32 v = g.copies[s * COUNTER_DWORDS + k];
             if (v > out[k])
                 out[k] = v;
         }
+}
+
+static void take_mesh_notes() {
+    for (u32 s = 0; s < REPORT_SLOTS; s++) {
+        const volatile u32* notes = g.copies + s * COUNTER_DWORDS + INDIRECT_CHECK_KINDS;
+        for (u32 i = 0; i < INDIRECT_CHECK_MESH_SLOTS; i++)
+            if (u32 seen = notes[i])
+                g.mesh_seen[i] |= (u8)seen;
+    }
 }
 
 // Logs the counts once a kind turns up zeroed records it hadn't before.
@@ -396,13 +425,13 @@ void gpu_indirect_check_report(ID3D12GraphicsCommandList7* list, bool force) {
         (now < due || InterlockedCompareExchange64(&g.next_report, now + REPORT_INTERVAL_MS, due) != due))
         return;
     log_new_counts(); // from copies recorded before
+    take_mesh_notes();
     log_stats(now);
     u32 slot = (u32)InterlockedIncrement(&g.next_slot) % REPORT_SLOTS;
     buffer_barrier(list, g.counters, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_SYNC_COPY,
                    D3D12_BARRIER_ACCESS_COPY_SOURCE);
-    list->CopyBufferRegion(g.readback, (u64)slot * INDIRECT_CHECK_KINDS * 4, g.counters, 0,
-                           INDIRECT_CHECK_KINDS * 4);
+    list->CopyBufferRegion(g.readback, (u64)slot * COUNTER_DWORDS * 4, g.counters, 0, COUNTER_DWORDS * 4);
     buffer_barrier(list, g.counters, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE,
                    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
 }

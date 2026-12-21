@@ -58,10 +58,16 @@ void gpu_indirect_check_shutdown();
 // unwritten. So they start disarmed: gpu_indirect_check_arm, called wherever work is skipped, arms them
 // for the rest of the run (what a skipped producer left may be read at any later time). The environment
 // variable SLUDGE_INDIRECT_CHECK=1 arms them from the start. Disarmed, records a translated producer
-// wrote wrongly reach the driver as they are. Mesh dispatch records are checked armed or not: console
-// hardware takes X alone, so what titles leave in Y and Z must not reach the driver.
+// wrote wrongly reach the driver as they are.
 void gpu_indirect_check_arm();
 bool gpu_indirect_check_armed();
+
+// Whether mesh dispatch records drawn with the mesh program `program` (its key) can be read where they are
+// while the checks are disarmed. Console hardware takes X alone, and some titles leave Y and Z at 0, which
+// draws nothing on desktop: the check sets both to 1. Titles that write 1 themselves don't need the pass, so
+// it also notes what the records of each program held, and a program goes without it once the notes show
+// records with 1 in both and none with anything else.
+bool gpu_indirect_check_mesh_as_is(u64 program);
 
 // Bytes of one checked record (the desktop command signature's stride): 20 for indexed draws, 16 for draws,
 // 12 for dispatches.
@@ -78,6 +84,7 @@ struct IndirectCheck {
     ID3D12Resource* count_buffer; // holds the record count, if there is one
     u64 count;       // desktop GPU address of the record count, or 0 for max_count records
     u32 index_limit; // indexed draws: indices in the bound index buffer (0 without one)
+    u64 mesh_program; // mesh dispatches: key of the mesh program (gpu_indirect_check_mesh_as_is)
     // Receives the checked copies (gpu_indirect_check_bytes): the records from `offset`, then the record
     // count (the count buffer's, clamped to max_count; written only with a count buffer). A buffer
     // allowing unordered access, used by nothing else until ExecuteIndirect read it.
@@ -151,8 +158,9 @@ void gpu_indirect_check_batch_note(u32 count);
 bool gpu_indirect_check_batch_begin(ID3D12GraphicsCommandList7* list, IndirectCheckBatch* b, u8* cpu,
                                     ID3D12Resource* table, u64 offset, u32 capacity, const IndirectCheck& c);
 
-// Every few seconds (or now, with `force`): records a copy of the zeroed-record counters on `list`, for
-// the CPU to read later without waiting, and logs kinds that turned up zeroed records since the last look.
+// Every few seconds (or now, with `force`): records a copy of the zeroed-record counters and the notes on mesh
+// records on `list`, for the CPU to read later without waiting, takes in what earlier copies show, and logs
+// kinds that turned up zeroed records since the last look.
 void gpu_indirect_check_report(ID3D12GraphicsCommandList7* list, bool force);
 
 // Checks recorded so far: in a pass of their own, put in batches, and batch passes (each saves its
