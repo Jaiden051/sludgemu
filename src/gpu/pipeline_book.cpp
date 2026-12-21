@@ -1191,7 +1191,7 @@ bool warm_log_is_flat(u64 key) {
     return flat;
 }
 
-bool warm_log_mark_bad(const wchar_t* folder, u64 fingerprint, u64 id) {
+bool warm_log_mark(const wchar_t* folder, u64 fingerprint, u64 id, WarmOutcome outcome) {
     if (!id)
         return false;
     AcquireSRWLockExclusive(&g_book.file_lock);
@@ -1232,13 +1232,14 @@ bool warm_log_mark_bad(const wchar_t* folder, u64 fingerprint, u64 id) {
     }
 
     AcquireSRWLockExclusive(&g_book.lock);
-    bool already = warm_known(id);
+    bool flat = outcome == WARM_OUTCOME_FLAT;
+    bool already = flat ? warm_flat_has(id) : warm_known(id);
     if (!already)
-        g_book.warm_added.push(id);
+        (flat ? g_book.warm_flat : g_book.warm_added).push(id);
     bool has_file = g_book.warm != INVALID_HANDLE_VALUE;
     u64 fp = has_file ? g_book.warm_fingerprint : fingerprint;
     u8 record[WARM_LOG_RECORD_BYTES];
-    warm_log_encode(id, WARM_OUTCOME_BAD, fp, record);
+    warm_log_encode(id, outcome, fp, record);
     bool can_write = has_file && !already;
     ReleaseSRWLockExclusive(&g_book.lock);
 

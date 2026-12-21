@@ -911,28 +911,32 @@ static void test_warm_log_bad_query() {
     CHECK(!warm_log_is_bad(bad_id));
     warm_log_close();
 
-    // warm_log_mark_bad after read-only load preserves prior entries and persists the new one.
+    // warm_log_mark after read-only load preserves prior entries and persists the new one.
     const u64 live_bad_id = 0xDEADBEEFCAFE0003ull;
+    const u64 live_flat_id = 0xDEADBEEFCAFE0005ull;
     warm_log_load_bad(folder, fp);
     CHECK(warm_log_is_bad(bad_id));
     CHECK(!warm_log_is_bad(live_bad_id));
-    CHECK(warm_log_mark_bad(folder, fp, live_bad_id));
+    CHECK(warm_log_mark(folder, fp, live_bad_id, WARM_OUTCOME_BAD));
+    CHECK(warm_log_mark(folder, fp, live_flat_id, WARM_OUTCOME_FLAT));
     CHECK(warm_log_is_bad(bad_id));
     CHECK(warm_log_is_bad(live_bad_id));
+    CHECK(warm_log_is_flat(live_flat_id) && !warm_log_is_bad(live_flat_id));
     warm_log_close();
 
     warm_log_load_bad(folder, fp);
     CHECK(warm_log_is_bad(bad_id));
     CHECK(warm_log_is_bad(live_bad_id));
+    CHECK(warm_log_is_flat(live_flat_id) && !warm_log_is_bad(live_flat_id));
     CHECK(!warm_log_is_bad(good_id));
     warm_log_close();
 
-    // warm_log_mark_bad on an empty folder (cold boot, no prior warmed.log) creates and persists it.
+    // warm_log_mark on an empty folder (cold boot, no prior warmed.log) creates and persists it.
     remove_folder(folder);
     CHECK(CreateDirectoryW(folder, nullptr));
     const u64 cold_bad_id = 0xDEADBEEFCAFE0004ull;
     CHECK(!warm_log_is_bad(cold_bad_id));
-    CHECK(warm_log_mark_bad(folder, fp, cold_bad_id));
+    CHECK(warm_log_mark(folder, fp, cold_bad_id, WARM_OUTCOME_BAD));
     CHECK(warm_log_is_bad(cold_bad_id));
     warm_log_close();
 

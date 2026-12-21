@@ -1585,6 +1585,17 @@ static bool compile_compute_isolated(ConsolePipelineState* pso, u64 key, ID3DBlo
 static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineVariant* v,
                                             ID3D12RootSignature* signature, ID3DBlob* serialized,
                                             bool urgent) {
+    // A program recorded flat after this pipeline was created with its branches: the pipeline store may
+    // hold the pipeline made from the flat one, under the same key.
+    if (pso->compute && pso->programs[0] && warm_log_is_flat(pso->programs[0]->key)) {
+        ShaderProgram* flat = shader_program_flat(pso->programs[0]);
+        // Workers don't wait for programs (shader_program_then); compiles run on them only when the
+        // store holds the pipeline, and so the program is built.
+        u64 deadline = gpu_job_worker() ? 0 : SHADER_WAIT_NO_DEADLINE;
+        if (!flat || shader_program_wait(flat, deadline) != SHADER_WAIT_READY)
+            return nullptr;
+        InterlockedExchangePointer((void* volatile*)&pso->programs[0], flat);
+    }
     CompileWant want = {v, urgent};
     u64 key = store_key(pso, v->outputs, serialized);
     u64 reserve = pipeline_compile_reserve(pso->compute, programs_dxil_bytes(pso, v));
@@ -1641,6 +1652,17 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                                iso_status == WARM_BAD_SIGNATURE)) {
                 if (admitted)
                     pipeline_compile_end(reserve);
+                u64 what[2] = {shader_cache_generation(), gpu_driver_fingerprint()};
+                u64 fingerprint = book_hash(what, sizeof(what));
+                // Past the cap with its branches: built flat, as the warm-up does (flat_entry).
+                const ShaderProgram* branchy = pso->programs[0];
+                if (iso_status == WARM_TOO_MUCH_MEMORY && shader_program_flat(branchy) &&
+                    warm_log_mark(shader_cache_folder(), fingerprint, branchy->key, WARM_OUTCOME_FLAT)) {
+                    LOG_I("d3d12", "compute program %016llx (%u KiB DXIL) %s; built flat for this driver",
+                          (unsigned long long)branchy->key, (unsigned)(branchy->binary.dxil_size >> 10),
+                          isolated_status_text(iso_status));
+                    return compile_variant(pso, v, signature, serialized, urgent);
+                }
                 // A refusal (an error from the driver) is left for the next run to try again: only what
                 // crashes, hangs or runs away with memory is never tried again.
                 bool bad = iso_status != WARM_FAILED && iso_status != WARM_BAD_SIGNATURE;
@@ -1656,10 +1678,8 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
                         dump_failed_pso_blob(key, "cs", pso->programs[0]->key, db->dxil, db->dxil_size);
                     shader_program_binary_unlock(pso->programs[0]); // held even when db is nullptr
                 }
-                if (bad) {
-                    u64 what[2] = {shader_cache_generation(), gpu_driver_fingerprint()};
-                    warm_log_mark_bad(shader_cache_folder(), book_hash(what, sizeof(what)), key);
-                }
+                if (bad)
+                    warm_log_mark(shader_cache_folder(), fingerprint, key, WARM_OUTCOME_BAD);
                 return nullptr;
             } else if (ran && iso_status == WARM_LATER) {
                 if (admitted)

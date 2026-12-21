@@ -264,7 +264,8 @@ void warm_lists_remove_stale(const wchar_t* folder);
 bool warm_log_is_bad(u64 id);
 // Whether the compute program `key` was recorded WARM_OUTCOME_FLAT for the current driver/generation.
 bool warm_log_is_flat(u64 key);
-// Marks `id` as WARM_OUTCOME_BAD in memory immediately and appends it to `folder`\warmed.log
-// for `fingerprint` (opening the log for append if not already open, without discarding loaded entries).
+// Marks `id` as `outcome` (WARM_OUTCOME_BAD or WARM_OUTCOME_FLAT) in memory immediately and appends it to
+// `folder`\warmed.log for `fingerprint` (opening the log for append if not already open, without
+// discarding loaded entries).
 // Returns true if the record was written to disk.
-bool warm_log_mark_bad(const wchar_t* folder, u64 fingerprint, u64 id);
+bool warm_log_mark(const wchar_t* folder, u64 fingerprint, u64 id, WarmOutcome outcome);
