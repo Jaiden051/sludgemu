@@ -1,7 +1,6 @@
 #include "core/store_patch.h"
 
 #include <windows.h>
-#include <tlhelp32.h>
 #include <intrin.h>
 #include <string.h>
 
@@ -65,6 +64,9 @@ static struct {
     volatile LONG64 queue[QUEUE_SIZE];
     volatile LONG queue_head, queue_tail;
     HANDLE wake;
+    // ntdll's walk over a process's threads: hands out the thread after `thread` (the first for none).
+    LONG(NTAPI* next_thread)(HANDLE process, HANDLE thread, ACCESS_MASK access, ULONG attributes, ULONG flags,
+                             HANDLE* next);
     volatile LONG patched, refused;
     StorePatchImageOf image_of;
     // The image whose branch targets are known (one bit per byte of it: something branches there).
@@ -706,6 +708,8 @@ static Site* find_site(u64 rip, bool add) {
     return nullptr;
 }
 
+#define NO_MORE_THREADS ((LONG)0x8000001A) // the walk's end
+
 struct Pending {
     Site* entry;
     u8* site;
@@ -725,26 +729,33 @@ static void write_jumps(Pending* pending, u32 count, bool alone) {
         pending[i].written = false;
     if (!alone) {
         // Listed before anything is suspended: nothing below may take a lock a stopped thread can hold.
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if (snap == INVALID_HANDLE_VALUE)
-            return;
-        THREADENTRY32 te;
-        te.dwSize = sizeof(te);
-        DWORD pid = GetCurrentProcessId(), self = GetCurrentThreadId();
+        // The process's own thread list, walked by handle: a snapshot lists every thread of the system,
+        // which costs tens of milliseconds a stop.
+        const ACCESS_MASK access = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION;
+        DWORD self = GetCurrentThreadId();
         bool all = true;
-        for (BOOL more = Thread32First(snap, &te); more; more = Thread32Next(snap, &te)) {
-            if (te.th32OwnerProcessID != pid || te.th32ThreadID == self)
-                continue;
-            HANDLE h = thread_count < ARRAY_COUNT(threads)
-                           ? OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, te.th32ThreadID)
-                           : nullptr;
-            if (!h) {
-                all = false; // a thread we can't stop may be anywhere
+        HANDLE at = nullptr; // the thread the walk stands on
+        bool at_listed = true;
+        for (;;) {
+            HANDLE next = nullptr;
+            LONG status = g_sp.next_thread(GetCurrentProcess(), at, access, 0, 0, &next);
+            if (at && !at_listed)
+                CloseHandle(at);
+            if (status < 0) {
+                all = status == NO_MORE_THREADS; // a thread we can't open may be anywhere
                 break;
             }
-            threads[thread_count++] = h;
+            at = next;
+            at_listed = GetThreadId(next) != self;
+            if (!at_listed)
+                continue;
+            if (thread_count == ARRAY_COUNT(threads)) {
+                CloseHandle(next);
+                all = false;
+                break;
+            }
+            threads[thread_count++] = next;
         }
-        CloseHandle(snap);
         if (!all) {
             for (u32 i = 0; i < thread_count; i++)
                 CloseHandle(threads[i]);
@@ -987,6 +998,12 @@ void store_patch_init(const u8* code_end, StorePatchImageOf image_of) {
         return;
     }
     g_sp.wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_sp.next_thread = (decltype(g_sp.next_thread))(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
+                                                                        "NtGetNextThread");
+    if (!g_sp.next_thread) {
+        LOG_W("memory", "store patches are off: this system has no walk over a process's threads");
+        return;
+    }
     HANDLE thread = g_sp.wake ? CreateThread(nullptr, 0, worker, nullptr, 0, nullptr) : nullptr;
     if (!thread) {
         LOG_W("memory", "store patches are off: cannot start their thread (%lu)", GetLastError());
