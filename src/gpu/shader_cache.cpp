@@ -130,10 +130,7 @@ static void touch(const wchar_t* folder) {
 }
 
 static u64 failed_check(u64 key, u32 code_size) {
-    struct {
-        u64 key;
-        u32 code_size;
-    } data = {key, code_size};
+    u64 data[2] = {key, code_size}; // no padding: its bytes would be whatever the stack held
     return hash_bytes(&data, sizeof(data), HASH_BASIS ^ g_cache.generation);
 }
 
