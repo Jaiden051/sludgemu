@@ -34,15 +34,16 @@ static HMODULE load_library(const wchar_t* wname, DWORD flags) {
     if (is_resource_only(flags))
         return LoadLibraryExW(wname, nullptr, flags);
 
-    char name[MAX_PATH];
-    str_to_narrow(name, sizeof(name), path_file_name_w(wname));
+    char path[MAX_PATH];
+    str_to_narrow(path, sizeof(path), wname);
+    const char* name = path_file_name(path);
     if (!strchr(name, '.')) {
-        usize len = strlen(name);
-        if (len + 4 < sizeof(name))
-            memcpy(name + len, ".dll", 5);
+        usize len = strlen(path);
+        if (len + 4 < sizeof(path))
+            memcpy(path + len, ".dll", 5);
     }
 
-    ModuleRef ref = g_loader.open_module(name);
+    ModuleRef ref = g_loader.open_module(path);
     HMODULE h = module_ref_handle(ref);
     if (!h && wname[0] && wcschr(wname, L'\\')) {
         // Absolute path outside System32 that isn't a title DLL: let the host try it as given.

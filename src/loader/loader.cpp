@@ -83,7 +83,11 @@ void Loader::set_command_line(const wchar_t* args) {
 bool Loader::title_local_path(const char* dll_name, wchar_t* out, usize cap) const {
     wchar_t wname[MAX_PATH];
     str_to_wide(wname, MAX_PATH, dll_name);
-    _snwprintf(out, cap, L"%s\\%s", m_title_dir, wname);
+    // A name with a directory is a path the title built itself, e.g. to a DLL in a package subfolder.
+    if (path_file_name(dll_name) != dll_name)
+        str_copy_w(out, cap, wname);
+    else
+        _snwprintf(out, cap, L"%s\\%s", m_title_dir, wname);
     out[cap - 1] = 0;
     DWORD attr = GetFileAttributesW(out);
     return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
@@ -151,7 +155,7 @@ ModuleRef Loader::open_module(const char* dll_name) {
     ref.image = find_by_name(name);
     if (!ref.image && !is_host_runtime_dll(name)) {
         wchar_t path[MAX_PATH];
-        if (title_local_path(name, path, MAX_PATH)) {
+        if (title_local_path(dll_name, path, MAX_PATH)) {
             if (can_load_natively(path))
                 str_copy_w(native_path, MAX_PATH, path);
             else
