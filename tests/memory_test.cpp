@@ -4236,14 +4236,16 @@ static void test_served_stores() {
         // A store at a page's last bytes that would cross into the next goes to its own address.
         // (None here: the patched functions store whole fields inside one page.)
 
-        // Two stores of one patch: the first goes through our view, the second (moved with it, unpatched)
-        // ends the watch as any store does.
+        // Both stores displaced by one jump keep the watch armed, even across a host-page boundary.
         code.store_pair(a + 0x9000, 7);
         CHECK(*(volatile u64*)(a + 0x9000) == 7 && *(volatile u64*)(a + 0x9008) == 7);
-        CHECK(g_served_reports == 3 && g_served_ended == 1 && !mem_write_watch_armed(a, PAGE, client));
+        CHECK(g_served_reports == 3 && g_served_ended == 0 && mem_write_watch_armed(a, PAGE, client));
+        code.store_pair(a + 0xBFF8, 9);
+        CHECK(*(volatile u64*)(a + 0xBFF8) == 9 && *(volatile u64*)(a + 0xC000) == 9);
+        CHECK(mem_stores_served() == served + 18 && g_served_reports == 5 && g_served_ended == 0);
+        CHECK(g_served_base == (u64)a + 0xC000 && mem_write_watch_armed(a, PAGE, client));
 
         // Through the frame's other address: the report names the watch's.
-        mem_watch_writes(a, PAGE, client);
         g_served_reports = 0;
         g_served_ended = 0;
         code.store32(b + PAGE + 0x2000, 0xBEEF);

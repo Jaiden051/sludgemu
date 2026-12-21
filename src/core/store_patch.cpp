@@ -14,7 +14,7 @@
 //
 //   thunk: push S ; lea S, [the store's memory operand]
 //          push rax ; lahf ; seto al     flags and rax are the title's: kept across the gate
-//          push site ; call gate         S: where the store goes; the pushed slot: 1 if it was redirected
+//          push size ; call gate         S: where the store goes; the pushed slot: 1 if it was redirected
 //          restore flags, rax
 //          the store, through [S]
 //          save flags, rax ; if redirected: call end gate ; restore ; pop everything
@@ -30,6 +30,7 @@
 #define MAX_SITES      16384u // power of two; sites patched or refused, never forgotten
 #define NOTE_THRESHOLD 4u     // faults before a site is worth a thunk
 #define QUEUE_SIZE     1024u
+#define PATCH_BATCH    64u
 #define PATCH_BYTES    5u     // jmp rel32
 #define MAX_GAP        MiB(1) // between two functions with unwind data: more than that isn't code
 #define MAX_MOVED      24u // bytes of instructions a patch may move (the store and up to 4 bytes' worth more)
@@ -51,7 +52,6 @@ struct Site {
     volatile LONG64 rip;
     volatile LONG hits;
     volatile LONG state;
-    u8 store_size; // bytes the store writes
 };
 
 static struct {
@@ -63,6 +63,7 @@ static struct {
     u8* end_gate;
     volatile LONG64 queue[QUEUE_SIZE];
     volatile LONG queue_head, queue_tail;
+    volatile LONG queued_faults;
     HANDLE wake;
     // ntdll's walk over a process's threads: hands out the thread after `thread` (the first for none).
     LONG(NTAPI* next_thread)(HANDLE process, HANDLE thread, ACCESS_MASK access, ULONG attributes, ULONG flags,
@@ -189,9 +190,9 @@ static void e_restore_volatile(Emit* e) {
 // --- the gates ---------------------------------------------------------------------------------------
 
 // The title's last error stands: these run in the middle of its code, and reading a thread slot resets it.
-static u64 patched_store_begin(u32 site, u64 address) {
+static u64 patched_store_begin(u32 size, u64 address) {
     DWORD error = GetLastError();
-    u64 to = (u64)tracking_patched_store_begin(address, g_sp.sites[site & (MAX_SITES - 1)].store_size);
+    u64 to = (u64)tracking_patched_store_begin(address, size);
     SetLastError(error);
     return to;
 }
@@ -211,7 +212,7 @@ static u8* arena_take(u32 size) {
     return p;
 }
 
-// The gate for stores whose address is in register `s`. On entry [rsp+8] is the site; the flags may be
+// The gate for stores whose address is in register `s`. On entry [rsp+8] is the size; the flags may be
 // lost (the thunk saved them in rax, which is kept like every other register). On return `s` is where
 // the store goes and [rsp+8] says whether tracking redirected it.
 static u8* make_begin_gate(u32 s) {
@@ -247,12 +248,12 @@ static u8* make_begin_gate(u32 s) {
     code[jc_at] = (u8)(slow - (jc_at + 1));
     e_save_all(&e);
     e_mov(&e, 2, s);          // rdx: the address (before rcx, which a gate never is)
-    EB(&e, 0x8B, 0x4D, 0x48); // mov ecx, [rbp+72]: the site
+    EB(&e, 0x8B, 0x4D, 0x48); // mov ecx, [rbp+72]: the size
     EB(&e, 0x48, 0xB8);       // mov rax, patched_store_begin
     e8(&e, (u64)&patched_store_begin);
     EB(&e, 0xFF, 0xD0); // call rax
     e_restore_ymm_and_frame(&e);
-    // rax: where the store goes. Stack: r11, r10, r9, r8, rax, rdx, rcx, return address, the site's slot.
+    // rax: where the store goes. Stack: r11, r10, r9, r8, rax, rdx, rcx, return address, the size slot.
     bool is_volatile = s >= 8 && s <= 11;
     u8 saved = (u8)((11 - s) * 8); // where a volatile S was saved
     if (is_volatile)
@@ -642,10 +643,7 @@ static void e_restore_flags(Emit* e) {
     EB(e, 0x9E);       // sahf
 }
 
-// Builds the thunk of the store `st` at `site` (with `m`, the instructions moved) at `at`.
-static u32 build_thunk(u8* out, u32 cap, const u8* at, const u8* site, const Moved& m, u32 s, u32 index) {
-    const X86Insn& st = m.insns[0];
-    Emit e = {out, 0, cap, true};
+static void emit_store(Emit& e, const u8* at, const u8* site, const X86Insn& st, u32 s, u32 size) {
     u32 s7 = s & 7;
     e_push(&e, s);
     // lea S, [operand]: the store's ModRM, SIB and displacement with S as the register.
@@ -657,8 +655,8 @@ static u32 build_thunk(u8* out, u32 cap, const u8* at, const u8* site, const Mov
     en(&e, site + st.modrm_offset + 1, operand_end - (st.modrm_offset + 1));
     EB(&e, 0x50); // push rax
     e_save_flags(&e);
-    EB(&e, 0x68); // push the site
-    e4(&e, index);
+    EB(&e, 0x68); // push the store size
+    e4(&e, size);
     e_rel32(&e, 0xE8, at, g_sp.begin_gate[s]);
     e_restore_flags(&e);
     EB(&e, 0x48, 0x8B, 0x44, 0x24, 0x08); // mov rax, [rsp+8]
@@ -690,7 +688,24 @@ static u32 build_thunk(u8* out, u32 cap, const u8* at, const u8* site, const Mov
     EB(&e, 0x48, 0x8D, 0x64, 0x24, 0x08); // lea rsp, [rsp+8]
     EB(&e, 0x58);                         // pop rax
     e_pop(&e, s);
-    for (u32 k = 1; k < m.count; k++)
+}
+
+static u32 build_thunk(u8* out, u32 cap, const u8* at, const u8* site, const Moved& m, u32 s, u32 size) {
+    Emit e = {out, 0, cap, true};
+    emit_store(e, at, site, m.insns[0], s, size);
+    // Consecutive stores displaced by the jump can't be patched separately. Give each its own
+    // admission and report: the next address may be on another page or use a changed register.
+    u32 k = 1;
+    for (; k < m.count; k++) {
+        const X86Insn& i = m.insns[k];
+        const u8* src = site + m.offsets[k];
+        bool sets_flags;
+        if (i.rel_branch || i.stops || !store_taken(i, src, &size, &sets_flags) ||
+            !pick_register(i, i.map == 1 && !sets_flags, &s))
+            break;
+        emit_store(e, at, src, i, s, size);
+    }
+    for (; k < m.count; k++)
         e_moved(&e, m.insns[k], site + m.offsets[k], at);
     if (!m.insns[m.count - 1].stops)
         e_rel32(&e, 0xE9, at, site + m.insn_bytes);
@@ -851,17 +866,15 @@ static bool prepare_site(Site* site_entry, u8* site, const u8* function, u32 fun
         *why = REFUSE_ENTERED;
         return false;
     }
-    u8 code[256];
-    u32 index = (u32)(site_entry - g_sp.sites);
+    u8 code[512];
     u8* at = g_sp.arena + ALIGN_UP(g_sp.arena_used, 16);
-    u32 n = build_thunk(code, sizeof(code), at, site, m, s, index);
+    u32 n = build_thunk(code, sizeof(code), at, site, m, s, size);
     if (!n || arena_take(n) != at) {
         *why = REFUSE_NO_ROOM;
         return false;
     }
     memcpy(at, code, n);
     FlushInstructionCache(GetCurrentProcess(), at, n);
-    site_entry->store_size = (u8)size;
     if (known_targets)
         mark_replaced(site, m.bytes, true);
     *out = {site_entry, site, at, m.bytes, false};
@@ -875,14 +888,12 @@ static void refuse(Site* entry, Refusal why) {
 }
 
 static DWORD WINAPI worker(void*) {
-    static Pending pending[64];
+    static Pending pending[PATCH_BATCH];
     u64 reported_at = GetTickCount64();
     LONG reported = 0;
     for (;;) {
         WaitForSingleObject(g_sp.wake, INFINITE);
-        // Sites come in bursts (a scene's code faulting for the first time): one stop of the title's
-        // threads patches what gathered meanwhile.
-        Sleep(20);
+        InterlockedExchange(&g_sp.queued_faults, 0);
         if (GetTickCount64() - reported_at >= 10000 && g_sp.patched + g_sp.refused != reported) {
             reported_at = GetTickCount64();
             reported = g_sp.patched + g_sp.refused;
@@ -906,7 +917,7 @@ static DWORD WINAPI worker(void*) {
                 }
                 u64 rip = (u64)InterlockedExchange64(&g_sp.queue[head % QUEUE_SIZE], 0);
                 if (!rip) {
-                    more = false; // its producer hasn't written it yet: it wakes us when it has
+                    more = false; // its producer hasn't published it yet; leave it for the next batch
                     break;
                 }
                 g_sp.queue_head = head + 1;
@@ -1019,6 +1030,17 @@ void store_patch_init(const u8* code_end, StorePatchImageOf image_of) {
     g_sp.enabled = true;
 }
 
+// Stopping every thread for a handful of sites can cost more than the faults they save, especially
+// when a thread is paging in. Amortize a stop over a batch's worth of faults, not elapsed time.
+// Repeated faults on already queued sites count too: a single hot store can trigger a partial batch.
+// Cold sites can wait indefinitely; until patched they follow the ordinary write-watch path.
+static void note_queued_faults(LONG faults) {
+    constexpr LONG threshold = PATCH_BATCH * NOTE_THRESHOLD;
+    LONG total = InterlockedAdd(&g_sp.queued_faults, faults);
+    if (total >= threshold && total - faults < threshold)
+        SetEvent(g_sp.wake);
+}
+
 void store_patch_note(u64 rip) {
     if (!g_sp.enabled || rip - (u64)g_sp.arena < ARENA_SIZE)
         return; // (a patched store sent to its own address faults in its thunk)
@@ -1029,6 +1051,10 @@ void store_patch_note(u64 rip) {
     if (state == SITE_EMPTY)
         state = InterlockedCompareExchange(&s->state, SITE_COUNTING, SITE_EMPTY) == SITE_EMPTY ? SITE_COUNTING
                                                                                                : s->state;
+    if (state == SITE_QUEUED) {
+        note_queued_faults(1);
+        return;
+    }
     if (state != SITE_COUNTING || (u32)InterlockedIncrement(&s->hits) < NOTE_THRESHOLD)
         return;
     if (InterlockedCompareExchange(&s->state, SITE_QUEUED, SITE_COUNTING) != SITE_COUNTING)
@@ -1041,7 +1067,7 @@ void store_patch_note(u64 rip) {
     }
     LONG tail = InterlockedIncrement(&g_sp.queue_tail) - 1;
     InterlockedExchange64(&g_sp.queue[tail % QUEUE_SIZE], (LONG64)rip);
-    SetEvent(g_sp.wake);
+    note_queued_faults(NOTE_THRESHOLD);
 }
 
 void store_patch_counts(u32* patched, u32* refused) {

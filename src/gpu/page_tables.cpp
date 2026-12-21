@@ -145,8 +145,9 @@ static void set_watch_splits(Unit* u, u16 splits) {
 // at, and neither are a snapshot's there (a snapshot is a copy of the whole tile): sub-pages that join
 // the reach go up whole, never as changed dwords against the snapshot.
 
-// Eager units (gpu/eager_units.h): a unit copied back this often is made eager, where all GPU writes that
-// may reach it note their dwords (pages no other writes reach: see untracked_page).
+// Eager units (gpu/eager_units.h): promote after repeated copy backs, or sooner when a writer
+// submission is blocked behind the GPU wait. Only pages where all GPU writes note their dwords
+// qualify (see untracked_page).
 #define EAGER_COPYBACKS    4
 #define EAGER_COPYBACKS_MS 10000u
 
@@ -307,6 +308,7 @@ struct SegmentViewRefs {
 static struct {
     SRWLOCK lock;
     SRWLOCK download_lock;
+    volatile LONG waiting_writers; // admission pressure only; download_lock still orders every handoff
     bool live;
     Segment segments[PT_MAX_SEGMENTS];
     u32 active_segments[PT_MAX_SEGMENTS]; // indices of created segments, append-only under g_pt.lock
@@ -2172,7 +2174,7 @@ static void drop_tile_entries(u32 tile) {
 struct PtWatchEvent {
     u64 base;
     u64 size;
-    bool served; // a store let through under a watch that stays armed (MEM_STORE_SERVED)
+    u16 served; // dirty 4 KiB parts under still-armed watches; zero for an ended watch
 };
 
 static struct {
@@ -2212,7 +2214,7 @@ static void list_unit(Unit* u, u64 key);
 // What a watch event says of the units it names. Page tables lock held.
 static void apply_watch_event(const PtWatchEvent& e, SectionUnits** last_sec) {
     // A report covers whole watches of a unit's layout (see Watch layouts): a sub-page, a run of them or
-    // the whole page. A served store's covers the sub-page stored to.
+    // the whole page. Served stores name one unit with an exact mask, possibly discontiguous.
     for (u64 va = ALIGN_DOWN(e.base, MEM_PAGE_SIZE); va < e.base + e.size; va += MEM_PAGE_SIZE) {
         u64 key = pt_watch_map_get(&g_pt.watched, va);
         if (!key)
@@ -2226,12 +2228,14 @@ static void apply_watch_event(const PtWatchEvent& e, SectionUnits** last_sec) {
         // The sub-pages of the watch that ended go up (see Watch layouts). The unit stays noted at its
         // address with none of its watches armed: a report of one that ended before its layout changed
         // may still come, and must find it. A served store's sub-page goes up too, its watch still armed.
-        u16 written = (u16)(subpage_mask_4k(va, e.base, e.size) & u->watch_4k);
+        u16 parts = e.served ? e.served : subpage_mask_4k(va, e.base, e.size);
+        u16 written = (u16)(parts & u->watch_4k);
         if (!e.served)
             u->armed_4k &= (u16)~written;
         u->dirty_4k |= written;
         list_unit(u, key);
-        g_pt.counters.watch_faults++;
+        if (!e.served)
+            g_pt.counters.watch_faults++;
     }
 }
 
@@ -2365,7 +2369,24 @@ static void on_written(u64 base, u64 size, MemWriteKind kind) {
     if (!g_pt.live)
         return;
     if (kind == MEM_WATCH_ENDED || kind == MEM_STORE_SERVED) {
+        // Each served report names one host page. Fold adjacent reports only within the locked
+        // inbox: never across an ended watch or the swap that starts a new reporting epoch.
+        u16 served = 0;
+        if (kind == MEM_STORE_SERVED) {
+            u64 page = ALIGN_DOWN(base, MEM_PAGE_SIZE);
+            served = subpage_mask_4k(page, base, size);
+            base = page;
+            size = MEM_PAGE_SIZE;
+        }
         AcquireSRWLockExclusive(&g_pt_watch_inbox.lock);
+        if (served && g_pt_watch_inbox.count) {
+            PtWatchEvent& last = g_pt_watch_inbox.items[g_pt_watch_inbox.count - 1];
+            if (last.served && last.base == base) {
+                last.served |= served;
+                ReleaseSRWLockExclusive(&g_pt_watch_inbox.lock);
+                return;
+            }
+        }
         if (g_pt_watch_inbox.count == g_pt_watch_inbox.capacity) {
             u32 cap = g_pt_watch_inbox.capacity ? g_pt_watch_inbox.capacity * 2 : 256;
             PtWatchEvent* grown =
@@ -2375,7 +2396,7 @@ static void on_written(u64 base, u64 size, MemWriteKind kind) {
             g_pt_watch_inbox.items = grown;
             g_pt_watch_inbox.capacity = cap;
         }
-        g_pt_watch_inbox.items[g_pt_watch_inbox.count++] = {base, size, kind == MEM_STORE_SERVED};
+        g_pt_watch_inbox.items[g_pt_watch_inbox.count++] = {base, size, served};
         InterlockedExchange(&g_pt_watch_inbox.pending, 1);
         ReleaseSRWLockExclusive(&g_pt_watch_inbox.lock);
         return;
@@ -4207,7 +4228,11 @@ GpuPtWriter::GpuPtWriter(ID3D12CommandQueue* queue) {
     // pending flush is this submission's final preparation, after follow_fills and the drain's earlier
     // submit: it re-arms pages on_taken() gave back since, so work reserved before a handback and executed
     // after it runs prepared. Lock order as on_taken()'s: download_lock -> g_pt.lock -> g_submit_lock.
-    AcquireSRWLockShared(&g_pt.download_lock);
+    if (!TryAcquireSRWLockShared(&g_pt.download_lock)) {
+        InterlockedIncrement(&g_pt.waiting_writers);
+        AcquireSRWLockShared(&g_pt.download_lock);
+        InterlockedDecrement(&g_pt.waiting_writers);
+    }
     gpu_page_tables_submit_pending(queue);
 }
 
@@ -4615,7 +4640,9 @@ static void on_taken(const void* addr) {
         g_pt.counters.downloads++;
         g_pt.counters.downloads_by_route[dl_route]++;
         hot_note(g_pt.hot_dl, va, key, dl_route, (u32)(fault_wait_us / 1000));
-        // Copied back again and again while GPU work writes it: eager from now on, if it can be.
+        // A writer queued behind this handoff loses the GPU wait too. Don't wait for the usual
+        // repeat count in that case, but only accelerate a proven, complete copy back.
+        bool blocked_writer = fault_wait_us && (u->flags & UNIT_HOST_CURRENT) && g_pt.waiting_writers;
         u32 now = (u32)GetTickCount64();
         if (now - u->copybacks_since > EAGER_COPYBACKS_MS) {
             u->copybacks_since = now;
@@ -4625,7 +4652,8 @@ static void on_taken(const void* addr) {
         u16 writable = u->write_4k ? u->write_4k : 0xFFFFu;
         if (u->copybacks < EAGER_COPYBACKS)
             u->copybacks++;
-        if (u->copybacks >= EAGER_COPYBACKS && cur_host && (taken_mask & writable) == writable)
+        if ((blocked_writer || u->copybacks >= EAGER_COPYBACKS) && cur_host &&
+            (taken_mask & writable) == writable)
             make_eager(u, key, va, cur_host, g_pt.readback_mapped);
     }
     if (!u || !(u->flags & UNIT_TAKEN))

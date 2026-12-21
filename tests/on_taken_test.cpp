@@ -2716,13 +2716,17 @@ static void run_fine_watches(ID3D12Device* device, ID3D12CommandQueue* queue, u3
     if (code.ok) {
         gpu_fill_tile(device, allocator, list, queue, slot, a, page_offset, gpu);
         u64 served = mem_stores_served();
+        faults = watch_faults();
         code.store32(page + 10 * PART + 64, 0xAAAA0001u);
         code.store32(page + 10 * PART + 68, 0xAAAA0002u);
-        CHECK(mem_stores_served() == served + 2);
+        code.store32(page + 15 * PART + 64, 0xFFFF0001u);
+        CHECK(mem_stores_served() == served + 3);
         CHECK(gpu_page_tables_test_watch_armed((u64)page + 10 * PART, PART));
         read_tile(allocator, list, queue, slot, readback, a, page_offset);
+        CHECK(watch_faults() == faults);
         CHECK(tile_part_is(readback, 10, page + 10 * PART));
-        CHECK(tile_parts_holding(readback, gpu) == (u16)~(1u << 10));
+        CHECK(tile_part_is(readback, 15, page + 15 * PART));
+        CHECK(tile_parts_holding(readback, gpu) == (u16)~((1u << 10) | (1u << 15)));
         CHECK(gpu_page_tables_test_watch_armed((u64)page + 10 * PART, PART));
         gpu_fill_tile(device, allocator, list, queue, slot, a, page_offset, gpu);
         *(volatile u32*)(page + 10 * PART + 72) = 0xAAAA0003u;

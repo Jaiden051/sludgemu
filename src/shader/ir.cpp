@@ -3083,8 +3083,8 @@ static IrVal read_var(IrModule* m, IrVar var, IrBlock block) {
     for (;;) {
         // Climb to a block that has a definition or decides the value; the blocks passed form the chain.
         u32 chain_begin = m->read_chain.count;
-        for (;;) {
-            v = get_def(m, var, b);
+        // `v` already holds the lookup for `b`. Only probe again after moving to a predecessor.
+        for (;; v = get_def(m, var, b)) {
             if (v) {
                 v = resolve_compress(m, v);
                 break;
@@ -3140,6 +3140,7 @@ static IrVal read_var(IrModule* m, IrVar var, IrBlock block) {
             const Block& phi_block = m->blocks[f.block];
             if (f.next < phi_block.pred_count) {
                 b = m->operands[phi_block.preds + f.next]; // read the next operand
+                v = get_def(m, var, b);
                 break;
             }
             v = try_remove_trivial_phi(m, f.phi);
