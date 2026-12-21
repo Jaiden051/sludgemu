@@ -190,20 +190,18 @@ fn config_exe_name(dir: &Path) -> Option<String> {
     }
 }
 
-/// The executable name from MicrosoftGame.Config must be a plain file name:
-/// separators or a drive prefix would let a crafted config point the
-/// launcher outside the package (the native loader joins it the same way,
-/// so rejecting here is a hard guard, not a cosmetic one).
-fn plain_file_name(name: &str) -> Result<String, String> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\\')
-        || name.contains(':')
-    {
+/// The executable name from MicrosoftGame.Config is a path relative to the
+/// package root and may name a subfolder. Only plain folder and file names
+/// are accepted: a root, drive prefix, '.' or '..' would let a crafted config
+/// point the launcher outside the package (the native loader joins it the
+/// same way, so rejecting here is a hard guard, not a cosmetic one).
+fn package_relative(name: &str) -> Result<String, String> {
+    let normal = Path::new(name)
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)));
+    if name.is_empty() || name.contains(':') || !normal {
         return Err(format!(
-            "Executable name in MicrosoftGame.Config is not a plain file name: {}",
+            "Executable name in MicrosoftGame.Config is not a path inside the package: {}",
             name
         ));
     }
@@ -231,7 +229,7 @@ pub fn resolve_for_add(input: &Path) -> Result<ResolvedTitle, String> {
                 dir.display()
             )
         })?;
-        let exe_name = plain_file_name(&exe_name)?;
+        let exe_name = package_relative(&exe_name)?;
         let exe_path = dir.join(&exe_name);
         check_max_path(&exe_path, "Title executable")?;
         if !exe_path.is_file() {
@@ -246,7 +244,10 @@ pub fn resolve_for_add(input: &Path) -> Result<ResolvedTitle, String> {
         }
         let mut meta = read_meta(&dir);
         if meta.display_name.is_empty() {
-            meta.display_name = exe_name.clone();
+            meta.display_name = exe_path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| exe_name.clone());
         }
         Ok(ResolvedTitle {
             dir,
@@ -429,11 +430,28 @@ mod tests {
 
     #[test]
     fn rejects_traversal_executable_names() {
-        assert!(plain_file_name("game.exe").is_ok());
-        assert!(plain_file_name("..\\evil.exe").is_err());
-        assert!(plain_file_name("sub/game.exe").is_err());
-        assert!(plain_file_name("C:evil.exe").is_err());
-        assert!(plain_file_name("..").is_err());
-        assert!(plain_file_name("").is_err());
+        assert!(package_relative("game.exe").is_ok());
+        assert!(package_relative("Binaries\\XSX\\game.exe").is_ok());
+        assert!(package_relative("sub/game.exe").is_ok());
+        assert!(package_relative("..\\evil.exe").is_err());
+        assert!(package_relative("sub\\..\\..\\evil.exe").is_err());
+        assert!(package_relative(".\\game.exe").is_err());
+        assert!(package_relative("\\evil.exe").is_err());
+        assert!(package_relative("C:evil.exe").is_err());
+        assert!(package_relative("C:\\evil.exe").is_err());
+        assert!(package_relative("..").is_err());
+        assert!(package_relative("").is_err());
+    }
+
+    #[test]
+    fn resolves_package_with_executable_in_subfolder() {
+        let xml = "<Game><ExecutableList><Executable Name=\"Binaries\\XSX\\game.exe\"/></ExecutableList></Game>";
+        let dir = fixture(xml, "unused.exe");
+        std::fs::create_dir_all(dir.join("Binaries\\XSX")).unwrap();
+        std::fs::write(dir.join("Binaries\\XSX\\game.exe"), b"MZ").unwrap();
+        let resolved = resolve_for_add(&dir).unwrap();
+        assert_eq!(resolved.exe_name, "Binaries\\XSX\\game.exe");
+        assert_eq!(resolved.meta.display_name, "game.exe");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
