@@ -809,6 +809,7 @@ static void test_warm_log_refused() {
     const u64 failed_id = 0xDEADBEEFCAFE0014ull; // BAD records arrive out of sort order
     const u64 both_id = 0xDEADBEEFCAFE0012ull;
     const u64 other_id = 0xDEADBEEFCAFE0013ull;
+    const u64 flat_program = 0xDEADBEEFCAFE0015ull;
     WarmSet done = {};
     CHECK(warm_log_open(folder, fp, &done));
     CHECK(!warm_log_is_bad(refused_id));
@@ -822,7 +823,13 @@ static void test_warm_log_refused() {
     CHECK(!warm_log_is_bad(both_id));
     CHECK(warm_log_append(both_id, WARM_OUTCOME_BAD));
     CHECK(warm_log_is_bad(both_id));
+    // A program built flat is neither a failure nor kept out of the warm-up.
+    CHECK(!warm_log_is_flat(flat_program));
+    CHECK(warm_log_append(flat_program, WARM_OUTCOME_FLAT));
+    CHECK(warm_log_is_flat(flat_program) && !warm_log_is_bad(flat_program));
+    CHECK(!warm_log_is_flat(failed_id));
     warm_log_close();
+    CHECK(!warm_log_is_flat(flat_program));
     done.ids.release();
 
     // Reopened: both outcomes keep the entry out of this run's warm-up, only the failure is bad.
@@ -831,6 +838,8 @@ static void test_warm_log_refused() {
     CHECK(warm_set_has(&done, failed_id));
     CHECK(warm_set_has(&done, both_id));
     CHECK(!warm_set_has(&done, other_id));
+    CHECK(!warm_set_has(&done, flat_program));
+    CHECK(warm_log_is_flat(flat_program));
     CHECK(!warm_log_is_bad(refused_id));
     CHECK(warm_log_is_bad(failed_id));
     CHECK(warm_log_is_bad(both_id));
@@ -843,6 +852,7 @@ static void test_warm_log_refused() {
     CHECK(warm_log_is_bad(failed_id));
     CHECK(warm_log_is_bad(both_id));
     CHECK(!warm_log_is_bad(other_id));
+    CHECK(warm_log_is_flat(flat_program));
     warm_log_close();
 
     // A refusal appended in the open session stays out of the bad query as well.
@@ -859,6 +869,7 @@ static void test_warm_log_refused() {
     CHECK(!warm_log_is_bad(refused_id));
     CHECK(!warm_log_is_bad(failed_id));
     CHECK(!warm_log_is_bad(both_id));
+    CHECK(!warm_log_is_flat(flat_program));
     warm_log_close();
     done.ids.release();
     warm_log_load_bad(folder, fp ^ 1ull);
@@ -900,28 +911,32 @@ static void test_warm_log_bad_query() {
     CHECK(!warm_log_is_bad(bad_id));
     warm_log_close();
 
-    // warm_log_mark_bad after read-only load preserves prior entries and persists the new one.
+    // warm_log_mark after read-only load preserves prior entries and persists the new one.
     const u64 live_bad_id = 0xDEADBEEFCAFE0003ull;
+    const u64 live_flat_id = 0xDEADBEEFCAFE0005ull;
     warm_log_load_bad(folder, fp);
     CHECK(warm_log_is_bad(bad_id));
     CHECK(!warm_log_is_bad(live_bad_id));
-    CHECK(warm_log_mark_bad(folder, fp, live_bad_id));
+    CHECK(warm_log_mark(folder, fp, live_bad_id, WARM_OUTCOME_BAD));
+    CHECK(warm_log_mark(folder, fp, live_flat_id, WARM_OUTCOME_FLAT));
     CHECK(warm_log_is_bad(bad_id));
     CHECK(warm_log_is_bad(live_bad_id));
+    CHECK(warm_log_is_flat(live_flat_id) && !warm_log_is_bad(live_flat_id));
     warm_log_close();
 
     warm_log_load_bad(folder, fp);
     CHECK(warm_log_is_bad(bad_id));
     CHECK(warm_log_is_bad(live_bad_id));
+    CHECK(warm_log_is_flat(live_flat_id) && !warm_log_is_bad(live_flat_id));
     CHECK(!warm_log_is_bad(good_id));
     warm_log_close();
 
-    // warm_log_mark_bad on an empty folder (cold boot, no prior warmed.log) creates and persists it.
+    // warm_log_mark on an empty folder (cold boot, no prior warmed.log) creates and persists it.
     remove_folder(folder);
     CHECK(CreateDirectoryW(folder, nullptr));
     const u64 cold_bad_id = 0xDEADBEEFCAFE0004ull;
     CHECK(!warm_log_is_bad(cold_bad_id));
-    CHECK(warm_log_mark_bad(folder, fp, cold_bad_id));
+    CHECK(warm_log_mark(folder, fp, cold_bad_id, WARM_OUTCOME_BAD));
     CHECK(warm_log_is_bad(cold_bad_id));
     warm_log_close();
 

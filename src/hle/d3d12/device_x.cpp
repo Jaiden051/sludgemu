@@ -336,6 +336,21 @@ static HRESULT WINAPI device_check_feature_support(ConsoleDevice* self, D3D12_FE
             a->IsolatedMMU = TRUE;
         return S_OK;
     }
+    case D3D12_FEATURE_D3D12_OPTIONS: {
+        // The console's layout has an ASTCProfile after StandardSwizzle64KBSupported, which desktop lacks.
+        const usize split = offsetof(D3D12_FEATURE_DATA_D3D12_OPTIONS, CrossNodeSharingTier);
+        D3D12_FEATURE_DATA_D3D12_OPTIONS desktop;
+        if (size < sizeof(desktop) + sizeof(u32))
+            return E_INVALIDARG;
+        HRESULT hr = self->desktop->CheckFeatureSupport(feature, &desktop, sizeof(desktop));
+        if (FAILED(hr))
+            return hr;
+        u8* out = (u8*)data;
+        memcpy(out, &desktop, split);
+        *(u32*)(out + split) = 0; // D3D12_ASTC_PROFILE_NOT_SUPPORTED, as the console reports
+        memcpy(out + split + sizeof(u32), (u8*)&desktop + split, sizeof(desktop) - split);
+        return S_OK;
+    }
     case D3D12_FEATURE_FORMAT_SUPPORT:
     case D3D12_FEATURE_FORMAT_INFO:
     case D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS: {

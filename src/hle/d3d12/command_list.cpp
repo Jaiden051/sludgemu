@@ -149,7 +149,7 @@ bool list_gpu_descriptor(ConsoleCommandList* self, u64 handle, D3D12_GPU_DESCRIP
 
 // Whether a program of the pipeline may read table parameter `index`.
 static bool table_read(const ConsolePipelineState* pso, u32 index) {
-    for (u32 i = 0; pso && i < 2 && index < SHADER_MAX_ROOT_PARAMETERS; i++) {
+    for (u32 i = 0; pso && i < PIPELINE_PROGRAMS && index < SHADER_MAX_ROOT_PARAMETERS; i++) {
         const ShaderProgram* p = pso->programs[i];
         if (p && (p->state != PROGRAM_READY || p->binary.table_reach[index]))
             return true;
@@ -720,7 +720,7 @@ static u32 list_place_table(ConsoleCommandList* self, ConsoleDescriptorHeap* hea
 // reaches past the root signature's ranges (`declared`).
 static u32 table_reach(const ConsolePipelineState* pso, u32 index, u32 declared) {
     u32 extent = declared;
-    for (u32 i = 0; pso && i < 2 && index < SHADER_MAX_ROOT_PARAMETERS; i++) {
+    for (u32 i = 0; pso && i < PIPELINE_PROGRAMS && index < SHADER_MAX_ROOT_PARAMETERS; i++) {
         const ShaderProgram* p = pso->programs[i];
         if (p && p->state == PROGRAM_READY && p->binary.table_reach[index] != TABLE_REACH_UNKNOWN &&
             p->binary.table_reach[index] > extent)

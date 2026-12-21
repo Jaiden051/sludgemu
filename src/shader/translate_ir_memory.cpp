@@ -2885,7 +2885,8 @@ static bool emit_image(IrTranslator& x, const RdnaInst& in) {
 // --- LDS ---------------------------------------------------------------------------------------------
 
 static IrVal lds_index(IrTranslator& x, IrVal address, u32 offset) {
-    return x.lshri(x.add(address, x.k(offset)), 2);
+    IrVal index = x.lshri(x.add(address, x.k(offset)), 2);
+    return x.lds_wraps ? x.urem(index, x.k(x.lds_dwords)) : index;
 }
 
 // LDS bounds: console hardware reads 0 at LDS addresses past the group's allocation and drops writes
@@ -2987,6 +2988,14 @@ static bool emit_lds(IrTranslator& x, const RdnaInst& in) {
         translator_fail(t, "GDS access at 0x%x", in.offset);
         return false;
     }
+    LdsAccess access = lds_access(in.op);
+    if (t.info->es_item_dwords) {
+        if (access == LDS_READS_AND_WRITES) {
+            translator_fail(t, "%s at 0x%x in a geometry pipeline", rdna_op_name(in.op), in.offset);
+            return false;
+        }
+        ti_geometry_lds(x, access == LDS_WRITES);
+    }
     u32 off0 = (u32)in.mem.offset, off1 = in.mem.offset1;
     u32 offset = off0 | (off1 << 8);
     if (x.lds == ~0u) {
@@ -3000,11 +3009,10 @@ static bool emit_lds(IrTranslator& x, const RdnaInst& in) {
     // after a write gets a fence first. A group of one console wave (one desktop wave) syncs too, which is
     // legal there since translated branches are uniform per wave; larger groups only fence, as a sync would
     // wait for waves on other paths.
-    LdsAccess access = lds_access(in.op);
     bool lds_reads = access != LDS_WRITES, lds_writes = access != LDS_READS;
     if (lds_reads && x.lds_written)
         ti_emit_lds_fence(x);
-    if (lds_writes)
+    if (lds_writes && t.exact)
         x.lds_written = true;
     IrVal addr = ti_vgpr(x, in.src[0].reg);
     u32 d0r = in.src[1].reg, d1r = in.src[2].reg;

@@ -14,7 +14,8 @@
 // exports; helper lanes under WQM, derivatives through DPP quad permutes, whole-mask branches, mbcnt, wave64
 // reductions read from lanes of both halves; the
 // driver's fetch subroutine, flat_remap, sample interpolation, coverage, the fixed-point position, a pixel
-// shader without outputs; and a geometry shader compiled by DXC between the stages (rectangle lists).
+// shader without outputs; a geometry shader compiled by DXC between the stages (rectangle lists); and a
+// geometry pipeline (IR front end only), checked against the values its programs work out.
 //
 // Skipped without a device that runs shader model 6.6 with barycentrics.
 
@@ -371,6 +372,93 @@ static const u32 k_ps8[] = {
     0xbf810000,             // s_endpgm
 };
 
+// ES1 (8-dword items): a triangle over the target from the vertex index (v5) in register 0, and (vertex
+// index, instance index (v8), user data s16, 0) in register 1.
+static const u32 k_es1[] = {
+    0x9420ff03, 0x00080000,             // s_bfe_i32 s32, s3, 0x80000
+    0x92fe8020,                         // s_bfm_b64 exec, s32, 0
+    0xbf06c020,                         // s_cmp_eq_u32 s32, 64
+    0x85fe7ec1,                         // s_cselect_b64 exec, -1, exec
+    0x9386ff03, 0x00040018,             // s_bfe_u32 s6, s3, 0x40018
+    0xd7650012, 0x000100c1,             // v_mbcnt_lo_u32_b32 v18, -1, 0
+    0xd7660012, 0x000224c1,             // v_mbcnt_hi_u32_b32 v18, -1, v18
+    0xd50b0007, 0x00000cff, 0x00000800, // v_mul_u32_u24 v7, 0x800, s6
+    0xd5430007, 0x041d4112,             // v_mad_u32_u24 v7, v18, 32, v7
+    0x36120a81,                         // v_and_b32 v9, 1, v5
+    0x2c140a81,                         // v_lshrrev_b32 v10, 1, v5
+    0x7e120d09,                         // v_cvt_f32_u32 v9, v9
+    0x7e140d0a,                         // v_cvt_f32_u32 v10, v10
+    0xd54b0009, 0x03cded09,             // v_fma_f32 v9, v9, 4.0, -1.0
+    0xd54b000a, 0x03cded0a,             // v_fma_f32 v10, v10, 4.0, -1.0
+    0x7e1602f0,                         // v_mov_b32 v11, 0.5
+    0x7e1802f2,                         // v_mov_b32 v12, 1.0
+    0x7e1a0d05,                         // v_cvt_f32_u32 v13, v5
+    0x7e1c0d08,                         // v_cvt_f32_u32 v14, v8
+    0x7e1e0210,                         // v_mov_b32 v15, s16
+    0x7e200280,                         // v_mov_b32 v16, 0
+    0xd9380100, 0x000b0907,             // ds_write2_b64 v7, v[9:10], v[11:12] offset1:1
+    0xd9380302, 0x000f0d07,             // ds_write2_b64 v7, v[13:14], v[15:16] offset0:2 offset1:3
+    0xbf8a0000,                         // s_barrier
+    0xbe802020,                         // s_setpc_b64 s[32:33]
+};
+
+// GS1: passes a triangle on (registers 0 and 1), with the target's slice (0) in register 2. The ring's
+// start comes from the driver's table (s[8:9]) and s2.
+static const u32 k_gs1[] = {
+    0x9400ff03, 0x00080008,             // s_bfe_i32 s0, s3, 0x80008
+    0x92fe8000,                         // s_bfm_b64 exec, s0, 0
+    0xbf06c000,                         // s_cmp_eq_u32 s0, 64
+    0x85fe7ec1,                         // s_cselect_b64 exec, -1, exec
+    0x8701ff09, 0x000000ff,             // s_and_b32 s1, s9, 0xff
+    0xbe800308,                         // s_mov_b32 s0, s8
+    0xf4000000, 0xfa0000b8,             // s_load_dword s0, s[0:1], 0xb8
+    0xbf8cc07f,                         // s_waitcnt lgkmcnt(0)
+    0x8f018800,                         // s_lshl_b32 s1, s0, 8
+    0x81010201,                         // s_add_i32 s1, s1, s2
+    0xd7650014, 0x000100c1,             // v_mbcnt_lo_u32_b32 v20, -1, 0
+    0xd7660014, 0x000228c1,             // v_mbcnt_hi_u32_b32 v20, -1, v20
+    0xd5430012, 0x000628ff, 0x00000090, // v_mad_u32_u24 v18, 0x90, v20, s1
+    0x34060082,                         // v_lshlrev_b32 v3, 2, v0
+    0x360c06ff, 0x0003fffc,             // v_and_b32 v6, 0x3fffc, v3
+    0x7e0e0282,                         // v_mov_b32 v7, 2
+    0x341800f9, 0x05060607,             // v_lshlrev_b32_sdwa v12, v7, v0 src1_sel:WORD_1
+    0x34020282,                         // v_lshlrev_b32 v1, 2, v1
+    0x362002ff, 0x0003fffc,             // v_and_b32 v16, 0x3fffc, v1
+    0xd9dc0100, 0x18000006,             // ds_read2_b64 v[24:27], v6 offset1:1
+    0xd9dc0302, 0x1c000006,             // ds_read2_b64 v[28:31], v6 offset0:2 offset1:3
+    0xd9dc0100, 0x2000000c,             // ds_read2_b64 v[32:35], v12 offset1:1
+    0xd9dc0302, 0x2400000c,             // ds_read2_b64 v[36:39], v12 offset0:2 offset1:3
+    0xd9dc0100, 0x28000010,             // ds_read2_b64 v[40:43], v16 offset1:1
+    0xd9dc0302, 0x2c000010,             // ds_read2_b64 v[44:47], v16 offset0:2 offset1:3
+    0xbf8cc07f,                         // s_waitcnt lgkmcnt(0)
+    0xd9380100, 0x001a1812,             // ds_write2_b64 v18, v[24:25], v[26:27] offset1:1
+    0xd9380302, 0x001e1c12,             // ds_write2_b64 v18, v[28:29], v[30:31] offset0:2 offset1:3
+    0xd8340020, 0x00001f12,             // ds_write_b32 v18, v31 offset:32
+    0xbf900022,                         // s_sendmsg GS emit
+    0xd9380706, 0x00222012,             // ds_write2_b64 v18, v[32:33], v[34:35] offset0:6 offset1:7
+    0xd9380908, 0x00262412,             // ds_write2_b64 v18, v[36:37], v[38:39] offset0:8 offset1:9
+    0xd8340050, 0x00002712,             // ds_write_b32 v18, v39 offset:80
+    0xbf900022,                         // s_sendmsg GS emit
+    0xd9380d0c, 0x002a2812,             // ds_write2_b64 v18, v[40:41], v[42:43] offset0:12 offset1:13
+    0xd9380f0e, 0x002e2c12,             // ds_write2_b64 v18, v[44:45], v[46:47] offset0:14 offset1:15
+    0xd8340080, 0x00002f12,             // ds_write_b32 v18, v47 offset:128
+    0xbf900022,                         // s_sendmsg GS emit
+    0xbf900003,                         // s_sendmsg GS done
+    0xbf810000,                         // s_endpgm
+};
+
+// PS9 (persp center, ancillary): attr0.xyz interpolated, and the slice drawn to.
+static const u32 k_ps9[] = {
+    0xbefc0302,             // s_mov_b32 m0, s2
+    0xd5480004, 0x02352102, // v_bfe_u32 v4, v2, 16, 13
+    0x7e080d04,             // v_cvt_f32_u32 v4, v4
+    0xc8140000, 0xc8150001, // v_interp_p1_f32, v_interp_p2_f32 v5, attr0.x
+    0xc8180100, 0xc8190101, // v_interp_p1_f32, v_interp_p2_f32 v6, attr0.y
+    0xc81c0200, 0xc81d0201, // v_interp_p1_f32, v_interp_p2_f32 v7, attr0.z
+    0xf800180f, 0x04070605, // exp mrt0, v5, v6, v7, v4 done vm
+    0xbf810000,             // s_endpgm
+};
+
 // The rectangle list geometry shader the emulator compiles for exports P0 and P1 (shader_rect_list_gs).
 static const char k_rect_gs[] =
     "struct V {\n    float4 position : SV_Position;\n    float4 p0 : P0;\n    float4 p1 : P1;\n};\n"
@@ -441,17 +529,9 @@ static IDxcBlob* dxc_compile(Paths& p, const char* what, const char* source, usi
     return object;
 }
 
-// Both translations of a program; false (reported) if either fails.
-static bool build(Paths& p, const char* what, const u32* code, u32 size, const ShaderInfo& info, Built* b) {
-    memset(b, 0, sizeof(*b));
-    if (!shader_translate(code, size, info, p.target, &b->hlsl_out)) {
-        printf("FAIL shader graphics: %s: HLSL translation: %s\n", what, b->hlsl_out.error);
-        return false;
-    }
-    b->dxc = dxc_compile(p, what, b->hlsl_out.hlsl.data, b->hlsl_out.hlsl.length,
-                         info.stage == SHADER_VERTEX ? L"vs_6_6" : L"ps_6_6");
-    if (!b->dxc)
-        return false;
+// The IR front end's translation of a program, lowered and validated; false (reported) if it fails.
+static bool build_ours(Paths& p, const char* what, const u32* code, u32 size, const ShaderInfo& info,
+                       Built* b) {
     static IrShaderDesc desc; // desc.desc points into it
     if (!shader_translate_ir(code, size, info, p.target, p.ir, &desc, &b->ir_out)) {
         printf("FAIL shader graphics: %s: IR front end: %s\n", what, b->ir_out.error);
@@ -469,7 +549,21 @@ static bool build(Paths& p, const char* what, const u32* code, u32 size, const S
     }
     dxil_dump(what, b->ir);
     // dxil.dll validates (it ignores the hash: a bypass hash validates as well).
-    if (!dxil_validate(p.validator, what, b->ir))
+    return dxil_validate(p.validator, what, b->ir);
+}
+
+// Both translations of a program; false (reported) if either fails.
+static bool build(Paths& p, const char* what, const u32* code, u32 size, const ShaderInfo& info, Built* b) {
+    memset(b, 0, sizeof(*b));
+    if (!shader_translate(code, size, info, p.target, &b->hlsl_out)) {
+        printf("FAIL shader graphics: %s: HLSL translation: %s\n", what, b->hlsl_out.error);
+        return false;
+    }
+    b->dxc = dxc_compile(p, what, b->hlsl_out.hlsl.data, b->hlsl_out.hlsl.length,
+                         info.stage == SHADER_VERTEX ? L"vs_6_6" : L"ps_6_6");
+    if (!b->dxc)
+        return false;
+    if (!build_ours(p, what, code, size, info, b))
         return false;
     // What the pipeline is told must not depend on the path.
     const TranslatedShader &h = b->hlsl_out, &r = b->ir_out;
@@ -614,6 +708,7 @@ static ShaderInfo pixel_info(u32 input_addr, u32 wave_size) {
 #define PS_IN_POS_X          (1u << 8)
 #define PS_IN_POS_Y          (1u << 9)
 #define PS_IN_FRONT_FACE     (1u << 12)
+#define PS_IN_ANCILLARY      (1u << 13)
 
 struct Vertex1 {
     f32 position[3];
@@ -1008,6 +1103,62 @@ static void test_numeric_mbcnt(Paths& p, const ShaderInfo& vs_info, const Built&
     built_release(ps);
 }
 
+// A geometry pipeline: the ES's items reach the geometry shader, its ring the pixel shader.
+static void test_geometry(Paths& p) {
+    ShaderInfo es_info = vertex_info(12);
+    es_info.wave_size = 64;
+    es_info.user_sgpr_first = 8;
+    es_info.es_item_dwords = 8;
+    ShaderInfo gs_info = es_info;
+    gs_info.stage = SHADER_GEOMETRY;
+    gs_info.gs_input_vertices = 3;
+    gs_info.gs_output_topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    gs_info.gs_vertex_dwords = 12;
+    gs_info.gs_max_vertices = 3;
+    gs_info.gs_lane_dwords = 36;
+    gs_info.gs_position_reg = 1;
+    gs_info.gs_param_reg[0] = 2;
+    gs_info.gs_param_reg[1] = gs_info.gs_layer_reg = 3;
+    ShaderInfo ps_info = pixel_info(PS_IN_PERSP_CENTER | PS_IN_ANCILLARY, 64);
+    ps_info.ps_layer_param = 2;
+    Built es = {}, gs = {}, ps = {};
+    bool ok = build_ours(p, "es1", k_es1, sizeof(k_es1), es_info, &es) &&
+              build_ours(p, "gs1", k_gs1, sizeof(k_gs1), gs_info, &gs) &&
+              build_ours(p, "ps9", k_ps9, sizeof(k_ps9), ps_info, &ps);
+    CHECK(ok);
+    if (ok) {
+        // The user data image starts at s8: s16 is its dword 8.
+        static const u32 k_user[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0x3f400000u /* 0.75 */, 0, 0, 0};
+        DrawSetup d = {};
+        d.vertex_count = 3;
+        d.instance_count = 2;
+        d.constants = k_user;
+        d.constant_count = 12;
+        d.targets = 1;
+        d.gs = bytecode(gs, true);
+        static f32 pixels[DRAW_FLOATS];
+        ok = run_draw(p.gpu, "es1 + gs1 + ps9", d, bytecode(es, true), bytecode(ps, true), pixels, nullptr);
+        CHECK(ok);
+        u32 wrong = 0;
+        for (u32 i = 0; ok && i < DRAW_TARGET_SIZE * DRAW_TARGET_SIZE; i++) {
+            // Vertices 1 and 2 are two targets away from vertex 0 (bottom left), right and up.
+            f32 right = (i % DRAW_TARGET_SIZE + 0.5f) / DRAW_TARGET_SIZE;
+            f32 up = 1.0f - (i / DRAW_TARGET_SIZE + 0.5f) / DRAW_TARGET_SIZE;
+            f32 expected[4] = {right / 2 + up, 1.0f, 0.75f, 0.0f}; // the last instance's
+            for (u32 c = 0; c < 4; c++)
+                wrong += !(fabsf(pixels[i * 4 + c] - expected[c]) <= 1e-3f);
+        }
+        if (wrong)
+            printf(
+                "FAIL shader graphics: geometry pipeline: %u values wrong; the first pixel is %g %g %g %g\n",
+                wrong, pixels[0], pixels[1], pixels[2], pixels[3]);
+        CHECK(wrong == 0);
+    }
+    built_release(es);
+    built_release(gs);
+    built_release(ps);
+}
+
 void test_shader_graphics() {
     Paths p = {};
     p.target = {32, 32};
@@ -1058,6 +1209,7 @@ void test_shader_graphics() {
     built_release(vs1);
     test_pair2(p);
     test_pair4(p);
+    test_geometry(p);
 
     printf("shader graphics: %s\n", g_failures == before ? "every pairing draws as the HLSL pair" : "FAILED");
     dxil_lowering_destroy(p.lowering);

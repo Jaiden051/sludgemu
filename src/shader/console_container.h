@@ -50,7 +50,18 @@ struct ConsoleContainerShader {
     u32 ps_input_addr;   // pixel shaders: SPI_PS_INPUT_ADDR layout of the input VGPRs
     u32 ps_color_format; // pixel shaders: export format per render target (4 bits each)
     u32 db_shader_control; // pixel shaders: DB_SHADER_CONTROL (see ShaderInfo::ps_db_shader_control)
-    u32 vs_out_cntl;     // vertex and mesh shaders: PA_CL_VS_OUT_CNTL (ShaderInfo::vs_out_cntl)
+    u32 vs_out_cntl;       // vertex, mesh and geometry shaders: PA_CL_VS_OUT_CNTL (ShaderInfo::vs_out_cntl)
+    // Vertex shaders that feed a geometry shader (the ES) and geometry shaders: ShaderInfo::es_item_dwords.
+    // Geometry shaders: the ShaderInfo fields of the same names.
+    u8 es_item_dwords;
+    u8 gs_input_vertices;
+    u8 gs_output_topology;
+    u8 gs_vertex_dwords;
+    u16 gs_max_vertices;
+    u16 gs_lane_dwords;
+    u8 gs_position_reg;
+    u8 gs_layer_reg;
+    u8 gs_viewport_reg;
     // Vertex shaders: the inputs the input layout feeds; pixel shaders: the inputs vertex shader
     // exports feed (system values left out).
     u8 input_count;
@@ -59,17 +70,20 @@ struct ConsoleContainerShader {
     // out).
     u8 output_count;
     ContainerInput outputs[CONTAINER_MAX_INPUTS];
-    // Pixel shaders: their attributes; vertex and mesh shaders: their parameter exports (0 if the stage
-    // data doesn't list them).
+    // Pixel shaders: their attributes; vertex, mesh and geometry shaders: their parameter exports (0 if the
+    // stage data doesn't list them).
     u8 slot_count;
     ContainerSlot slots[CONTAINER_MAX_INPUTS];
 };
 
 // Where the driver's fetch subroutine leaves vertex shader inputs: four VGPRs per input register,
-// after the system values (vertex ID, two others, instance ID).
-#define CONTAINER_FETCH_FIRST_VGPR 4
+// after the system values (vertex ID, two others, instance ID). Vertex shaders that run as the ES start
+// after the geometry stage's VGPRs (the geometry shader's five, then the vertex's four).
+#define CONTAINER_FETCH_FIRST_VGPR    4
+#define CONTAINER_ES_FETCH_FIRST_VGPR 9
 
-// Opens a container for `stage` (vertex, pixel, mesh or compute). Pixel shader exports are patched to export
+// Opens a container for `stage` (vertex, pixel, mesh, geometry or compute). A vertex shader compiled to
+// feed a geometry shader opens as its ES (es_item_dwords set). Pixel shader exports are patched to export
 // all four components as 32-bit values, which desktop render target writes convert. False, with the
 // reason in `error`, if the container is not in a known form.
 bool console_container_open(const void* bytecode, usize size, ShaderStage stage, ConsoleContainerShader* out,

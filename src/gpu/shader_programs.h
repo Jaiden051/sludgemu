@@ -78,6 +78,9 @@ ShaderProgram* shader_program_with_quad_mask(ShaderProgram* p);
 // *code_out/*size_out are cleared and *info_out is unspecified (a code-store read that then fails
 // to copy its code out has already filled it).
 bool shader_program_quad_mask_inputs(const ShaderProgram* p, u8** code_out, u32* size_out, ShaderInfo* info_out);
+// The same with `cs_flat = 1`, for a compute program whose pipeline the driver can't compile with its
+// branches. Nullptr also when `p` is flat already.
+ShaderProgram* shader_program_flat(const ShaderProgram* p);
 // shader_program_get for a program read from the code store (the pipeline warm-up): its use isn't noted
 // in the store (an entry only the warm-up reads ages out), until a title creates it too.
 ShaderProgram* shader_program_get_stored(const void* code, u32 code_size, const ShaderInfo& info);

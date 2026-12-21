@@ -117,7 +117,12 @@ static void release_object_buffer(u8* ptr) {
 // object doesn't hold have STAGE_ABSENT). A record holds the code's offset and size (u64s, from the
 // payload) and at +0x14 flags (bit 5: wave32), +0x4C the LDS bytes; the stage's data follows the
 // record, which is RECORD_SIZE long. From the end of the record:
-//   vertex:  +0x194 SPI_SHADER_PGM_RSRC2 of the hardware vertex stage, +0x1A0 PA_CL_VS_OUT_CNTL
+//   vertex:  +0x194 SPI_SHADER_PGM_RSRC2 of the hardware vertex stage, +0x1A0 PA_CL_VS_OUT_CNTL; a vertex
+//            shader compiled to feed a geometry shader holds an ES record alone, +0x1AC its LDS item size
+//            (dwords)
+//   geometry: +0x150 the parameter exports (as a vertex shader's), +0x210 their count, +0x228
+//            PA_CL_VS_OUT_CNTL, +0x27C the ring dwords per lane, +0x284 the most vertices emitted, +0x28C
+//            the ring dwords per vertex
 //   pixel:   +0x128 SPI_SHADER_PGM_RSRC2, +0x134 SPI_PS_INPUT_ADDR, +0x138 DB_SHADER_CONTROL,
 //            +0x13C CB_SHADER_MASK, +0x148 export patch size (dwords), +0x14C the export patches: per
 //            render target, the patch's code offset (dwords, ~0: none), then one variant per export format
@@ -154,6 +159,14 @@ static void release_object_buffer(u8* ptr) {
 #define VS_SLOTS              0xC8
 #define VS_SLOT_COUNT         0x188
 #define VS_SLOT_BYTES         6
+#define ES_ITEM_DWORDS        0x1AC
+#define GS_SLOTS              0x150
+#define GS_SLOT_COUNT         0x210
+#define GS_OUT_CNTL           0x228
+#define GS_LANE_DWORDS        0x27C
+#define GS_MAX_VERTICES       0x284
+#define GS_VERTEX_DWORDS      0x28C
+#define SLOT_KIND_LAYER       0x11 // the render target array index, exported as a parameter too
 #define SLOT_KIND_GENERIC     6 // the semantic kinds the slots link: generic values and clip distances
 #define SLOT_KIND_CLIP        7
 #define CS_RSRC2              0x24
@@ -176,11 +189,15 @@ static u64 read_u64(const u8* p) {
     return v;
 }
 
+#define ES_SLOT 0x18 // the record of a vertex shader that feeds a geometry shader
+
 // Where a stage's record offset sits in the payload.
 static u32 stage_slot(ShaderStage stage) {
     switch (stage) {
     case SHADER_VERTEX:
         return 0x28;
+    case SHADER_GEOMETRY:
+        return 0x20;
     case SHADER_PIXEL:
         return 0x30;
     case SHADER_MESH:
@@ -195,6 +212,7 @@ static u32 stage_slot(ShaderStage stage) {
 #define PART_DXIL 0x4C495844u // "DXIL"
 #define PART_ISG1 0x31475349u // "ISG1": input signature
 #define PART_OSG1 0x3147534Fu // "OSG1": output signature
+#define PART_PSV0 0x30565350u // "PSV0": pipeline state validation (the geometry shader's state)
 
 // A part of a DXBC container, or nullptr.
 static const u8* container_part(const u8* b, usize size, u32 fourcc, u32* part_size) {
@@ -276,6 +294,67 @@ static void read_slots(const u8* data, bool pixel, ConsoleContainerShader* out) 
     out->slot_count = (u8)n;
 }
 
+// A geometry shader's outputs: the registers of the position, render target array index and viewport
+// index (1 + register, 0: none) from the output signature, and the parameter exports from the stage data.
+// False for what isn't translated: clip or cull distances, 16-bit pairs, registers outside the ring's
+// vertex.
+static bool read_geometry_outputs(const u8* osg, u32 size, const u8* data, ConsoleContainerShader* out,
+                                  const char** error) {
+    u32 count = read_u32(osg), at = read_u32(osg + 4);
+    if (size < 8 || at > size || count > (size - at) / SIGNATURE_ELEMENT_SIZE) {
+        *error = "geometry shader container without a readable output signature";
+        return false;
+    }
+    u32 regs = out->gs_vertex_dwords / 4;
+    for (u32 i = 0; i < count; i++) {
+        const u8* e = osg + at + i * SIGNATURE_ELEMENT_SIZE;
+        u32 system_value = read_u32(e + 12), reg = read_u32(e + 20);
+        if (read_u32(e) != 0 || reg >= regs) {
+            *error = "geometry shader output outside stream 0 or the ring's vertex";
+            return false;
+        }
+        if (system_value == 2 || system_value == 3) {
+            *error = "geometry shader with clip or cull distances";
+            return false;
+        }
+        u8* place = system_value == 1   ? &out->gs_position_reg
+                    : system_value == 4 ? &out->gs_layer_reg
+                    : system_value == 5 ? &out->gs_viewport_reg
+                                        : nullptr;
+        if (place)
+            *place = (u8)(reg + 1);
+    }
+    u32 slots = read_u32(data + GS_SLOT_COUNT);
+    if (slots > CONTAINER_MAX_INPUTS || slots * VS_SLOT_BYTES > GS_SLOT_COUNT - GS_SLOTS) {
+        *error = "geometry shader with an unreadable parameter table";
+        return false;
+    }
+    for (u32 i = 0; i < slots; i++) {
+        const u8* e = data + GS_SLOTS + i * VS_SLOT_BYTES;
+        if ((e[0] != SLOT_KIND_GENERIC && e[0] != SLOT_KIND_LAYER) || (e[5] & 2) || e[1] >= regs ||
+            e[2] >= 32) {
+            *error = "geometry shader parameter export of a kind not translated";
+            return false;
+        }
+        ContainerSlot& slot = out->slots[out->slot_count++];
+        slot.row = e[1];
+        slot.slot = e[2];
+    }
+    return true;
+}
+
+// The geometry shader's state in the pipeline state validation part (PSVRuntimeInfo): the input primitive
+// (D3D_PRIMITIVE) and output topology (D3D_PRIMITIVE_TOPOLOGY) of its stream; false for others.
+static bool read_geometry_state(const u8* psv, u32 size, ConsoleContainerShader* out) {
+    if (size < 4 || read_u32(psv) < 24 || size < 4 + 24)
+        return false;
+    u32 primitive = read_u32(psv + 4), topology = read_u32(psv + 8);
+    static const u8 k_vertices[8] = {0, 1, 2, 3, 0, 0, 4, 6}; // point, line, triangle; with adjacency
+    out->gs_input_vertices = primitive < 8 ? k_vertices[primitive] : 0;
+    out->gs_output_topology = topology == 1 ? 1 : topology == 3 ? 2 : topology == 5 ? 3 : 0;
+    return out->gs_input_vertices && out->gs_output_topology;
+}
+
 // The compressed shader object inside the DXIL part: "XBCH", version, compressed size, 0,
 // decompressed size, 0, then zlib data.
 static const u8* find_object(const u8* dxil, u32 size, u32* compressed, u32* decompressed) {
@@ -331,6 +410,11 @@ bool console_container_open(const void* bytecode, usize size, ShaderStage stage,
     u64 payload_size = decompressed - OBJECT_PAYLOAD;
     u32 slot = stage_slot(stage);
     u64 record_at = slot ? read_u64(payload + slot) : STAGE_ABSENT;
+    // A vertex shader that feeds a geometry shader runs as the ES.
+    bool es =
+        stage == SHADER_VERTEX && record_at == STAGE_ABSENT && read_u64(payload + ES_SLOT) != STAGE_ABSENT;
+    if (es)
+        record_at = read_u64(payload + ES_SLOT);
     if (!slot || record_at == STAGE_ABSENT || record_at > payload_size || payload_size - record_at < RECORD_SIZE) {
         *error = "no record of the stage in the console shader object";
         console_container_close(out);
@@ -357,17 +441,83 @@ bool console_container_open(const void* bytecode, usize size, ShaderStage stage,
     // Stage data reads stay inside the object: the largest offset read is checked once.
     const u8* data = record + RECORD_SIZE;
     u64 data_size = payload_size - record_at - RECORD_SIZE;
-    const u64 data_needed[] = {VS_OUT_CNTL + 4, PS_PATCHES, MS_INFO + 8, CS_THREADS + 12};
-    u64 needed = stage == SHADER_VERTEX ? data_needed[0]
-                 : stage == SHADER_PIXEL ? data_needed[1]
-                 : stage == SHADER_MESH  ? data_needed[2]
-                                         : data_needed[3];
+    const u64 data_needed[] = {VS_OUT_CNTL + 4, PS_PATCHES,         MS_INFO + 8,
+                               CS_THREADS + 12, ES_ITEM_DWORDS + 4, GS_VERTEX_DWORDS + 4};
+    u64 needed = es                         ? data_needed[4]
+                 : stage == SHADER_VERTEX   ? data_needed[0]
+                 : stage == SHADER_PIXEL    ? data_needed[1]
+                 : stage == SHADER_MESH     ? data_needed[2]
+                 : stage == SHADER_GEOMETRY ? data_needed[5]
+                                            : data_needed[3];
     if (data_size < needed) {
         *error = "console shader object with its stage data cut short";
         console_container_close(out);
         return false;
     }
 
+    if (es) {
+        // User SGPRs and root parameters are placed as in the geometry stage (from the root signature).
+        out->es_item_dwords = (u8)read_u32(data + ES_ITEM_DWORDS);
+        u32 isg_size = 0, osg_size = 0;
+        const u8* isg = container_part((const u8*)bytecode, size, PART_ISG1, &isg_size);
+        const u8* osg = container_part((const u8*)bytecode, size, PART_OSG1, &osg_size);
+        if (!isg || !read_signature(isg, isg_size, out->inputs, &out->input_count) || !osg ||
+            !read_signature(osg, osg_size, out->outputs, &out->output_count)) {
+            *error = "vertex shader container without readable signatures";
+            console_container_close(out);
+            return false;
+        }
+        if (!out->es_item_dwords || read_u32(data + ES_ITEM_DWORDS) > 255) {
+            *error = "vertex shader for a geometry shader with an unknown item size";
+            console_container_close(out);
+            return false;
+        }
+        return true;
+    }
+    if (stage == SHADER_GEOMETRY) {
+        out->vs_out_cntl = read_u32(data + GS_OUT_CNTL);
+        u32 lane_dwords = read_u32(data + GS_LANE_DWORDS), max_vertices = read_u32(data + GS_MAX_VERTICES);
+        u32 vertex_dwords = read_u32(data + GS_VERTEX_DWORDS);
+        // The ring holds each lane's vertices one after the other.
+        if (!vertex_dwords || vertex_dwords > 128 || !max_vertices || max_vertices > 1024 ||
+            lane_dwords != vertex_dwords * max_vertices || lane_dwords > 0xFFFF) {
+            *error = "geometry shader with a ring layout not understood";
+            console_container_close(out);
+            return false;
+        }
+        out->gs_vertex_dwords = (u8)vertex_dwords;
+        out->gs_max_vertices = (u16)max_vertices;
+        out->gs_lane_dwords = (u16)lane_dwords;
+        u32 isg_size = 0, osg_size = 0, psv_size = 0;
+        const u8* isg = container_part((const u8*)bytecode, size, PART_ISG1, &isg_size);
+        const u8* osg = container_part((const u8*)bytecode, size, PART_OSG1, &osg_size);
+        const u8* psv = container_part((const u8*)bytecode, size, PART_PSV0, &psv_size);
+        if (!psv || !read_geometry_state(psv, psv_size, out)) {
+            *error = "geometry shader container without a readable primitive and topology";
+            console_container_close(out);
+            return false;
+        }
+        if (!osg || !read_geometry_outputs(osg, osg_size, data, out, error) ||
+            !read_signature(osg, osg_size, out->outputs, &out->output_count)) {
+            if (!osg)
+                *error = "geometry shader container without an output signature";
+            console_container_close(out);
+            return false;
+        }
+        // The input vertices' items: as wide as the registers of the input signature, system values included.
+        if (!isg || !read_signature(isg, isg_size, out->inputs, &out->input_count)) {
+            *error = "geometry shader container without a readable input signature";
+            console_container_close(out);
+            return false;
+        }
+        u32 item = 0, count = read_u32(isg), at = read_u32(isg + 4); // read_signature checked them
+        for (u32 i = 0; i < count; i++) {
+            u32 reg = read_u32(isg + at + i * SIGNATURE_ELEMENT_SIZE + 20);
+            item = reg < 63 && 4 * (reg + 1) > item ? 4 * (reg + 1) : item;
+        }
+        out->es_item_dwords = (u8)item;
+        return true;
+    }
     if (stage == SHADER_VERTEX || stage == SHADER_MESH) {
         // Vertex shaders: the hardware stage's RSRC2; mesh shaders: the count in the mesh information.
         out->user_sgprs = stage == SHADER_VERTEX ? (u8)((read_u32(data + VS_RSRC2) >> 1) & 31) : data[MS_INFO + 6];
@@ -406,7 +556,7 @@ bool console_container_open(const void* bytecode, usize size, ShaderStage stage,
         return true;
     }
     if (stage != SHADER_PIXEL) {
-        *error = "containers are read for vertex, pixel, mesh and compute shaders only";
+        *error = "containers are read for vertex, pixel, mesh, geometry and compute shaders only";
         console_container_close(out);
         return false;
     }

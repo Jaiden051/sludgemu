@@ -18,6 +18,7 @@
 // --- console additions to Win32 allocation types / protections ---
 #define XMEM_TYPE_2MB_PAGES     0x20000000u // same bit as MEM_LARGE_PAGES on desktop
 #define XMEM_TYPE_PHYSICAL      0x00400000u // same bit as MEM_PHYSICAL on desktop
+#define XMEM_TYPE_64K_PAGES     (XMEM_TYPE_2MB_PAGES | XMEM_TYPE_PHYSICAL) // MEM_64K_PAGES
 #define XMEM_PROT_GRAPHICS_MASK 0x0007F800u // all PAGE_GRAPHICS_* bits (incl. coherent / nocache)
 
 // --- XMemAlloc attribute word ---

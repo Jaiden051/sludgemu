@@ -495,6 +495,8 @@ static const char* stage_name(ShaderStage stage) {
         return "pixel";
     case SHADER_MESH:
         return "mesh";
+    case SHADER_GEOMETRY:
+        return "geometry";
     default:
         return "compute";
     }
@@ -644,7 +646,8 @@ static void release_code(ShaderProgram* p) {
     }
 }
 
-bool shader_program_quad_mask_inputs(const ShaderProgram* p, u8** code_out, u32* size_out, ShaderInfo* info_out) {
+// The code (malloc'ed) and ShaderInfo `p` is translated from, while it has them, else from the code store.
+static bool program_inputs(const ShaderProgram* p, u8** code_out, u32* size_out, ShaderInfo* info_out) {
     *code_out = nullptr;
     *size_out = 0;
     u8* code = nullptr;
@@ -657,8 +660,14 @@ bool shader_program_quad_mask_inputs(const ShaderProgram* p, u8** code_out, u32*
     ReleaseSRWLockShared(&g_code_lock);
     if (!code && !code_store_get(p->key, &code, size_out, info_out))
         return false;
-    info_out->ps_quad_mask = 1;
     *code_out = code;
+    return true;
+}
+
+bool shader_program_quad_mask_inputs(const ShaderProgram* p, u8** code_out, u32* size_out, ShaderInfo* info_out) {
+    if (!program_inputs(p, code_out, size_out, info_out))
+        return false;
+    info_out->ps_quad_mask = 1;
     return true;
 }
 
@@ -674,6 +683,21 @@ ShaderProgram* shader_program_with_quad_mask(ShaderProgram* p) {
     ShaderProgram* other = shader_program_get(code, size, info);
     free(code);
     return other;
+}
+
+ShaderProgram* shader_program_flat(const ShaderProgram* p) {
+    u8* code = nullptr;
+    u32 size = 0;
+    ShaderInfo info; // filled by the helper on success
+    if (!program_inputs(p, &code, &size, &info))
+        return nullptr;
+    ShaderProgram* flat = nullptr;
+    if (!info.cs_flat) {
+        info.cs_flat = 1;
+        flat = shader_program_get(code, size, info);
+    }
+    free(code);
+    return flat;
 }
 
 bool shader_program_compile_hlsl(const ShaderProgram* p, ShaderBinary* out) {
@@ -1824,11 +1848,14 @@ static void note_title_use(ShaderProgram* p) {
 
 // shader_program_get, and for the warm-up's programs (`by_title` false) without noting a use in the code
 // store: an entry only the warm-up reads would never age out.
+static u64 program_key(const void* code, u32 code_size, const ShaderInfo& info) {
+    return hash_bytes(&info, sizeof(info), hash_bytes(code, code_size, 0xcbf29ce484222325ull));
+}
+
 static ShaderProgram* get_program(const void* code, u32 code_size, const ShaderInfo& info, bool by_title) {
     if (!g_ready)
         return nullptr;
-    u64 key = hash_bytes(code, code_size, 0xcbf29ce484222325ull);
-    key = hash_bytes(&info, sizeof(info), key);
+    u64 key = program_key(code, code_size, info);
     u32 slot = (u32)key & (PROGRAM_TABLE_SIZE - 1);
     AcquireSRWLockExclusive(&g_program_lock);
     while (g_programs[slot]) {
@@ -1887,6 +1914,14 @@ static ShaderProgram* get_program(const void* code, u32 code_size, const ShaderI
 }
 
 ShaderProgram* shader_program_get(const void* code, u32 code_size, const ShaderInfo& info) {
+    // Compute programs whose pipeline went past the warm-up helpers' commit cap with their branches on this
+    // driver are built flat, as the warm-up made their pipelines.
+    if (info.stage == SHADER_COMPUTE && !info.cs_flat &&
+        warm_log_is_flat(program_key(code, code_size, info))) {
+        ShaderInfo flat = info;
+        flat.cs_flat = 1;
+        return get_program(code, code_size, flat, true);
+    }
     return get_program(code, code_size, info, true);
 }
 

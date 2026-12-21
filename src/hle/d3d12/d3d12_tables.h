@@ -17,4 +17,5 @@ extern const char* const k_command_signature_entries[8];
 extern const char* const k_dma_command_list_entries[34];
 extern const char* const k_dxgi_device_entries[17];
 extern const char* const k_dxgi_adapter_entries[12];
+extern const char* const k_dxgi_factory_entries[25];
 extern const char* const k_dxgi_output_entries[22];

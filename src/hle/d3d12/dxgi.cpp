@@ -1,5 +1,6 @@
 // Console DXGI objects behind the device: titles ask the device for its IDXGIDevice, and walk from there
-// to the adapter and the display output they pass to SetFrameIntervalX. The console has one of each.
+// to the adapter, its factory and the display output they pass to SetFrameIntervalX. The console has one
+// of each.
 
 #include <dxgi1_2.h>
 
@@ -29,18 +30,23 @@ static const GUID* const k_dxgi_device_iids[] = {&__uuidof(IDXGIObject), &__uuid
                                                  &__uuidof(IDXGIDevice1), &__uuidof(IDXGIDevice2)};
 static const GUID* const k_dxgi_adapter_iids[] = {&__uuidof(IDXGIObject), &__uuidof(IDXGIAdapter),
                                                   &__uuidof(IDXGIAdapter1), &__uuidof(IDXGIAdapter2)};
+static const GUID* const k_dxgi_factory_iids[] = {&__uuidof(IDXGIObject), &__uuidof(IDXGIFactory),
+                                                  &__uuidof(IDXGIFactory1), &__uuidof(IDXGIFactory2)};
 static const GUID* const k_dxgi_output_iids[] = {&__uuidof(IDXGIObject), &__uuidof(IDXGIOutput)};
 
 static const ConsoleClass k_dxgi_device_class = {"IDXGIDevice", k_dxgi_device_iids,
                                                  ARRAY_COUNT(k_dxgi_device_iids), nullptr};
 static const ConsoleClass k_dxgi_adapter_class = {"IDXGIAdapter", k_dxgi_adapter_iids,
                                                   ARRAY_COUNT(k_dxgi_adapter_iids), nullptr};
+static const ConsoleClass k_dxgi_factory_class = {"IDXGIFactory", k_dxgi_factory_iids,
+                                                  ARRAY_COUNT(k_dxgi_factory_iids), nullptr};
 static const ConsoleClass k_dxgi_output_class = {"IDXGIOutput", k_dxgi_output_iids,
                                                  ARRAY_COUNT(k_dxgi_output_iids), nullptr};
 
 // Created once with the device; our own references keep them alive for the lifetime of the process.
 static ConsoleDxgiDevice* g_dxgi_device = nullptr;
 static ConsoleDxgiObject* g_dxgi_adapter = nullptr;
+static ConsoleDxgiObject* g_dxgi_factory = nullptr;
 static ConsoleDxgiObject* g_dxgi_output = nullptr;
 
 HRESULT console_device_query(ConsoleDevice* device, REFIID iid, void** out) {
@@ -57,6 +63,28 @@ static HRESULT WINAPI dxgi_device_query_interface(ConsoleDxgiDevice* self, REFII
 }
 
 static HRESULT WINAPI dxgi_device_get_adapter(ConsoleDxgiDevice*, void** out) {
+    return console_query(g_dxgi_adapter, __uuidof(IDXGIAdapter), out);
+}
+
+static HRESULT WINAPI dxgi_adapter_get_parent(ConsoleDxgiObject*, REFIID iid, void** out) {
+    return console_query(g_dxgi_factory, iid, out);
+}
+
+// As the console's driver: a name and memory sizes, with no vendor or device ids.
+static HRESULT WINAPI dxgi_adapter_get_desc(ConsoleDxgiObject*, DXGI_ADAPTER_DESC* desc) {
+    *desc = {};
+    wcscpy_s(desc->Description, L"Xbox One");
+    desc->DedicatedVideoMemory = GiB(5);
+    desc->DedicatedSystemMemory = GiB(5);
+    return S_OK;
+}
+
+// Serves EnumAdapters and EnumAdapters1: the one adapter answers for both.
+static HRESULT WINAPI dxgi_factory_enum_adapters(ConsoleDxgiObject*, UINT index, void** out) {
+    if (index > 0) {
+        *out = nullptr;
+        return DXGI_ERROR_NOT_FOUND;
+    }
     return console_query(g_dxgi_adapter, __uuidof(IDXGIAdapter), out);
 }
 
@@ -103,7 +131,14 @@ static const ConsoleEntry k_dxgi_device_impl[] = {
 };
 
 static const ConsoleEntry k_dxgi_adapter_impl[] = {
+    CONSOLE_ENTRY(6, dxgi_adapter_get_parent),
     CONSOLE_ENTRY(7, dxgi_adapter_enum_outputs),
+    CONSOLE_ENTRY(8, dxgi_adapter_get_desc),
+};
+
+static const ConsoleEntry k_dxgi_factory_impl[] = {
+    CONSOLE_ENTRY(7, dxgi_factory_enum_adapters),
+    CONSOLE_ENTRY(12, dxgi_factory_enum_adapters),
 };
 
 static const ConsoleEntry k_dxgi_output_impl[] = {
@@ -121,6 +156,10 @@ void console_dxgi_init(ConsoleDevice* device) {
                                 k_dxgi_adapter_impl, ARRAY_COUNT(k_dxgi_adapter_impl));
     g_dxgi_adapter =
         (ConsoleDxgiObject*)console_alloc(sizeof(ConsoleDxgiObject), &k_dxgi_adapter_class, table, nullptr);
+    table = console_build_table("IDXGIFactory", k_dxgi_factory_entries, ARRAY_COUNT(k_dxgi_factory_entries),
+                                k_dxgi_factory_impl, ARRAY_COUNT(k_dxgi_factory_impl));
+    g_dxgi_factory =
+        (ConsoleDxgiObject*)console_alloc(sizeof(ConsoleDxgiObject), &k_dxgi_factory_class, table, nullptr);
     table = console_build_table("IDXGIOutput", k_dxgi_output_entries, ARRAY_COUNT(k_dxgi_output_entries),
                                 k_dxgi_output_impl, ARRAY_COUNT(k_dxgi_output_impl));
     g_dxgi_output =

@@ -58,7 +58,8 @@ void gpu_indirect_check_shutdown();
 // unwritten. So they start disarmed: gpu_indirect_check_arm, called wherever work is skipped, arms them
 // for the rest of the run (what a skipped producer left may be read at any later time). The environment
 // variable SLUDGE_INDIRECT_CHECK=1 arms them from the start. Disarmed, records a translated producer
-// wrote wrongly reach the driver as they are.
+// wrote wrongly reach the driver as they are. Mesh dispatch records are checked armed or not: console
+// hardware takes X alone, so what titles leave in Y and Z must not reach the driver.
 void gpu_indirect_check_arm();
 bool gpu_indirect_check_armed();
 

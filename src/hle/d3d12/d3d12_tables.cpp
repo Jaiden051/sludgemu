@@ -488,6 +488,34 @@ const char* const k_dxgi_adapter_entries[12] = {
     "GetDesc1",       "GetDesc2",
 };
 
+const char* const k_dxgi_factory_entries[25] = {
+    "QueryInterface",
+    "AddRef",
+    "Release",
+    "SetPrivateData",
+    "SetPrivateDataInterface",
+    "GetPrivateData",
+    "GetParent",
+    "EnumAdapters",
+    "MakeWindowAssociation",
+    "GetWindowAssociation",
+    "CreateSwapChain",
+    "CreateSoftwareAdapter",
+    "EnumAdapters1",
+    "IsCurrent",
+    "IsWindowedStereoEnabled",
+    "CreateSwapChainForHwnd",
+    "CreateSwapChainForCoreWindow",
+    "GetSharedResourceAdapterLuid",
+    "RegisterStereoStatusWindow",
+    "RegisterStereoStatusEvent",
+    "UnregisterStereoStatus",
+    "RegisterOcclusionStatusWindow",
+    "RegisterOcclusionStatusEvent",
+    "UnregisterOcclusionStatus",
+    "CreateSwapChainForComposition",
+};
+
 const char* const k_dxgi_output_entries[22] = {
     "QueryInterface",
     "AddRef",

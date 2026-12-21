@@ -182,6 +182,9 @@ enum WarmOutcome : u32 {
     // well make it when it is used, with the root signature its programs need now, so it is only kept out
     // of later warm-ups for this driver/generation, never out of the title.
     WARM_OUTCOME_REFUSED = 3,
+    // The compute program (its key in place of an entry ID) made a helper's compile go past the commit cap
+    // with its branches: it is built flat for this driver/generation (ShaderInfo::cs_flat).
+    WARM_OUTCOME_FLAT = 4,
 };
 
 #define WARM_LOG_HEADER_BYTES 16
@@ -259,7 +262,10 @@ void warm_lists_remove_stale(const wchar_t* folder);
 // Whether `id` was marked WARM_OUTCOME_BAD for the current driver/generation. A refusal is not bad: the
 // title's process makes it (or tries to) as it would without the warm log.
 bool warm_log_is_bad(u64 id);
-// Marks `id` as WARM_OUTCOME_BAD in memory immediately and appends it to `folder`\warmed.log
-// for `fingerprint` (opening the log for append if not already open, without discarding loaded entries).
+// Whether the compute program `key` was recorded WARM_OUTCOME_FLAT for the current driver/generation.
+bool warm_log_is_flat(u64 key);
+// Marks `id` as `outcome` (WARM_OUTCOME_BAD or WARM_OUTCOME_FLAT) in memory immediately and appends it to
+// `folder`\warmed.log for `fingerprint` (opening the log for append if not already open, without
+// discarding loaded entries).
 // Returns true if the record was written to disk.
-bool warm_log_mark_bad(const wchar_t* folder, u64 fingerprint, u64 id);
+bool warm_log_mark(const wchar_t* folder, u64 fingerprint, u64 id, WarmOutcome outcome);
