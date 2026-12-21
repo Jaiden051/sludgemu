@@ -7,6 +7,7 @@
 
 #include "common/log.h"
 #include "core/memory.h"
+#include "gpu/shader_programs.h"
 
 // Translations: title address ranges the GPU reaches through a window, sorted by title address and
 // never overlapping. Dropping one frees nothing: windows live on their own terms (see below).
@@ -568,16 +569,19 @@ struct ChunkWindow {
     // don't see it, so no memory comes to be read through it that wasn't before, until one opens the
     // chunk's window itself.
     bool uploads_only;
+    bool upload_queued;
 };
 
-static ChunkWindow* volatile g_chunk_windows = nullptr;
+static ChunkWindow* g_chunk_windows = nullptr;
 static u32 g_chunk_window_cap = 0;
 static volatile long g_chunk_window_count = 0;
 static SRWLOCK g_chunk_lock = SRWLOCK_INIT;
 
-// Opens the chunk's window if it isn't open yet and `open` is set.
-// Opens the window over `chunk`. Chunk lock held exclusively.
-static void open_chunk_locked(ChunkWindow* w, u32 chunk, void* chunk_view) {
+// Serialize heap creation and its budget checks, not lookups. A window, once published,
+// lives for the process. Never wait for this lock while holding g_chunk_lock.
+static SRWLOCK g_chunk_create_lock = SRWLOCK_INIT;
+
+static ID3D12Resource* create_chunk_buffer(u32 chunk, void* chunk_view) {
     ID3D12Heap* heap = nullptr;
     HRESULT hr = gpu_device()->OpenExistingHeapFromAddress1(chunk_view, MEM_CHUNK_SIZE, IID_PPV_ARGS(&heap));
     if (SUCCEEDED(hr)) {
@@ -585,14 +589,14 @@ static void open_chunk_locked(ChunkWindow* w, u32 chunk, void* chunk_view) {
         gpu_set_name(heap, "window heap over physical memory chunk %u", chunk);
         ID3D12Resource* buf = place_window(heap, 0, MEM_CHUNK_SIZE);
         if (buf) {
-            w->desktop_address = buf->GetGPUVirtualAddress();
             gpu_set_name(buf, "window over physical memory chunk %u", chunk);
-            InterlockedExchangePointer((void* volatile*)&w->buffer, buf);
+            return buf;
         }
     } else if (!heap_open_failed(hr)) {
         gpu_device_lost(hr);
         LOG_E("gpu", "cannot open a GPU heap over physical memory chunk %u (0x%08lx)", chunk, (unsigned long)hr);
     }
+    return nullptr;
 }
 
 // The chunk's entry, with the table made. Chunk lock held exclusively.
@@ -602,18 +606,49 @@ static ChunkWindow* chunk_entry_locked(u32 chunk) {
         u32 cap = mem_physical_chunk_count();
         arr = (ChunkWindow*)calloc(cap, sizeof(ChunkWindow));
         g_chunk_window_cap = cap;
-        InterlockedExchangePointer((void* volatile*)&g_chunk_windows, arr);
+        g_chunk_windows = arr;
     }
     return arr && chunk < g_chunk_window_cap ? &arr[chunk] : nullptr;
+}
+
+// Pages staged before considering a window; leave room for other shared allocations.
+#define UPLOAD_WINDOW_PAGES  1024u
+#define UPLOAD_WINDOW_MARGIN GiB(1)
+
+static bool upload_window_fits() {
+    GpuVideoMemory video;
+    return !InterlockedCompareExchange(&g_open_heap_unsupported, 0, 0) && gpu_video_memory(&video) &&
+           video.shared_usage + MEM_CHUNK_SIZE + UPLOAD_WINDOW_MARGIN <= video.shared_budget;
+}
+
+// Enter and leave with g_chunk_lock exclusive. A translation can beat a queued upload
+// to the same chunk; only the first opener creates a buffer, and translations win.
+static void ensure_chunk_locked(ChunkWindow* w, u32 chunk, void* view, bool upload) {
+    if (w->buffer)
+        return;
+    ReleaseSRWLockExclusive(&g_chunk_lock);
+    AcquireSRWLockExclusive(&g_chunk_create_lock);
+    AcquireSRWLockExclusive(&g_chunk_lock);
+    if (!w->buffer) {
+        ReleaseSRWLockExclusive(&g_chunk_lock);
+        ID3D12Resource* buffer = (!upload || upload_window_fits()) ? create_chunk_buffer(chunk, view) : nullptr;
+        u64 address = buffer ? buffer->GetGPUVirtualAddress() : 0;
+        AcquireSRWLockExclusive(&g_chunk_lock);
+        if (buffer) {
+            w->desktop_address = address;
+            w->uploads_only = true; // only the first translation below counts the promotion
+            w->buffer = buffer;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_chunk_create_lock);
 }
 
 static const ChunkWindow* chunk_window(u32 chunk, void* chunk_view, bool open) {
     AcquireSRWLockExclusive(&g_chunk_lock);
     ChunkWindow* w = chunk_entry_locked(chunk);
     if (w && open && (!w->buffer || w->uploads_only)) {
-        if (!w->buffer)
-            open_chunk_locked(w, chunk, chunk_view);
-        if (w->buffer) {
+        ensure_chunk_locked(w, chunk, chunk_view, false);
+        if (w->buffer && w->uploads_only) {
             w->uploads_only = false;
             InterlockedIncrement(&g_chunk_window_count);
         }
@@ -1256,10 +1291,9 @@ bool gpu_window_open_frame(void* host, GpuAddress* out) {
     u64 chunk_offset = 0;
     if (!mem_linear_location(host, &chunk, &chunk_offset))
         return false;
-    // Read-only lookup under the shared chunk lock: no array allocation, no OpenExistingHeap, no window
-    // list entry, no VA publication (chunk_window(..., true) is the only opener).
+    // Only fully published windows, including upload-only ones, can supply a copy.
     AcquireSRWLockShared(&g_chunk_lock);
-    ChunkWindow* arr = *(ChunkWindow* const volatile*)&g_chunk_windows;
+    ChunkWindow* arr = g_chunk_windows;
     const ChunkWindow* cw = arr && chunk < g_chunk_window_cap ? &arr[chunk] : nullptr;
     bool open = false;
     if (cw && cw->buffer) {
@@ -1275,16 +1309,25 @@ bool gpu_window_open_frame(void* host, GpuAddress* out) {
 }
 
 bool gpu_window_chunk_open(u32 chunk) {
-    ChunkWindow* arr = *(ChunkWindow* const volatile*)&g_chunk_windows;
-    if (!arr || chunk >= g_chunk_window_cap)
-        return false;
-    return *(ID3D12Resource* const volatile*)&arr[chunk].buffer != nullptr && !arr[chunk].uploads_only;
+    AcquireSRWLockShared(&g_chunk_lock);
+    ChunkWindow* arr = g_chunk_windows;
+    bool open = arr && chunk < g_chunk_window_cap && arr[chunk].buffer && !arr[chunk].uploads_only;
+    ReleaseSRWLockShared(&g_chunk_lock);
+    return open;
 }
 
-// Pages staged from a chunk without a window before its window is asked for, and the shared memory that
-// has to stay free under the budget once it is open (an opened heap counts as shared video memory).
-#define UPLOAD_WINDOW_PAGES  1024u
-#define UPLOAD_WINDOW_MARGIN GiB(1)
+// Only the permanent linear view crosses threads, never a title mapping or a page-table unit.
+static void open_upload_window(void* view) {
+    u32 chunk;
+    u64 offset;
+    if (!mem_linear_location(view, &chunk, &offset))
+        return;
+    AcquireSRWLockExclusive(&g_chunk_lock);
+    ChunkWindow* w = &g_chunk_windows[chunk];
+    ensure_chunk_locked(w, chunk, view, true);
+    w->upload_queued = false;
+    ReleaseSRWLockExclusive(&g_chunk_lock);
+}
 
 bool gpu_window_upload_frame(void* host, GpuAddress* out) {
     if (gpu_window_open_frame(host, out))
@@ -1298,17 +1341,14 @@ bool gpu_window_upload_frame(void* host, GpuAddress* out) {
     if (chunk >= ARRAY_COUNT(s_staged) || ++s_staged[chunk] < UPLOAD_WINDOW_PAGES)
         return false;
     s_staged[chunk] = 0;
-    GpuVideoMemory video;
-    if (!gpu_video_memory(&video) || video.shared_usage + MEM_CHUNK_SIZE + UPLOAD_WINDOW_MARGIN > video.shared_budget)
-        return false;
+    // Keep staging until publication. Neither this flush nor later lookups wait for an
+    // optional heap open; a full or inactive worker queue leaves staging in effect too.
     AcquireSRWLockExclusive(&g_chunk_lock);
     ChunkWindow* w = chunk_entry_locked(chunk);
-    if (w && !w->buffer) {
-        open_chunk_locked(w, chunk, (u8*)host - chunk_offset);
-        w->uploads_only = w->buffer != nullptr;
-    }
+    if (w && !w->buffer && !w->upload_queued)
+        w->upload_queued = gpu_job_queue_background(open_upload_window, (u8*)host - chunk_offset);
     ReleaseSRWLockExclusive(&g_chunk_lock);
-    return gpu_window_open_frame(host, out);
+    return false;
 }
 
 u32 gpu_window_chunk_count() {
