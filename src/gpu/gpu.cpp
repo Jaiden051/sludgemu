@@ -8,6 +8,7 @@
 #include "common/log.h"
 #include "common/profile.h"
 #include "core/title.h"
+#include "gpu/driver_cache_pages.h"
 #include "gpu/presenter.h"
 #include "gpu/shader_cache.h"
 #include "gpu/pipeline_store.h"
@@ -715,6 +716,9 @@ static BOOL CALLBACK create_device(PINIT_ONCE, void*, void**) {
         LOG_E("gpu", "no suitable D3D12 adapter found");
         return TRUE;
     }
+    DXGI_ADAPTER_DESC adapter_desc;
+    if (SUCCEEDED(g_adapter->GetDesc(&adapter_desc)) && adapter_desc.VendorId == 0x10DE) // NVIDIA
+        driver_cache_pages_start();
     if (g_options.device_only) {
         // Drivers may keep a file of their disk cache per process using it at once, and one was seen to
         // write nothing for a device that had to create its file while another process had the cache open:

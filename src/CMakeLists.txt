@@ -244,6 +244,7 @@ set(SLUDGE_RUNTIME_SOURCES
     gpu/page_write.cpp
     gpu/compiler_prime.h
     gpu/compiler_prime.cpp
+    gpu/driver_cache_pages.cpp
     gpu/shader_programs.h
     gpu/shader_build.h
     gpu/shader_build.cpp
