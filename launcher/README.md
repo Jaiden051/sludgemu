@@ -12,11 +12,10 @@ native runtime: it starts `sludgemu.exe` as a child process.
 
 ## Achievements
 
-Open **Settings → Xbox achievements**, paste your OpenXBL API key and click
-**Save key**. The optional XUID enables player lookup when the title response
-is incomplete. The key is stored in Windows Credential Manager, not in the
-profile or launch preview. **Remove key** deletes the saved credential;
-separately configured environment variables still apply.
+Connect your Xbox profile under **Accounts**. The launcher then fetches each
+game's achievement names, Gamerscore, rarity and images from Xbox Live with
+that sign-in. The Xbox Live token is passed only to the emulator, never to the
+profile or launch preview.
 
 Select a game and click **Achievements** beside Play to see local unlocks
 and Gamerscore, even when the game isn't running. The launcher and overlay
@@ -104,8 +103,8 @@ separate request. Graph consent does not grant Xbox service access.
   preview like the other environment overrides.
 - Shader cache/backend and DXIL validation map to the existing
   `SLUDGE_SHADER_CACHE`, `SLUDGE_SHADER_BACKEND` and `SLUDGE_DXIL_VALIDATE`
-  variables. Saved OpenXBL settings are supplied privately to the emulator
-  and never appear in the launch preview.
+  variables. The Xbox Live token for achievement lookups is supplied
+  privately to the emulator and never appears in the launch preview.
 - Diagnostics tab: whether `sludgemu.exe` sits beside the launcher,
   `sludgemu.log` size and tail, crash dump presence. Manual refresh only;
   no polling anywhere in the UI.

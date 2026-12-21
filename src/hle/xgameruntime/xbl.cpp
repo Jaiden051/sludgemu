@@ -1,8 +1,8 @@
-#include "hle/xgameruntime/openxbl.h"
+#include "hle/xgameruntime/xbl.h"
 
 #include <charconv>
 #include <nlohmann/json.hpp>
-#include <unordered_map>
+#include <unordered_set>
 
 namespace {
 using Json = nlohmann::json;
@@ -56,8 +56,8 @@ bool matches_title(const Json& row, u32 title_id) {
 }
 } // namespace
 
-bool openxbl_icon_url(const std::string& url) {
-    if (!url.starts_with(openxbl_icon_origin) || url.size() > 4096)
+bool xbl_icon_url(const std::string& url) {
+    if (!url.starts_with(xbl_icon_origin) || url.size() > 4096)
         return false;
     for (unsigned char c : url)
         if (c <= ' ' || c >= 127 || c == '\\' || c == '#')
@@ -65,7 +65,7 @@ bool openxbl_icon_url(const std::string& url) {
     return true;
 }
 
-std::wstring openxbl_icon_path(const wchar_t* dir, const std::string& url) {
+std::wstring xbl_icon_path(const wchar_t* dir, const std::string& url) {
     // Stable FNV-1a cache key. Changed artwork URLs cannot reuse an old thumbnail.
     u64 hash = 0xcbf29ce484222325ull;
     for (unsigned char c : url)
@@ -75,13 +75,11 @@ std::wstring openxbl_icon_path(const wchar_t* dir, const std::string& url) {
     return std::wstring(dir) + file;
 }
 
-bool openxbl_page(Json& response, Json& rows, std::string& next) {
-    // OpenXBL wraps the Xbox response in content. Both the rows and pagingInfo live there.
-    Json& data = response.contains("content") ? response["content"] : response;
-    if (!data.is_object() || !data["achievements"].is_array() || data["achievements"].empty())
+bool xbl_page(Json& response, Json& rows, std::string& next) {
+    if (!response.is_object() || !response["achievements"].is_array() || response["achievements"].empty())
         return false;
-    auto& page = data["achievements"];
-    auto& paging = data["pagingInfo"];
+    auto& page = response["achievements"];
+    auto& paging = response["pagingInfo"];
     next.clear();
     if (!paging.is_null()) {
         if (!paging.is_object())
@@ -101,16 +99,10 @@ bool openxbl_page(Json& response, Json& rows, std::string& next) {
     return true;
 }
 
-bool openxbl_catalog(u32 title_id, const Json& definitions, const Json& title_metadata, Json& catalog) {
-    if (!title_id || !definitions.is_array() || definitions.empty() || !title_metadata.is_array())
+bool xbl_catalog(u32 title_id, const Json& definitions, Json& catalog) {
+    if (!title_id || !definitions.is_array() || definitions.empty())
         return false;
-    // Optional player endpoint supplies localized definitions where the title endpoint only has rarity.
-    std::unordered_map<std::string, const Json*> by_id;
-    for (const auto& row : title_metadata) {
-        if (!row.contains("id") || !identifier(row["id"]) || !matches_title(row, title_id) ||
-            !by_id.emplace(row["id"].get<std::string>(), &row).second)
-            return false;
-    }
+    std::unordered_set<std::string> ids;
     Json entries = Json::array();
     std::string service;
     for (const auto& row : definitions) {
@@ -121,40 +113,33 @@ bool openxbl_catalog(u32 title_id, const Json& definitions, const Json& title_me
             !row.contains("isSecret") || !row["isSecret"].is_boolean())
             return false;
         auto id = row["id"].get<std::string>();
-        auto [it, inserted] = by_id.try_emplace(id, &row);
-        if (!it->second || (!title_metadata.empty() && inserted))
+        if (!ids.insert(id).second) // Reject duplicate IDs, including across page boundaries.
             return false;
-        const Json& meta = *it->second;
-        it->second = nullptr; // Reject duplicate IDs, including across page boundaries.
         if (service.empty())
             service = row["serviceConfigId"].get<std::string>();
-        if (row["serviceConfigId"] != service || (meta.contains("serviceConfigId") && meta["serviceConfigId"] != service))
+        if (row["serviceConfigId"] != service)
             return false;
         u32 value = 0;
         if (!score(row, value))
             return false;
         Json entry = {{"id", id}, {"name", row["name"]}, {"description", row["description"]},
                       {"secret", row["isSecret"]}, {"score", value}};
-        for (auto* source : {&row, &meta}) {
-            if (!source->contains("mediaAssets") || !(*source)["mediaAssets"].is_array())
-                continue;
-            for (const auto& asset : (*source)["mediaAssets"]) {
+        if (row.contains("mediaAssets") && row["mediaAssets"].is_array()) {
+            for (const auto& asset : row["mediaAssets"]) {
                 if (asset.contains("type") && asset["type"] == "Icon" && asset.contains("url") &&
-                    asset["url"].is_string() && openxbl_icon_url(asset["url"].get_ref<const std::string&>())) {
+                    asset["url"].is_string() && xbl_icon_url(asset["url"].get_ref<const std::string&>())) {
                     entry["iconUrl"] = asset["url"];
                     break;
                 }
             }
-            if (entry.contains("iconUrl") || &row == &meta)
-                break;
         }
         if (row.contains("lockedDescription") && !row["lockedDescription"].is_null()) {
             if (!text(row["lockedDescription"], 8192))
                 return false;
             entry["lockedDescription"] = row["lockedDescription"];
         }
-        if (meta.contains("rarity") && !meta["rarity"].is_null()) {
-            auto& rarity = meta["rarity"];
+        if (row.contains("rarity") && !row["rarity"].is_null()) {
+            auto& rarity = row["rarity"];
             if (!rarity.is_object())
                 return false;
             if (rarity.contains("currentCategory"))
@@ -168,8 +153,6 @@ bool openxbl_catalog(u32 title_id, const Json& definitions, const Json& title_me
         }
         entries.push_back(std::move(entry));
     }
-    if (entries.size() != by_id.size())
-        return false;
     // SCIDs are GUIDs; the local service uses the lowercase form in routes and progress files.
     for (char& c : service)
         if (c >= 'A' && c <= 'F')

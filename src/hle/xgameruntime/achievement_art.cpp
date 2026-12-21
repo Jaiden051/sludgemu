@@ -1,5 +1,5 @@
 // Achievement artwork for the overlay's icon atlas and the launcher's thumbnails. The files are
-// the ones openxbl_http.cpp cached, so decoding is local: no network and no title involvement.
+// the ones xbl_http.cpp cached, so decoding is local: no network and no title involvement.
 
 #include "hle/xgameruntime/achievement_art.h"
 
@@ -10,7 +10,7 @@
 #include <wincodec.h>
 #include <vector>
 
-#include "hle/xgameruntime/openxbl.h"
+#include "hle/xgameruntime/xbl.h"
 
 namespace {
 // A corrupt header must not make WIC allocate an arbitrary bitmap. Icons are far smaller.
@@ -73,7 +73,7 @@ bool achievement_pixels(const wchar_t* path, u8* rgba, u32 width, u32 height, u3
     if (!file)
         return false;
     auto size = _filelengthi64(_fileno(file));
-    bool read = size >= 8 && (u64)size <= openxbl_icon_limit;
+    bool read = size >= 8 && (u64)size <= xbl_icon_limit;
     if (read) {
         bytes.resize((usize)size);
         read = fread(bytes.data(), 1, bytes.size(), file) == bytes.size();

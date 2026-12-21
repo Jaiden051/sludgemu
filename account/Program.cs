@@ -111,7 +111,7 @@ internal static class Broker
         return new(id, tag ?? throw new AccountError("Xbox gamertag unavailable."), picture, modern, suffix, unique);
     }
 
-    static async Task<XboxProfile> XboxMe(JsonElement token)
+    static async Task<(XboxProfile, string)> XboxMe(JsonElement token)
     {
         var user = await XboxRequest("https://user.auth.xboxlive.com/user/authenticate", new {
             RelyingParty = "http://auth.xboxlive.com", TokenType = "JWT",
@@ -125,10 +125,11 @@ internal static class Broker
         using var request = new HttpRequestMessage(HttpMethod.Get,
             "https://profile.xboxlive.com/users/me/profile/settings?settings=Gamertag,GameDisplayPicRaw,ModernGamertag,ModernGamertagSuffix,UniqueModernGamertag");
         request.Headers.Add("x-xbl-contract-version", "2");
-        request.Headers.Add("Authorization", "XBL3.0 x=" + hash + ";" + service.Required("Token"));
+        string authorization = "XBL3.0 x=" + hash + ";" + service.Required("Token");
+        request.Headers.Add("Authorization", authorization);
         using var response = await OAuth.Http.SendAsync(request);
         if (!response.IsSuccessStatusCode) throw new AccountError($"Xbox profile: HTTP {(int)response.StatusCode}.");
-        return ParseProfile(await response.Content.ReadFromJsonAsync<JsonElement>());
+        return (ParseProfile(await response.Content.ReadFromJsonAsync<JsonElement>()), authorization);
     }
 
     // Hand the webview only a bounded inline image, never a remote URL, token or clickable scheme.
@@ -236,7 +237,7 @@ internal static class Broker
                 var check = await Me(await OAuth.Refresh(refresh, OAuth.Microsoft));
                 if (check.Id != profile.Id) throw new AccountError("Different account selected. Choose the same Microsoft account for Xbox.");
             }
-            var identity = await XboxMe(xbox);
+            var (identity, authorization) = await XboxMe(xbox);
             Cancel.Token.ThrowIfCancellationRequested();
             if (refresh != session.XboxRefresh) {
                 var linked = session with { XboxRefresh = refresh,
@@ -247,11 +248,12 @@ internal static class Broker
             }
             Selected = session;
             Xbox = identity;
+            Authorization = authorization;
             if (identity.Picture != null) Pictures = await Gamerpic(identity.Picture);
         } catch (AccountError ex) { Error = "Xbox: " + ex.Message; }
     }
 
-    static string Name = "", Error = "";
+    static string Name = "", Error = "", Authorization = "";
     static XboxProfile? Xbox;
     static string Field(string value) => new(value.Take(160).Select(c => char.IsControl(c) ? ' ' : c).ToArray());
 
@@ -284,12 +286,14 @@ internal static class Broker
           catch (Exception ex) when (ex is JsonException or InvalidOperationException or KeyNotFoundException or IndexOutOfRangeException or FormatException or ArgumentException) {
               Error = "Unexpected account service response.";
           }
-        // Bounded UTF-8 fields on a private pipe. No token, response body, address or exception details.
+        // Bounded UTF-8 fields on a private pipe. No response body, address or exception details. The
+        // launcher passes the Xbox Live authorization only to the runtime for achievement lookups.
         Console.OutputEncoding = new UTF8Encoding(false);
         Console.Write(JsonSerializer.Serialize(new {
             name = Field(Name), tag = Field(Xbox?.Tag ?? ""), xuid = Xbox?.Xuid.ToString() ?? "",
             picture = Pictures == null ? "" : "data:image/png;base64," + Convert.ToBase64String(Pictures[0]),
             snapshot = Selected == null ? "" : Convert.ToBase64String(Snapshot(Selected, Xbox, Pictures)),
+            authorization = Xbox == null ? "" : Authorization,
             error = Field(Error)
         }));
         return Error.Length == 0 ? 0 : 1;

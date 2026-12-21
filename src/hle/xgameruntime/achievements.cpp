@@ -10,7 +10,7 @@
 #include <mutex>
 #include <nlohmann/json.hpp>
 
-#include "hle/xgameruntime/openxbl.h"
+#include "hle/xgameruntime/xbl.h"
 #include "hle/xgameruntime/user.h"
 
 namespace {
@@ -147,7 +147,7 @@ bool achievements_init(const wchar_t* dir, u32 title_id) {
     if (defs.empty() && GetFileAttributesW((std::wstring(dir) + L"definitions.json").c_str()) == INVALID_FILE_ATTRIBUTES) {
         catalog_source = nullptr;
         Json cache = Json::object();
-        if (load(std::wstring(dir) + openxbl_cache_name, cache) && cache["titleId"] == title_id &&
+        if (load(std::wstring(dir) + xbl_cache_name, cache) && cache["titleId"] == title_id &&
             cache["serviceConfigId"].is_string() && (!state.contains("serviceConfigId") ||
             cache["serviceConfigId"] == state["serviceConfigId"])) {
             defs = std::move(cache);
@@ -189,8 +189,8 @@ bool achievements_init(const wchar_t* dir, u32 title_id) {
         a.locked_description = d.value("lockedDescription", "");
         if (d.contains("iconUrl") && d["iconUrl"].is_string()) {
             const auto& url = d["iconUrl"].get_ref<const std::string&>();
-            if (openxbl_icon_url(url))
-                a.icon_path = openxbl_icon_path(dir, url);
+            if (xbl_icon_url(url))
+                a.icon_path = xbl_icon_path(dir, url);
         }
         if (!d.contains("tier")) {
             a.medal = a.score >= 100 ? Medal::Platinum : a.score >= 50 ? Medal::Gold :
@@ -237,7 +237,7 @@ static std::string launcher_icon(const std::wstring& file, usize& remaining) {
     if (!f)
         return {};
     auto size = _filelengthi64(_fileno(f));
-    if (size < 8 || (usize)size > openxbl_icon_limit || (usize)size > remaining) {
+    if (size < 8 || (usize)size > xbl_icon_limit || (usize)size > remaining) {
         fclose(f);
         return {};
     }
