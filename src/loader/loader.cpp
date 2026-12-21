@@ -6,6 +6,7 @@
 #include "common/log.h"
 #include "common/str.h"
 #include "common/thread_slot.h"
+#include "core/vfs.h"
 #include "hle/hle.h"
 #include "loader/crash.h"
 #include "loader/stubs.h"
@@ -80,17 +81,35 @@ void Loader::set_command_line(const wchar_t* args) {
     LOG_I("loader", "title command line: %s", m_cmdline_a);
 }
 
-bool Loader::title_local_path(const char* dll_name, wchar_t* out, usize cap) const {
-    wchar_t wname[MAX_PATH];
-    str_to_wide(wname, MAX_PATH, dll_name);
-    // A name with a directory is a path the title built itself, e.g. to a DLL in a package subfolder.
-    if (path_file_name(dll_name) != dll_name)
-        str_copy_w(out, cap, wname);
-    else
-        _snwprintf(out, cap, L"%s\\%s", m_title_dir, wname);
-    out[cap - 1] = 0;
-    DWORD attr = GetFileAttributesW(out);
+static bool is_file(const wchar_t* path) {
+    DWORD attr = GetFileAttributesW(path);
     return attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+// The host path of a DLL in the title's package. A name with a directory is a path the title built itself,
+// e.g. to a DLL in a package subfolder: relative to the package, or on one of the console's drives. A path
+// that leads out of the package (a system DLL named in full), or to no file, counts as the name alone.
+bool Loader::title_local_path(const char* dll_name, wchar_t* out, usize cap) const {
+    const char* name = path_file_name(dll_name);
+    wchar_t wname[MAX_PATH];
+    if (name != dll_name) {
+        wchar_t path[MAX_PATH], full[MAX_PATH];
+        str_to_wide(wname, MAX_PATH, dll_name);
+        bool rooted = wname[0] == L'\\' || wname[0] == L'/' || wname[1] == L':';
+        bool fits = rooted ? vfs_translate(wname, path, MAX_PATH)
+                           : _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\%s", m_title_dir, wname) >= 0;
+        DWORD length = fits ? GetFullPathNameW(path, MAX_PATH, full, nullptr) : 0;
+        usize dir = wcslen(m_title_dir);
+        if (length && length < MAX_PATH && length < cap && !_wcsnicmp(full, m_title_dir, dir) &&
+            full[dir] == L'\\' && is_file(full)) {
+            str_copy_w(out, cap, full);
+            return true;
+        }
+    }
+    str_to_wide(wname, MAX_PATH, name);
+    _snwprintf(out, cap, L"%s\\%s", m_title_dir, wname);
+    out[cap - 1] = 0;
+    return is_file(out);
 }
 
 PeImage* Loader::find_by_name(const char* dll_name) {
