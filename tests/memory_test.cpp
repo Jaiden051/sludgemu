@@ -4222,12 +4222,15 @@ static void test_served_stores() {
         code.copy32(a + 0x5040, from);
         code.copy16(a + 0x5060, from + 16);
         CHECK(!memcmp(a + 0x5040, from, 32) && !memcmp(a + 0x5060, from + 16, 16));
+        SetLastError(1234); // stays the code's own
+        code.or8(a + 0x5010);
+        CHECK(GetLastError() == 1234);
         // One report for the page however many stores reached it, until the client takes its reports.
-        CHECK(mem_stores_served() == served + 11 && g_served_reports == 1 && g_served_ended == 0);
+        CHECK(mem_stores_served() == served + 12 && g_served_reports == 1 && g_served_ended == 0);
         mem_served_reports_taken();
         code.or8(a + 0x5010);
         code.or8(a + 0x5010);
-        CHECK(mem_stores_served() == served + 13 && g_served_reports == 2 && g_served_ended == 0);
+        CHECK(mem_stores_served() == served + 14 && g_served_reports == 2 && g_served_ended == 0);
         CHECK(!page_writable(a + 0x5000) && mem_write_watch_armed(a, PAGE, client));
 
         // A store at a page's last bytes that would cross into the next goes to its own address.
