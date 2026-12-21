@@ -2172,7 +2172,7 @@ static void drop_tile_entries(u32 tile) {
 struct PtWatchEvent {
     u64 base;
     u64 size;
-    bool served; // a store let through under a watch that stays armed (MEM_STORE_SERVED)
+    u16 served; // dirty 4 KiB parts under still-armed watches; zero for an ended watch
 };
 
 static struct {
@@ -2212,7 +2212,7 @@ static void list_unit(Unit* u, u64 key);
 // What a watch event says of the units it names. Page tables lock held.
 static void apply_watch_event(const PtWatchEvent& e, SectionUnits** last_sec) {
     // A report covers whole watches of a unit's layout (see Watch layouts): a sub-page, a run of them or
-    // the whole page. A served store's covers the sub-page stored to.
+    // the whole page. Served stores name one unit with an exact mask, possibly discontiguous.
     for (u64 va = ALIGN_DOWN(e.base, MEM_PAGE_SIZE); va < e.base + e.size; va += MEM_PAGE_SIZE) {
         u64 key = pt_watch_map_get(&g_pt.watched, va);
         if (!key)
@@ -2226,12 +2226,14 @@ static void apply_watch_event(const PtWatchEvent& e, SectionUnits** last_sec) {
         // The sub-pages of the watch that ended go up (see Watch layouts). The unit stays noted at its
         // address with none of its watches armed: a report of one that ended before its layout changed
         // may still come, and must find it. A served store's sub-page goes up too, its watch still armed.
-        u16 written = (u16)(subpage_mask_4k(va, e.base, e.size) & u->watch_4k);
+        u16 parts = e.served ? e.served : subpage_mask_4k(va, e.base, e.size);
+        u16 written = (u16)(parts & u->watch_4k);
         if (!e.served)
             u->armed_4k &= (u16)~written;
         u->dirty_4k |= written;
         list_unit(u, key);
-        g_pt.counters.watch_faults++;
+        if (!e.served)
+            g_pt.counters.watch_faults++;
     }
 }
 
@@ -2365,7 +2367,24 @@ static void on_written(u64 base, u64 size, MemWriteKind kind) {
     if (!g_pt.live)
         return;
     if (kind == MEM_WATCH_ENDED || kind == MEM_STORE_SERVED) {
+        // Each served report names one host page. Fold adjacent reports only within the locked
+        // inbox: never across an ended watch or the swap that starts a new reporting epoch.
+        u16 served = 0;
+        if (kind == MEM_STORE_SERVED) {
+            u64 page = ALIGN_DOWN(base, MEM_PAGE_SIZE);
+            served = subpage_mask_4k(page, base, size);
+            base = page;
+            size = MEM_PAGE_SIZE;
+        }
         AcquireSRWLockExclusive(&g_pt_watch_inbox.lock);
+        if (served && g_pt_watch_inbox.count) {
+            PtWatchEvent& last = g_pt_watch_inbox.items[g_pt_watch_inbox.count - 1];
+            if (last.served && last.base == base) {
+                last.served |= served;
+                ReleaseSRWLockExclusive(&g_pt_watch_inbox.lock);
+                return;
+            }
+        }
         if (g_pt_watch_inbox.count == g_pt_watch_inbox.capacity) {
             u32 cap = g_pt_watch_inbox.capacity ? g_pt_watch_inbox.capacity * 2 : 256;
             PtWatchEvent* grown =
@@ -2375,7 +2394,7 @@ static void on_written(u64 base, u64 size, MemWriteKind kind) {
             g_pt_watch_inbox.items = grown;
             g_pt_watch_inbox.capacity = cap;
         }
-        g_pt_watch_inbox.items[g_pt_watch_inbox.count++] = {base, size, kind == MEM_STORE_SERVED};
+        g_pt_watch_inbox.items[g_pt_watch_inbox.count++] = {base, size, served};
         InterlockedExchange(&g_pt_watch_inbox.pending, 1);
         ReleaseSRWLockExclusive(&g_pt_watch_inbox.lock);
         return;
