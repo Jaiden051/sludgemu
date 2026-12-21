@@ -2,7 +2,9 @@
 // core/vfs.h). Opens are logged at debug level and failures at info, so missing files show up.
 
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "common/log.h"
 #include "common/str.h"
@@ -81,6 +83,64 @@ static HANDLE WINAPI hk_FindFirstFileW(LPCWSTR pattern, LPWIN32_FIND_DATAW data)
     HANDLE h = FindFirstFileW(p, data);
     log_access("FindFirstFileW", p, h != INVALID_HANDLE_VALUE);
     return h;
+}
+
+static HANDLE WINAPI hk_FindFirstFileExW(LPCWSTR pattern, FINDEX_INFO_LEVELS level, LPVOID data,
+                                         FINDEX_SEARCH_OPS op, LPVOID filter, DWORD flags) {
+    wchar_t buf[PATH_CAP];
+    const wchar_t* p = host_path(pattern, buf);
+    HANDLE h = FindFirstFileExW(p, level, data, op, filter, flags);
+    log_access("FindFirstFileExW", p, h != INVALID_HANDLE_VALUE);
+    return h;
+}
+
+static BOOL WINAPI hk_GetDiskFreeSpaceExW(LPCWSTR path, PULARGE_INTEGER available, PULARGE_INTEGER total,
+                                          PULARGE_INTEGER free_bytes) {
+    wchar_t buf[PATH_CAP];
+    const wchar_t* p = host_path(path, buf);
+    BOOL ok = GetDiskFreeSpaceExW(p, available, total, free_bytes);
+    log_access("GetDiskFreeSpaceExW", p, ok != FALSE);
+    return ok;
+}
+
+// The title's C runtime is the host's ucrtbase.dll, while sludgemu links its own: files are opened
+// through the title's, so the FILE handed back is one its other stdio functions know.
+static void* ucrt_fn(const char* name) {
+    HMODULE ucrt = GetModuleHandleW(L"ucrtbase.dll");
+    return ucrt ? (void*)GetProcAddress(ucrt, name) : nullptr;
+}
+
+static FILE* __cdecl hk_wfsopen(const wchar_t* path, const wchar_t* mode, int share) {
+    typedef FILE*(__cdecl * Fn)(const wchar_t*, const wchar_t*, int);
+    wchar_t buf[PATH_CAP];
+    const wchar_t* p = host_path(path, buf);
+    FILE* f = ((Fn)ucrt_fn("_wfsopen"))(p, mode, share);
+    log_access("_wfsopen", p, f != nullptr);
+    return f;
+}
+
+static FILE* __cdecl hk_wfopen(const wchar_t* path, const wchar_t* mode) {
+    typedef FILE*(__cdecl * Fn)(const wchar_t*, const wchar_t*);
+    wchar_t buf[PATH_CAP];
+    const wchar_t* p = host_path(path, buf);
+    FILE* f = ((Fn)ucrt_fn("_wfopen"))(p, mode);
+    log_access("_wfopen", p, f != nullptr);
+    return f;
+}
+
+static errno_t __cdecl hk_wfopen_s(FILE** file, const wchar_t* path, const wchar_t* mode) {
+    typedef errno_t(__cdecl * Fn)(FILE**, const wchar_t*, const wchar_t*);
+    wchar_t buf[PATH_CAP];
+    const wchar_t* p = host_path(path, buf);
+    errno_t e = ((Fn)ucrt_fn("_wfopen_s"))(file, p, mode);
+    log_access("_wfopen_s", p, e == 0);
+    return e;
+}
+
+static int __cdecl hk_wstat64(const wchar_t* path, struct _stat64* st) {
+    typedef int(__cdecl * Fn)(const wchar_t*, struct _stat64*);
+    wchar_t buf[PATH_CAP];
+    return ((Fn)ucrt_fn("_wstat64"))(host_path(path, buf), st);
 }
 
 static BOOL WINAPI hk_CreateDirectoryW(LPCWSTR path, LPSECURITY_ATTRIBUTES sa) {
@@ -261,6 +321,12 @@ const HleExport g_file_overrides[] = {
     HLE_EXPORT_AS(hk_GetFileAttributesA, "GetFileAttributesA"),
     HLE_EXPORT_AS(hk_GetFileAttributesExW, "GetFileAttributesExW"),
     HLE_EXPORT_AS(hk_FindFirstFileW, "FindFirstFileW"),
+    HLE_EXPORT_AS(hk_FindFirstFileExW, "FindFirstFileExW"),
+    HLE_EXPORT_AS(hk_GetDiskFreeSpaceExW, "GetDiskFreeSpaceExW"),
+    HLE_EXPORT_AS(hk_wfsopen, "_wfsopen"),
+    HLE_EXPORT_AS(hk_wfopen, "_wfopen"),
+    HLE_EXPORT_AS(hk_wfopen_s, "_wfopen_s"),
+    HLE_EXPORT_AS(hk_wstat64, "_wstat64"),
     HLE_EXPORT_AS(hk_CreateDirectoryW, "CreateDirectoryW"),
     HLE_EXPORT_AS(hk_RemoveDirectoryW, "RemoveDirectoryW"),
     HLE_EXPORT_AS(hk_DeleteFileW, "DeleteFileW"),

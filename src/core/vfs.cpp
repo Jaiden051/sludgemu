@@ -8,12 +8,32 @@ static bool is_separator(wchar_t c) {
     return c == L'\\' || c == L'/';
 }
 
-static bool is_package_path(const wchar_t* path) {
-    return (path[0] == L'G' || path[0] == L'g') && path[1] == L':' && (path[2] == 0 || is_separator(path[2]));
+static wchar_t g_temp_dir[MAX_PATH];
+static INIT_ONCE g_temp_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK init_temp_dir(INIT_ONCE*, void*, void**) {
+    if (!title_data_dir(L"temp", g_temp_dir, MAX_PATH))
+        g_temp_dir[0] = 0;
+    return TRUE;
+}
+
+// The host folder behind the console drive `path` starts with, or null where it names none.
+static const wchar_t* drive_root(const wchar_t* path) {
+    if (!path[0] || path[1] != L':' || (path[2] && !is_separator(path[2])))
+        return nullptr;
+    switch (path[0] | 0x20) {
+    case L'g':
+        return g_title.dir;
+    case L't':
+        InitOnceExecuteOnce(&g_temp_once, init_temp_dir, nullptr, nullptr);
+        return g_temp_dir[0] ? g_temp_dir : nullptr;
+    }
+    return nullptr;
 }
 
 bool vfs_translate(const wchar_t* path, wchar_t* out, usize cap) {
-    if (!is_package_path(path)) {
+    const wchar_t* root = drive_root(path);
+    if (!root) {
         usize len = wcslen(path);
         if (len + 1 > cap)
             return false;
@@ -21,10 +41,10 @@ bool vfs_translate(const wchar_t* path, wchar_t* out, usize cap) {
         return true;
     }
 
-    usize n = wcslen(g_title.dir);
+    usize n = wcslen(root);
     if (n + 1 > cap)
         return false;
-    memcpy(out, g_title.dir, n * sizeof(wchar_t));
+    memcpy(out, root, n * sizeof(wchar_t));
     if (n && is_separator(out[n - 1]))
         n--;
 
