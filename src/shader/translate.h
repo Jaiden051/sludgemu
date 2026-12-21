@@ -199,6 +199,8 @@ struct ShaderInfo {
     // Pixel shaders: DB_SHADER_CONTROL. Bit 12 (DEPTH_BEFORE_SHADER, HLSL's [earlydepthstencil]) runs the
     // depth and stencil tests before the program, unless it exports depth, stencil or a coverage mask
     // (bits 0-2, 8): pixels the tests reject don't run it, so its unordered access stores are skipped too.
+    // So does the order "early, then late" (bits 5:4 = 1) for programs that can't kill pixels (bit 6 clear).
+    // Pipelines with alpha to coverage get bit 6 set: their coverage comes from the program's alpha.
     u32 ps_db_shader_control;
     u16 vgpr_count; // logical allocation from the launch, 0 if not recorded
     u8 initial_float_mode;

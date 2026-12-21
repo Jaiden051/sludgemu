@@ -1394,10 +1394,14 @@ bool ti_graphics_describe(IrTranslator& x, DxilShaderDesc& s) {
     // Depth and stencil tests before the program, as the console runs them (see
     // ShaderInfo::ps_db_shader_control): never for a program writing depth, which the tests need first.
     const u32 depth_before_shader = 1u << 12, exports = 0x7u | 1u << 8;
+    const u32 order = 3u << 4, early_then_late = 1u << 4, may_kill = 1u << 6;
     u32 dbsc = t.info->ps_db_shader_control;
+    // Early by itself for a program that kills nothing and stores nothing. Left to the desktop driver the
+    // tests would be late: it sees our discard of lanes without EXEC and our diagnostic counters.
+    bool early = (dbsc & depth_before_shader) ||
+                 ((dbsc & (order | may_kill)) == early_then_late && !t.writes_memory);
     // Not under a quad sample mask either: its dropped pixels must not reach depth and stencil.
-    if (pixel && (dbsc & depth_before_shader) && !(dbsc & exports) && !t.out->ps_writes_depth &&
-        !t.info->ps_quad_mask)
+    if (pixel && early && !(dbsc & exports) && !t.out->ps_writes_depth && !t.info->ps_quad_mask)
         s.flags |= DXIL_FLAG_EARLY_DEPTH_STENCIL;
     return true;
 }

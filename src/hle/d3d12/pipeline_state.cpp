@@ -344,6 +344,13 @@ static void decode_fixed_state(const u8* ctx, const u8* metadata, PipelineFixedS
 
 static void pipeline_created(ConsolePipelineState* pso);
 
+// ShaderInfo::ps_db_shader_control for a pipeline: alpha to coverage takes pixels away after the program, which
+// the register's kill bit stands for.
+static u32 pixel_depth_control(u32 db_shader_control, const D3D12_BLEND_DESC& blend) {
+    const u32 kill_enable = 1u << 6;
+    return blend.AlphaToCoverageEnable ? db_shader_control | kill_enable : db_shader_control;
+}
+
 // The pixel shader of a vertex or mesh pipeline, if it has one (`mesh_link`: the mesh pipeline's
 // ShaderInfo::mesh_param_link, nullptr for vertex pipelines).
 static void request_pixel_program(ConsolePipelineState* pso, const ConsoleSerializedPipeline* s,
@@ -359,7 +366,7 @@ static void request_pixel_program(ConsolePipelineState* pso, const ConsoleSerial
     info.user_sgprs = g.ps_user_sgprs;
     info.ps_input_addr = g.ps_input_ena;
     info.ps_color_format = g.ps_color_format;
-    info.ps_db_shader_control = g.db_shader_control;
+    info.ps_db_shader_control = pixel_depth_control(g.db_shader_control, pso->fixed->blend);
     if (mesh_link)
         memcpy(info.mesh_param_link, mesh_link, sizeof(info.mesh_param_link));
     pso->programs[1] = shader_program_get(ps.code, (u32)ps.code_size, info);
@@ -763,7 +770,7 @@ static bool request_stream_pixel(ConsolePipelineState* pso, const StreamPipeline
     info.user_sgprs = ps.user_sgprs;
     info.ps_input_addr = ps.ps_input_addr;
     info.ps_color_format = ps.ps_color_format;
-    info.ps_db_shader_control = ps.db_shader_control;
+    info.ps_db_shader_control = pixel_depth_control(ps.db_shader_control, sp.fixed.blend);
     info.ps_integer_targets = integer_targets(sp.targets);
     pso->ps_integer_targets = info.ps_integer_targets;
     console_link_pixel_inputs(exporter, ps, &info);
