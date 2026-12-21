@@ -5,7 +5,7 @@
 
 #include "hle/xgameruntime/achievements.h"
 #include "hle/xgameruntime/achievement_art.h"
-#include "hle/xgameruntime/openxbl.h"
+#include "hle/xgameruntime/xbl.h"
 #include "hle/xgameruntime/user.h"
 
 int g_failures;
@@ -108,33 +108,32 @@ int main() {
     Json rows = Json::parse(R"([
         {"id":"2","serviceConfigId":"ABC","titleAssociations":[{"id":42}],"name":"Second",
          "description":"You did it","lockedDescription":"Do it","isSecret":false,"progressState":"Achieved",
-         "rewards":[{"type":"InApp","value":"1"},{"type":"Gamerscore","value":"35"}]},
+         "rewards":[{"type":"InApp","value":"1"},{"type":"Gamerscore","value":"35"}],
+         "rarity":{"currentCategory":"Rare","currentPercentage":1.25}},
         {"id":"1","serviceConfigId":"ABC","name":"First","description":"Done","isSecret":true,
-         "rewards":[{"type":"Gamerscore","value":"15"}]}])");
-    Json metadata = Json::parse(R"([
-        {"id":"1","rarity":{"currentCategory":"Common","currentPercentage":75.2}},
-        {"id":"2","rarity":{"currentCategory":"Rare","currentPercentage":1.25}}])");
-    Json page = {{"code", 200}, {"content", {{"achievements", Json::array({rows[0]})},
-                 {"pagingInfo", {{"continuationToken", "page2"}, {"totalRecords", 2}}}}}};
+         "rewards":[{"type":"Gamerscore","value":"15"}],
+         "rarity":{"currentCategory":"Common","currentPercentage":75.2}}])");
+    Json page = {{"achievements", Json::array({rows[0]})},
+                 {"pagingInfo", {{"continuationToken", "page2"}, {"totalRecords", 2}}}};
     std::string token;
     Json pages = Json::array();
-    CHECK(openxbl_page(page, pages, token) && token == "page2");
-    page["content"]["achievements"] = Json::array({rows[1]});
-    page["content"]["pagingInfo"]["continuationToken"] = nullptr;
-    CHECK(openxbl_page(page, pages, token) && token.empty() && pages == rows);
-    page["content"]["achievements"] = Json::array({rows[1]});
+    CHECK(xbl_page(page, pages, token) && token == "page2");
+    page["achievements"] = Json::array({rows[1]});
+    page["pagingInfo"]["continuationToken"] = nullptr;
+    CHECK(xbl_page(page, pages, token) && token.empty() && pages == rows);
+    page["achievements"] = Json::array({rows[1]});
     Json incomplete = Json::array();
-    CHECK(!openxbl_page(page, incomplete, token) && incomplete.empty());
-    page["content"] = nullptr;
-    CHECK(!openxbl_page(page, incomplete, token));
+    CHECK(!xbl_page(page, incomplete, token) && incomplete.empty());
+    page["achievements"] = nullptr;
+    CHECK(!xbl_page(page, incomplete, token));
     Json imported;
     const std::string url = "https://images-eds-ssl.xboxlive.com/image?asset=2";
-    CHECK(!openxbl_icon_url("https://images-eds-ssl.xboxlive.com.example.org/icon"));
-    CHECK(!openxbl_icon_url(url + "\r\nInjected: value"));
-    metadata[1]["mediaAssets"] = Json::array({{{"type", "Icon"}, {"url", url}}});
-    rows[0]["mediaAssets"] = Json::array({{{"type", "Icon"}, {"url", "http://localhost/icon"}}});
-    rows[1]["mediaAssets"] = metadata[1]["mediaAssets"];
-    CHECK(openxbl_catalog(42, rows, metadata, imported));
+    CHECK(!xbl_icon_url("https://images-eds-ssl.xboxlive.com.example.org/icon"));
+    CHECK(!xbl_icon_url(url + "\r\nInjected: value"));
+    rows[0]["mediaAssets"] = Json::array({{{"type", "Icon"}, {"url", "http://localhost/icon"}},
+                                          {{"type", "Icon"}, {"url", url}}});
+    rows[1]["mediaAssets"] = Json::array({{{"type", "Icon"}, {"url", url}}});
+    CHECK(xbl_catalog(42, rows, imported));
     CHECK(!imported["achievements"][0].contains("progressState"));
     CHECK(imported["achievements"][0]["iconUrl"] == url && imported["achievements"][1]["iconUrl"] == url);
     // The old unqualified cache may hold another language; only the en-US file is read.
@@ -167,7 +166,7 @@ int main() {
           view["items"][0]["score"] == 35 && view["items"][0]["rarity"] == 1.25 &&
           view["items"][1]["unlocked"] == toast.unlocked);
     CHECK(!view["items"][0].contains("icon"));
-    const auto icon = openxbl_icon_path(dir.c_str(), url);
+    const auto icon = xbl_icon_path(dir.c_str(), url);
     // Two red pixels. Exercise the same local file in both the overlay and launcher.
     constexpr u8 png[] = {137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,2,0,0,0,1,8,2,0,0,0,
                           123,64,232,221,0,0,0,12,73,68,65,84,120,156,99,252,207,0,2,0,6,8,1,1,90,207,6,
@@ -201,20 +200,21 @@ int main() {
     view = Json::parse(achievements_launcher_json(false));
     CHECK(view["items"][0]["icon"] == view["items"][1]["icon"]);
     CHECK(DeleteFileW(icon.c_str()));
-    CHECK(!openxbl_catalog(43, rows, metadata, imported));
-    metadata[0]["id"] = "2";
-    CHECK(!openxbl_catalog(42, rows, metadata, imported));
-    rows[0]["rarity"] = metadata[1]["rarity"];
-    CHECK(openxbl_catalog(42, rows, Json::array(), imported));
+    CHECK(!xbl_catalog(43, rows, imported));
+    rows[1]["id"] = "2";
+    CHECK(!xbl_catalog(42, rows, imported));
+    rows[1]["id"] = "1";
+    rows[1].erase("rarity");
+    CHECK(xbl_catalog(42, rows, imported));
     CHECK(imported["achievements"][0]["rare"] == true && !imported["achievements"][1].contains("rarityPercent"));
     rows[0]["rarity"]["currentPercentage"] = 101;
-    CHECK(!openxbl_catalog(42, rows, Json::array(), imported));
+    CHECK(!xbl_catalog(42, rows, imported));
     rows[0].erase("rarity");
     rows[1]["serviceConfigId"] = "other";
-    CHECK(!openxbl_catalog(42, rows, Json::array(), imported));
+    CHECK(!xbl_catalog(42, rows, imported));
     rows[1]["serviceConfigId"] = "ABC";
     rows[0]["rewards"][1]["value"] = "35g";
-    CHECK(!openxbl_catalog(42, rows, Json::array(), imported));
+    CHECK(!xbl_catalog(42, rows, imported));
     DeleteFileW(cache.c_str());
     DeleteFileW(legacy.c_str());
     DeleteFileW(state.c_str());

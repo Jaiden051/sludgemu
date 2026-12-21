@@ -1,4 +1,4 @@
-#include "hle/xgameruntime/openxbl.h"
+#include "hle/xgameruntime/xbl.h"
 
 #include <windows.h>
 #include <winhttp.h>
@@ -34,14 +34,14 @@ bool get(HINTERNET connection, const wchar_t* header, const wchar_t* route, ULON
         !WinHttpSendRequest(req.get(), header, header ? (DWORD)-1 : 0, nullptr, 0, 0, 0) ||
         !WinHttpReceiveResponse(req.get(), nullptr)) {
         if (header)
-            LOG_W("xgr", "OpenXBL connection failed (WinHTTP %lu)", GetLastError());
+            LOG_W("xgr", "Xbox Live connection failed (WinHTTP %lu)", GetLastError());
         return false;
     }
     DWORD status = 0, size = sizeof(status);
     if (!WinHttpQueryHeaders(req.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                              nullptr, &status, &size, nullptr) || status != 200) {
         if (header)
-            LOG_W("xgr", "OpenXBL achievement lookup: HTTP %lu", status);
+            LOG_W("xgr", "Xbox Live achievement lookup: HTTP %lu", status);
         return false;
     }
     body.clear();
@@ -66,11 +66,11 @@ bool fetch(HINTERNET connection, const wchar_t* header, const std::wstring& rout
             return false;
         Json data = Json::parse(body, nullptr, false);
         std::string token;
-        if (!openxbl_page(data, rows, token))
+        if (!xbl_page(data, rows, token))
             return false;
         if (token.empty())
             return true;
-        auto next = route + L"?continuationToken=" + encode(token);
+        auto next = route + L"&continuationToken=" + encode(token);
         if (next == url)
             return false;
         url = std::move(next);
@@ -89,28 +89,19 @@ Handle open_session() {
     return session;
 }
 
-bool download(u32 title_id, const wchar_t* header, Json& catalog, ULONGLONG deadline) {
+bool download(u32 title_id, const wchar_t* header, const wchar_t* xuid, Json& catalog, ULONGLONG deadline) {
     auto session = open_session();
     if (!session)
         return false;
-    Handle connection(WinHttpConnect(session.get(), L"api.xbl.io", INTERNET_DEFAULT_HTTPS_PORT, 0), WinHttpCloseHandle);
+    Handle connection(WinHttpConnect(session.get(), L"achievements.xboxlive.com", INTERNET_DEFAULT_HTTPS_PORT, 0),
+                      WinHttpCloseHandle);
     if (!connection)
         return false;
-    auto id = std::to_wstring(title_id);
-    Json titles = Json::array();
-    if (!fetch(connection.get(), header, L"/v2/achievements/title/" + id, deadline, titles))
-        return false;
-    if (openxbl_catalog(title_id, titles, Json::array(), catalog))
-        return true;
-    wchar_t user[21];
-    DWORD n = GetEnvironmentVariableW(L"OPENXBL_XUID", user, ARRAY_COUNT(user));
-    if (!n || n >= ARRAY_COUNT(user) || wcsspn(user, L"0123456789") != n) {
-        LOG_W("xgr", "OpenXBL title response lacks complete definitions; set OPENXBL_XUID for player lookup");
-        return false;
-    }
-    Json player = Json::array();
-    return fetch(connection.get(), header, std::wstring(L"/v2/achievements/player/") + user + L"/" + id,
-                 deadline, player) && openxbl_catalog(title_id, player, titles, catalog);
+    // Contract 4 returns the full localized definitions with rarity, even for titles never played.
+    Json rows = Json::array();
+    return fetch(connection.get(), header, std::wstring(L"/users/xuid(") + xuid + L")/achievements?titleId=" +
+                 std::to_wstring(title_id) + L"&maxItems=1000", deadline, rows) &&
+           xbl_catalog(title_id, rows, catalog);
 }
 
 bool cache_file(const std::wstring& file, const std::string& data) {
@@ -140,8 +131,8 @@ DWORD WINAPI fetch_icons(void* context) {
         if (index >= batch.pending.size())
             break;
         const auto& [route, path] = batch.pending[index];
-        usize limit = openxbl_icon_limit;
-        // CDN requests never carry the OpenXBL key or follow redirects.
+        usize limit = xbl_icon_limit;
+        // CDN requests never carry the Xbox Live authorization or follow redirects.
         if (get(batch.connection, nullptr, route.c_str(), batch.deadline, limit, bytes) &&
             (bytes.starts_with("\xff\xd8\xff") || bytes.starts_with("\x89PNG\r\n\x1a\n")) &&
             cache_file(path, bytes))
@@ -158,12 +149,12 @@ void sync_icons(const wchar_t* dir, const Json& catalog, ULONGLONG deadline) {
         if (!entry.contains("iconUrl") || !entry["iconUrl"].is_string())
             continue;
         const auto& url = entry["iconUrl"].get_ref<const std::string&>();
-        if (!openxbl_icon_url(url))
+        if (!xbl_icon_url(url))
             continue;
-        auto file = openxbl_icon_path(dir, url);
+        auto file = xbl_icon_path(dir, url);
         if (GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES || !seen.insert(file).second)
             continue;
-        std::wstring route(url.begin() + sizeof(openxbl_icon_origin) - 2, url.end());
+        std::wstring route(url.begin() + sizeof(xbl_icon_origin) - 2, url.end());
         // Xbox EDS only accepts preset sizes; 480x270 is its landscape thumbnail.
         route += route.find(L'?') == std::wstring::npos ? L'?' : L'&';
         route += L"w=480&h=270&format=jpg";
@@ -195,15 +186,18 @@ void sync_icons(const wchar_t* dir, const Json& catalog, ULONGLONG deadline) {
 }
 } // namespace
 
-void openxbl_sync(const wchar_t* dir, u32 title_id) {
-    wchar_t header[544] = L"Accept-Language: en-US\r\nX-Authorization: ";
+void xbl_sync(const wchar_t* dir, u32 title_id) {
+    wchar_t header[8192] = L"Accept-Language: en-US\r\nx-xbl-contract-version: 4\r\nAuthorization: ";
     wchar_t* key = header + wcslen(header);
     DWORD capacity = (DWORD)(ARRAY_COUNT(header) - (key - header));
-    DWORD n = GetEnvironmentVariableW(L"OPENXBL_API_KEY", key, capacity);
+    DWORD n = GetEnvironmentVariableW(L"SLUDGE_XBL_AUTHORIZATION", key, capacity);
+    wchar_t xuid[21];
+    DWORD xuid_size = GetEnvironmentVariableW(L"SLUDGE_XBL_XUID", xuid, ARRAY_COUNT(xuid));
+    SetEnvironmentVariableW(L"SLUDGE_XBL_AUTHORIZATION", nullptr);
+    SetEnvironmentVariableW(L"SLUDGE_XBL_XUID", nullptr);
     if (!n)
         return;
-    SetEnvironmentVariableW(L"OPENXBL_API_KEY", nullptr);
-    std::wstring cache = std::wstring(dir) + openxbl_cache_name;
+    std::wstring cache = std::wstring(dir) + xbl_cache_name;
     if (GetFileAttributesW((std::wstring(dir) + L"definitions.json").c_str()) == INVALID_FILE_ATTRIBUTES) {
         // Upgrade text-only caches once. A failed refresh must not discard offline metadata.
         auto deadline = GetTickCount64() + 15000;
@@ -214,11 +208,12 @@ void openxbl_sync(const wchar_t* dir, u32 title_id) {
         }
         if (!catalog.is_object() || catalog["titleId"] != title_id || catalog["mediaAssetsImported"] != true ||
             !catalog["achievements"].is_array()) {
-            if (n >= capacity || wcspbrk(key, L"\r\n") || !download(title_id, header, catalog, deadline)) {
-                LOG_W("xgr", "OpenXBL catalog unavailable or incomplete, continuing with local progress");
+            if (n >= capacity || wcspbrk(key, L"\r\n") || !xuid_size || xuid_size >= ARRAY_COUNT(xuid) ||
+                wcsspn(xuid, L"0123456789") != xuid_size || !download(title_id, header, xuid, catalog, deadline)) {
+                LOG_W("xgr", "Xbox Live catalog unavailable or incomplete, continuing with local progress");
                 catalog = nullptr;
             } else if (!cache_file(cache, catalog.dump())) {
-                LOG_W("xgr", "could not cache OpenXBL achievements");
+                LOG_W("xgr", "could not cache Xbox Live achievements");
                 catalog = nullptr;
             }
         }

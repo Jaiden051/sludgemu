@@ -275,9 +275,7 @@ pub fn launch_blocking(
     // Automatic means the GDK preference, not the invoking shell's port or seat overrides.
     command.env_remove("SLUDGE_LAN_PORT").env_remove("SLUDGE_LOCAL_PLAYERS");
     // Keep credentials out of build_env, which is also used for the visible launch preview.
-    if let Err(error) = crate::achievements::configure(&mut command) {
-        eprintln!("Launching without stored OpenXBL settings: {error}");
-    }
+    crate::achievements::configure(&mut command);
     for (key, value) in build_env(profile).into_iter().chain(build_hotkey_env(hotkeys)) {
         command.env(key, value);
     }

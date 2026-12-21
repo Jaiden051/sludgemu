@@ -39,7 +39,7 @@
 #include "core/store_patch.h"
 #include "core/console_profile.h"
 #include "hle/xgameruntime/achievements.h"
-#include "hle/xgameruntime/openxbl.h"
+#include "hle/xgameruntime/xbl.h"
 #include "core/cpu_compat.h"
 #include "core/title.h"
 #include "gpu/console_layout.h"
@@ -299,8 +299,8 @@ static int launcher_achievements(const wchar_t* id) {
     wchar_t dir[MAX_PATH];
     if (!title_id || !title_data_dir(L"achievements", dir, ARRAY_COUNT(dir)))
         return 1;
-    bool requested = GetEnvironmentVariableW(L"OPENXBL_API_KEY", nullptr, 0) > 1;
-    openxbl_sync(dir, title_id);
+    bool requested = GetEnvironmentVariableW(L"SLUDGE_XBL_AUTHORIZATION", nullptr, 0) > 1;
+    xbl_sync(dir, title_id);
     if (!achievements_init(dir, title_id))
         return 1;
     auto response = achievements_launcher_json(requested);
@@ -439,11 +439,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     wchar_t achievement_dir[MAX_PATH];
     u32 achievement_title = (u32)strtoul(title.title_id, nullptr, 16);
     if (achievement_title && title_data_dir(L"achievements", achievement_dir, ARRAY_COUNT(achievement_dir))) {
-        openxbl_sync(achievement_dir, achievement_title);
+        xbl_sync(achievement_dir, achievement_title);
         if (!achievements_init(achievement_dir, achievement_title))
             LOG_W("xgr", "local achievements unavailable; check the title's achievement files");
     } else {
-        SetEnvironmentVariableW(L"OPENXBL_API_KEY", nullptr);
+        SetEnvironmentVariableW(L"SLUDGE_XBL_AUTHORIZATION", nullptr);
+        SetEnvironmentVariableW(L"SLUDGE_XBL_XUID", nullptr);
         if (achievement_title)
             LOG_W("xgr", "local achievement directory unavailable");
     }
