@@ -531,16 +531,17 @@ void warm_log_encode(u64 id, WarmOutcome outcome, u64 fingerprint, u8* out) {
     WarmRecord r = {id, outcome, 0, 0};
     // Older readers ignore MADE. An unknown outcome would truncate the log and discard
     // subsequent crash/hang records on downgrade. The old reserved word was always zero.
-    if (outcome == WARM_OUTCOME_REFUSED) {
+    if (outcome == WARM_OUTCOME_REFUSED || outcome == WARM_OUTCOME_FLAT) {
         r.outcome = WARM_OUTCOME_MADE;
-        r.detail = WARM_OUTCOME_REFUSED;
+        r.detail = outcome;
     }
     r.check = fnv(&r, 16, FNV_BASIS ^ fingerprint);
     memcpy(out, &r, sizeof(r));
 }
 
 // Only dangerous failures block runtime creation. Startup also excludes ordinary driver refusals.
-static usize warm_log_read(const u8* data, usize size, u64 fingerprint, WarmSet* bad, WarmSet* done) {
+static usize warm_log_read(const u8* data, usize size, u64 fingerprint, WarmSet* bad, WarmSet* done,
+                           Array<u64>* flat = nullptr) {
     u8 header[WARM_LOG_HEADER_BYTES];
     warm_log_encode_header(fingerprint, header);
     if (size < sizeof(header) || memcmp(data, header, sizeof(header)) != 0)
@@ -558,6 +559,8 @@ static usize warm_log_read(const u8* data, usize size, u64 fingerprint, WarmSet*
             bad->ids.push(r.id);
         if (done && (r.outcome == WARM_OUTCOME_BAD || r.detail == WARM_OUTCOME_REFUSED))
             done->ids.push(r.id);
+        if (flat && r.detail == WARM_OUTCOME_FLAT)
+            flat->push(r.id);
     }
     return at;
 }
@@ -581,6 +584,7 @@ static struct {
     u64 warm_fingerprint;
     WarmSet warm_done;     // what it held when opened (sorted)
     Array<u64> warm_added; // what this process added since
+    Array<u64> warm_flat;  // programs built flat (WARM_OUTCOME_FLAT): a handful at most
 } g_book = {false, 0, {}, SRWLOCK_INIT, INVALID_HANDLE_VALUE, SRWLOCK_INIT, INVALID_HANDLE_VALUE, 0, {}, {}};
 
 // Reads all of `f` (malloc'ed, *size bytes), or nullptr.
@@ -1034,7 +1038,8 @@ bool warm_log_open(const wchar_t* folder, u64 fingerprint, WarmSet* done) {
     usize size = 0;
     u8* data = read_all(f, &size);
     WarmSet bad = {};
-    usize valid = data ? warm_log_read(data, size, fingerprint, &bad, done) : 0;
+    Array<u64> flat = {};
+    usize valid = data ? warm_log_read(data, size, fingerprint, &bad, done, &flat) : 0;
     free(data);
     warm_set_sort(&bad);
     warm_set_sort(done);
@@ -1042,6 +1047,7 @@ bool warm_log_open(const wchar_t* folder, u64 fingerprint, WarmSet* done) {
     warm_log_encode_header(fingerprint, header);
     if (!cut_back(f, valid, header, sizeof(header))) {
         bad.ids.release();
+        flat.release();
         CloseHandle(f);
         return false;
     }
@@ -1050,8 +1056,16 @@ bool warm_log_open(const wchar_t* folder, u64 fingerprint, WarmSet* done) {
     g_book.warm_fingerprint = fingerprint;
     g_book.warm_done = bad; // transfer ownership; warm_log_close released the previous set
     g_book.warm_added.clear();
+    g_book.warm_flat = flat;
     ReleaseSRWLockExclusive(&g_book.lock);
     return true;
+}
+
+static bool warm_flat_has(u64 key) {
+    for (u32 i = 0; i < g_book.warm_flat.count; i++)
+        if (g_book.warm_flat[i] == key)
+            return true;
+    return false;
 }
 
 static bool warm_known(u64 id) {
@@ -1071,6 +1085,8 @@ bool warm_log_append(u64 id, WarmOutcome outcome) {
     // make the pipeline), so only failures are remembered as known.
     if (open && outcome == WARM_OUTCOME_BAD && !warm_known(id))
         g_book.warm_added.push(id);
+    if (open && outcome == WARM_OUTCOME_FLAT && !warm_flat_has(id))
+        g_book.warm_flat.push(id);
     u8 record[WARM_LOG_RECORD_BYTES];
     warm_log_encode(id, outcome, g_book.warm_fingerprint, record);
     ReleaseSRWLockExclusive(&g_book.lock);
@@ -1090,6 +1106,7 @@ void warm_log_close() {
     g_book.warm = INVALID_HANDLE_VALUE;
     g_book.warm_done.ids.release();
     g_book.warm_added.release();
+    g_book.warm_flat.release();
     ReleaseSRWLockExclusive(&g_book.lock);
     ReleaseSRWLockExclusive(&g_book.file_lock);
 }
@@ -1139,8 +1156,9 @@ void warm_log_load_bad(const wchar_t* folder, u64 fingerprint) {
     u8* data = read_all(f, &size);
     CloseHandle(f);
     WarmSet loaded = {};
+    Array<u64> flat = {};
     if (data)
-        warm_log_decode(data, size, fingerprint, &loaded);
+        warm_log_read(data, size, fingerprint, &loaded, nullptr, &flat);
     free(data);
     warm_set_sort(&loaded);
     AcquireSRWLockExclusive(&g_book.lock);
@@ -1148,9 +1166,13 @@ void warm_log_load_bad(const wchar_t* folder, u64 fingerprint) {
         g_book.warm_fingerprint = fingerprint;
         for (u32 i = 0; i < loaded.ids.count; i++)
             g_book.warm_done.ids.push(loaded.ids[i]);
+        g_book.warm_flat.release();
+        g_book.warm_flat = flat;
+        flat = {};
     }
     ReleaseSRWLockExclusive(&g_book.lock);
     loaded.ids.release();
+    flat.release();
 }
 
 bool warm_log_is_bad(u64 id) {
@@ -1160,6 +1182,13 @@ bool warm_log_is_bad(u64 id) {
     bool bad = warm_known(id);
     ReleaseSRWLockShared(&g_book.lock);
     return bad;
+}
+
+bool warm_log_is_flat(u64 key) {
+    AcquireSRWLockShared(&g_book.lock);
+    bool flat = warm_flat_has(key);
+    ReleaseSRWLockShared(&g_book.lock);
+    return flat;
 }
 
 bool warm_log_mark_bad(const wchar_t* folder, u64 fingerprint, u64 id) {

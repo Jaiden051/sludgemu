@@ -1824,11 +1824,14 @@ static void note_title_use(ShaderProgram* p) {
 
 // shader_program_get, and for the warm-up's programs (`by_title` false) without noting a use in the code
 // store: an entry only the warm-up reads would never age out.
+static u64 program_key(const void* code, u32 code_size, const ShaderInfo& info) {
+    return hash_bytes(&info, sizeof(info), hash_bytes(code, code_size, 0xcbf29ce484222325ull));
+}
+
 static ShaderProgram* get_program(const void* code, u32 code_size, const ShaderInfo& info, bool by_title) {
     if (!g_ready)
         return nullptr;
-    u64 key = hash_bytes(code, code_size, 0xcbf29ce484222325ull);
-    key = hash_bytes(&info, sizeof(info), key);
+    u64 key = program_key(code, code_size, info);
     u32 slot = (u32)key & (PROGRAM_TABLE_SIZE - 1);
     AcquireSRWLockExclusive(&g_program_lock);
     while (g_programs[slot]) {
@@ -1887,6 +1890,14 @@ static ShaderProgram* get_program(const void* code, u32 code_size, const ShaderI
 }
 
 ShaderProgram* shader_program_get(const void* code, u32 code_size, const ShaderInfo& info) {
+    // Compute programs whose pipeline went past the warm-up helpers' commit cap with their branches on this
+    // driver are built flat, as the warm-up made their pipelines.
+    if (info.stage == SHADER_COMPUTE && !info.cs_flat &&
+        warm_log_is_flat(program_key(code, code_size, info))) {
+        ShaderInfo flat = info;
+        flat.cs_flat = 1;
+        return get_program(code, code_size, flat, true);
+    }
     return get_program(code, code_size, info, true);
 }
 

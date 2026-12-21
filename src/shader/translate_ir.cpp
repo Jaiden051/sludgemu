@@ -3311,6 +3311,8 @@ bool shader_translate_ir(const void* code, u32 size, const ShaderInfo& info, con
         return false;
     }
     IrTranslateOptions choice = o;
+    if (info.cs_flat && choice.flat == IR_FLAT_BY_COST)
+        choice.flat = IR_FLAT_ALWAYS;
     bool keep_exec_guards = false, recheck = false, too_big = false, ok = false;
     for (;;) {
         ok = translate_ir_once(code, size, info, target, ir, desc, out, choice, keep_exec_guards, &recheck,

@@ -181,6 +181,10 @@ struct ShaderInfo {
     // Pixel shaders: 1 + the vertex shader export attribute i reads where that isn't export i (the
     // console runtime links container pipelines by semantic), else 0.
     u8 ps_input_param[32];
+    // Compute shaders: 1 to build the program flat whatever its size (see emit_flat), for drivers whose
+    // compiler can't take its branches (the pipeline warm-up finds which). It sits where the struct had
+    // padding, so programs translated without it keep their keys and stored entries.
+    u8 cs_flat;
     // Pixel shaders: DB_SHADER_CONTROL. Bit 12 (DEPTH_BEFORE_SHADER, HLSL's [earlydepthstencil]) runs the
     // depth and stencil tests before the program, unless it exports depth, stencil or a coverage mask
     // (bits 0-2, 8): pixels the tests reject don't run it, so its unordered access stores are skipped too.

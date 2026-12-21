@@ -389,6 +389,38 @@ static bool program_final(const ShaderProgram* p) {
     return p->state == PROGRAM_READY || p->state == PROGRAM_FAILED;
 }
 
+// Compute pipeline `e`, which went past the helpers' commit cap, with its program built flat: driver
+// compilers' memory can grow far more with a program's branches than its size suggests (see
+// BRANCHY_MAX_COST), and the flat build is what they were measured to take. Recorded for this driver, so
+// that the title's process builds the program flat too (shader_program_get). `e` itself when the flat
+// program can't be had.
+static BookPipeline flat_entry(Warmup* w, BookPipeline e) {
+    u8* code = nullptr;
+    u32 code_size = 0;
+    ShaderInfo info;
+    if (!code_store_get(e.program, &code, &code_size, &info))
+        return e;
+    ShaderProgram* p = nullptr;
+    if (code_size == e.code_size && info.stage == SHADER_COMPUTE && !info.cs_flat) {
+        info.cs_flat = 1;
+        p = shader_program_get_stored(code, code_size, info);
+    }
+    free(code);
+    if (!p)
+        return e;
+    shader_program_hurry(p);
+    while (!program_final(p) && on_tick(w))
+        shader_program_wait(p, shader_wait_now_us() + 100 * 1000);
+    if (p->state != PROGRAM_READY)
+        return e;
+    warm_log_append(e.program, WARM_OUTCOME_FLAT);
+    LOG_I("gpu", "pipeline warm-up: compute program %016llx is built flat for this driver, as %016llx",
+          (unsigned long long)e.program, (unsigned long long)p->key);
+    e.program = p->key;
+    pipeline_book_note(e, nullptr, 0); // later warm-ups find the pipeline made, from this program
+    return e;
+}
+
 // The programs pipeline `i` of the running phase is made from (1 or 2). Returns the count.
 static u32 item_programs(const Warmup* w, u32 i, u64* keys, u32* sizes) {
     if (!w->graphics) {
@@ -951,11 +983,12 @@ static bool run_phase(Warmup* w, ID3D12Device* device, const wchar_t* exe_path, 
                      heavy ? WARM_BATCH_HEAVY : WARM_BATCH_LIGHT, WARM_COMPILE_COMMIT_LIMIT);
     }
 
-    // Sub-pass 3: Dispatched compute pipelines past the 3 GiB cap: one helper, one at a time, uncapped.
+    // Sub-pass 3: Dispatched compute pipelines past the 3 GiB cap, their programs built flat: one helper,
+    // one at a time, uncapped.
     if (!w->graphics && w->again_count && !w->closed) {
         u32 n = w->again_count;
         for (u32 k = 0; k < n; k++)
-            w->entries[k] = w->again[k];
+            w->entries[k] = flat_entry(w, w->again[k]);
         LOG_I("gpu",
               "pipeline warm-up: %u compute pipeline(s) the title dispatched went past the helpers' commit cap; "
               "made again one at a time without it",
