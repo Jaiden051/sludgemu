@@ -123,7 +123,54 @@ fn read_meta(dir: &Path) -> TitleMeta {
             meta.version = v.to_string();
         }
     }
+    // Localized packages name resources in their resources.pri instead of
+    // carrying the text; an unresolved reference is no better than no name.
+    for field in [
+        &mut meta.display_name,
+        &mut meta.description,
+        &mut meta.publisher,
+    ] {
+        if field.starts_with("ms-resource:") {
+            *field = load_resource(dir, field).unwrap_or_default();
+        }
+    }
     meta
+}
+
+/// The ms-resource URI for a manifest value: a bare name lives in the
+/// package's default "resources" map, a path is package-relative.
+fn resource_uri(value: &str) -> Option<String> {
+    let rest = value.strip_prefix("ms-resource:")?;
+    Some(if rest.starts_with("//") {
+        value.to_string()
+    } else if rest.contains('/') {
+        format!("ms-resource:///{}", rest.trim_start_matches('/'))
+    } else {
+        format!("ms-resource:///resources/{}", rest)
+    })
+}
+
+/// Reads the string for the host's language from the package's own
+/// resources.pri, which works without the package being registered.
+fn load_resource(dir: &Path, value: &str) -> Option<String> {
+    use windows_sys::Win32::UI::Shell::SHLoadIndirectString;
+    let source = format!(
+        "@{{{}? {}}}",
+        dir.join("resources.pri").display(),
+        resource_uri(value)?
+    );
+    let source: Vec<u16> = source.encode_utf16().chain([0]).collect();
+    let mut out = [0u16; 1024];
+    let hr = unsafe {
+        SHLoadIndirectString(
+            source.as_ptr(),
+            out.as_mut_ptr(),
+            out.len() as u32,
+            std::ptr::null(),
+        )
+    };
+    let len = out.iter().position(|&c| c == 0).unwrap_or(out.len());
+    (hr >= 0 && len > 0).then(|| String::from_utf16_lossy(&out[..len]))
 }
 
 /// ShellVisuals artwork file names referenced by the package manifest,
@@ -441,6 +488,23 @@ mod tests {
         assert!(package_relative("C:\\evil.exe").is_err());
         assert!(package_relative("..").is_err());
         assert!(package_relative("").is_err());
+    }
+
+    #[test]
+    fn maps_manifest_resource_references() {
+        assert_eq!(
+            resource_uri("ms-resource:PackageTitle").as_deref(),
+            Some("ms-resource:///resources/PackageTitle")
+        );
+        assert_eq!(
+            resource_uri("ms-resource:Strings/Title").as_deref(),
+            Some("ms-resource:///Strings/Title")
+        );
+        assert_eq!(
+            resource_uri("ms-resource://Pkg/resources/Title").as_deref(),
+            Some("ms-resource://Pkg/resources/Title")
+        );
+        assert_eq!(resource_uri("Plain Name"), None);
     }
 
     #[test]
