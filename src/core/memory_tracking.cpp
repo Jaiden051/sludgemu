@@ -2459,7 +2459,9 @@ void tracking_patched_store_end() {
     t->active = false;
     t->served++;
     if (ServeCacheEntry* e = t->current) {
-        _mm_mfence();
+        // The barrier: a locked instruction on the thread's own stack, which costs less than MFENCE.
+        volatile LONG barrier = 0;
+        InterlockedOr(&barrier, 0);
         LONG64 epoch = g_serve.epoch;
         if (e->reported != epoch) {
             e->reported = epoch;
@@ -2469,7 +2471,9 @@ void tracking_patched_store_end() {
         for (u32 i = 0; i < t->report_count; i++)
             notify_write(t->reports[i].base, t->reports[i].size, MEM_STORE_SERVED, t->reports[i].client);
     }
-    InterlockedExchange64(&g_serve.flights[t->flight], 0);
+    // A plain store: nothing this thread reads next depends on a taker having seen the flight end, and a
+    // taker that still sees it only waits until the store leaves this thread's store buffer.
+    g_serve.flights[t->flight] = 0;
 }
 
 static bool page_protected_hint(u64 va) {
