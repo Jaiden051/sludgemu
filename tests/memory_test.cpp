@@ -4222,12 +4222,15 @@ static void test_served_stores() {
         code.copy32(a + 0x5040, from);
         code.copy16(a + 0x5060, from + 16);
         CHECK(!memcmp(a + 0x5040, from, 32) && !memcmp(a + 0x5060, from + 16, 16));
+        SetLastError(1234); // stays the code's own
+        code.or8(a + 0x5010);
+        CHECK(GetLastError() == 1234);
         // One report for the page however many stores reached it, until the client takes its reports.
-        CHECK(mem_stores_served() == served + 11 && g_served_reports == 1 && g_served_ended == 0);
+        CHECK(mem_stores_served() == served + 12 && g_served_reports == 1 && g_served_ended == 0);
         mem_served_reports_taken();
         code.or8(a + 0x5010);
         code.or8(a + 0x5010);
-        CHECK(mem_stores_served() == served + 13 && g_served_reports == 2 && g_served_ended == 0);
+        CHECK(mem_stores_served() == served + 14 && g_served_reports == 2 && g_served_ended == 0);
         CHECK(!page_writable(a + 0x5000) && mem_write_watch_armed(a, PAGE, client));
 
         // A store at a page's last bytes that would cross into the next goes to its own address.
@@ -4239,7 +4242,7 @@ static void test_served_stores() {
         CHECK(g_served_reports == 3 && g_served_ended == 0 && mem_write_watch_armed(a, PAGE, client));
         code.store_pair(a + 0xBFF8, 9);
         CHECK(*(volatile u64*)(a + 0xBFF8) == 9 && *(volatile u64*)(a + 0xC000) == 9);
-        CHECK(mem_stores_served() == served + 17 && g_served_reports == 5 && g_served_ended == 0);
+        CHECK(mem_stores_served() == served + 18 && g_served_reports == 5 && g_served_ended == 0);
         CHECK(g_served_base == (u64)a + 0xC000 && mem_write_watch_armed(a, PAGE, client));
 
         // Through the frame's other address: the report names the watch's.

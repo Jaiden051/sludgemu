@@ -57,25 +57,23 @@ is local to this PC and title, not synced to Xbox. Server-evaluated events aren'
 Without a catalog, direct updates appear by ID. Games that check a catalog before reporting
 progress need matching definitions.
 
-**Automatic metadata (optional).** In launcher **Settings → Xbox achievements**, paste
-your [OpenXBL](https://xbl.io/) key and choose **Save key**. Select a game and click
-**Achievements** to see its list without playing. For direct command-line launches,
-set `OPENXBL_API_KEY` in the launching environment instead. On the first lookup without a
-catalog, SludgeMu requests definitions from OpenXBL using the decimal title ID before
-starting the game. If the title response lacks full definitions, you can also set
-`OPENXBL_XUID` to your numeric Xbox user ID to allow a player lookup for that title.
-No local progress is sent and no remote unlocks are imported. Without a key, no lookup
-is made. An unavailable or incomplete response leaves local progress usable.
+**Automatic metadata (optional).** Connect your Xbox profile in the launcher's
+**Accounts** page. Select a game and click **Achievements** to see its list without
+playing. On the first lookup without a catalog, SludgeMu requests the title's
+definitions from Xbox Live with that sign-in before starting the game. No local progress
+is sent and no remote unlocks are imported. Without a connected Xbox profile, including
+direct command-line launches, no lookup is made. An unavailable or incomplete response
+leaves local progress usable.
 
 Names, locked and unlocked descriptions, Gamerscore, secret flags and any supplied rarity
 are requested in English (`en-US`) and cached in `openxbl.en-US.json` next to `progress.json`.
 The launcher and unlock notifications share this cache. Older `openxbl.json` files are left
-untouched and are not used; reconnect once with a key to fetch English metadata.
+untouched and are not used; launch once with an Xbox profile to fetch English metadata.
 Rarity percentages are a snapshot, not a live player count. To refresh, remove only
 `openxbl.en-US.json` before the next online launch. A manual `definitions.json`
 takes priority and prevents requests.
 
-With a key configured, SludgeMu also downloads achievement thumbnails from Xbox's image
+With an Xbox profile connected, SludgeMu also downloads achievement thumbnails from Xbox's image
 server. A text-only English catalog upgrades automatically the next time you're online.
 The launcher and in-game list use the saved images offline, hide secret artwork until
 unlock, and show a medal or trophy if an image is unavailable. Unlock banners keep

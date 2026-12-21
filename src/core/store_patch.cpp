@@ -189,12 +189,18 @@ static void e_restore_volatile(Emit* e) {
 
 // --- the gates ---------------------------------------------------------------------------------------
 
+// The title's last error stands: these run in the middle of its code, and reading a thread slot resets it.
 static u64 patched_store_begin(u32 size, u64 address) {
-    return (u64)tracking_patched_store_begin(address, size);
+    DWORD error = GetLastError();
+    u64 to = (u64)tracking_patched_store_begin(address, size);
+    SetLastError(error);
+    return to;
 }
 
 static void patched_store_end() {
+    DWORD error = GetLastError();
     tracking_patched_store_end();
+    SetLastError(error);
 }
 
 static u8* arena_take(u32 size) {

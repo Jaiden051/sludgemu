@@ -24,12 +24,21 @@ pub struct Profile {
     error: String,
     #[serde(skip_serializing)]
     snapshot: String,
+    // An Xbox Live user token, passed only to the runtime for achievement lookups.
+    #[serde(skip_serializing)]
+    authorization: String,
     #[serde(skip_deserializing)]
     ready: bool,
 }
 
 static ACTIVE: Mutex<Option<ChildStdin>> = Mutex::new(None);
 static SELECTED: Mutex<Option<Arc<Vec<u8>>>> = Mutex::new(None);
+static AUTHORIZATION: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+/// The selected Xbox profile's Live authorization header and XUID, if one is linked.
+pub fn xbox_authorization() -> Option<(String, String)> {
+    AUTHORIZATION.lock().ok()?.clone()
+}
 
 pub fn selection() -> Result<Arc<Vec<u8>>, String> {
     let active = ACTIVE.lock().map_err(|_| "Account manager unavailable")?;
@@ -82,6 +91,8 @@ fn decode(bytes: &[u8], exit: Option<i32>) -> Result<Profile, String> {
     if exit != Some(if profile.error.is_empty() { 0 } else { 1 })
         || (profile.name.is_empty() && !profile.xuid.is_empty())
         || profile.tag.is_empty() != profile.xuid.is_empty()
+        || profile.authorization.is_empty() != profile.xuid.is_empty()
+        || !profile.authorization.bytes().all(|c| c.is_ascii_graphic() || c == b' ')
         || (!profile.xuid.is_empty() && profile.xuid.parse::<u64>().unwrap_or(0) == 0)
         || (!profile.picture.is_empty() && (profile.tag.is_empty()
             || !(profile.picture.starts_with("data:image/png;base64,")
@@ -127,8 +138,10 @@ fn run(action: Action) -> Result<Profile, String> {
     let mut active = ACTIVE.lock().map_err(|_| "Account manager unavailable")?;
     active.take();
     let mut selected = SELECTED.lock().map_err(|_| "Account manager unavailable")?;
+    let mut authorization = AUTHORIZATION.lock().map_err(|_| "Account manager unavailable")?;
     if matches!(action, Action::Restore) {
         *selected = None;
+        *authorization = None;
     }
     let output = result.map_err(|_| "Cannot read account status.")?;
     let mut profile = decode(&output.stdout, output.status.code())?;
@@ -136,6 +149,8 @@ fn run(action: Action) -> Result<Profile, String> {
     // accidentally select another user's save folder.
     if profile.error.is_empty() || !profile.name.is_empty() {
         *selected = snapshot(&profile)?;
+        *authorization = (!profile.authorization.is_empty())
+            .then(|| (std::mem::take(&mut profile.authorization), profile.xuid.clone()));
     }
     profile.ready = selected.is_some();
     Ok(profile)
@@ -158,10 +173,12 @@ mod tests {
         bytes[..4].copy_from_slice(b"SMU1");
         let mut profile = Profile {
             name: "test".into(), xuid: String::new(), tag: String::new(), picture: String::new(),
-            error: String::new(), ready: false, snapshot: STANDARD.encode(&bytes),
+            error: String::new(), ready: false, snapshot: STANDARD.encode(&bytes), authorization: String::new(),
         };
         assert_eq!(snapshot(&profile).unwrap().unwrap().as_slice(), &bytes);
-        assert!(serde_json::to_value(&profile).unwrap().get("snapshot").is_none());
+        profile.authorization = "XBL3.0 x=1;token".into();
+        let view = serde_json::to_value(&profile).unwrap();
+        assert!(view.get("snapshot").is_none() && view.get("authorization").is_none());
         assert!(xbox_selector(&bytes).is_err());
         bytes[36..44].copy_from_slice(&u64::MAX.to_le_bytes());
         assert_eq!(xbox_selector(&bytes).unwrap(), &u64::MAX.to_le_bytes());
@@ -172,14 +189,16 @@ mod tests {
     #[test]
     fn reject_invalid_or_unexpected_helper_output() {
         for bytes in [
-            r#"{"name":"a","tag":"","xuid":"","picture":"","snapshot":"","error":"","token":"unexpected"}"#,
-            r#"{"name":"","tag":"a","xuid":"2","picture":"","snapshot":"","error":""}"#,
-            r#"{"name":"a","tag":"b","xuid":"0","picture":"","snapshot":"","error":""}"#,
-            r#"{"name":"a","tag":"b","xuid":"1","picture":"https://invalid.example","snapshot":"","error":""}"#,
+            r#"{"name":"a","tag":"","xuid":"","picture":"","snapshot":"","authorization":"","error":"","token":"unexpected"}"#,
+            r#"{"name":"","tag":"a","xuid":"2","picture":"","snapshot":"","authorization":"x","error":""}"#,
+            r#"{"name":"a","tag":"b","xuid":"0","picture":"","snapshot":"","authorization":"x","error":""}"#,
+            r#"{"name":"a","tag":"b","xuid":"1","picture":"https://invalid.example","snapshot":"","authorization":"x","error":""}"#,
+            r#"{"name":"a","tag":"b","xuid":"1","picture":"","snapshot":"","authorization":"","error":""}"#,
+            r#"{"name":"a","tag":"b","xuid":"1","picture":"","snapshot":"","authorization":"x\r\nInjected: y","error":""}"#,
         ] {
             assert!(decode(bytes.as_bytes(), Some(0)).is_err());
         }
-        let denied = br#"{"name":"a","tag":"","xuid":"","picture":"","snapshot":"","error":"Xbox denied"}"#;
+        let denied = br#"{"name":"a","tag":"","xuid":"","picture":"","snapshot":"","authorization":"","error":"Xbox denied"}"#;
         assert!(decode(denied, Some(0)).is_err());
         assert_eq!(decode(denied, Some(1)).unwrap().name, "a");
     }

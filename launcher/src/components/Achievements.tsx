@@ -38,8 +38,8 @@ const MEDAL_TONE: Record<Exclude<MedalFilter, "all">, string> = {
 };
 
 function catalogWarning(source: AchievementList["source"]) {
-  if (source === "offline") return "Add an OpenXBL key in Settings, then refresh to load the catalog.";
-  if (source === "failed") return "Could not load a complete catalog. Check your OpenXBL key and optional XUID in Settings, then refresh.";
+  if (source === "offline") return "Connect your Xbox profile in Accounts, then refresh to load the catalog.";
+  if (source === "failed") return "Could not load a complete catalog from Xbox. Check your Xbox profile in Accounts, then refresh.";
   return null;
 }
 

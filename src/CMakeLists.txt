@@ -292,8 +292,8 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/xgameruntime/achievements.cpp
     hle/xgameruntime/achievement_http.cpp
     hle/xgameruntime/achievement_art.cpp
-    hle/xgameruntime/openxbl.cpp
-    hle/xgameruntime/openxbl_http.cpp
+    hle/xgameruntime/xbl.cpp
+    hle/xgameruntime/xbl_http.cpp
     hle/xgameruntime/game_save.cpp
     hle/xgameruntime/game_save_store.h
     hle/xgameruntime/game_save_store.cpp
