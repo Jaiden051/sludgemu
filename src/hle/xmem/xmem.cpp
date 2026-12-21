@@ -1,6 +1,7 @@
 // xmem.dll: title memory management (virtual ranges, physical pages, default allocator).
 
 #include <windows.h>
+#include <stdlib.h>
 
 #include "common/log.h"
 #include "core/console_profile.h"
@@ -75,6 +76,37 @@ static MemAddressLimits limits_from_flags(u64 xflags, u32 alloc_type) {
     return l;
 }
 
+// Commits 64 KiB pages inside a reservation of them: each page without a frame gets a fresh one.
+static void* commit_64k_pages(void* base, usize size) {
+    MemRange r;
+    if (!mem_query_range(base, &r) || !(r.flags & MEM_RANGE_OWNS_PAGES))
+        return nullptr;
+    u8* lo = (u8*)ALIGN_DOWN((uptr)base, MEM_PAGE_SIZE);
+    u8* hi = (u8*)ALIGN_UP((uptr)base + size, MEM_PAGE_SIZE);
+    u64* pfns = (u64*)malloc(((u64)(hi - lo) >> MEM_PAGE_SHIFT) * sizeof(u64));
+    if (!pfns)
+        return nullptr;
+    bool ok = true;
+    for (u8* page = lo; ok && page < hi;) {
+        if (mem_is_mapped(page, MEM_PAGE_SIZE)) {
+            page += MEM_PAGE_SIZE;
+            continue;
+        }
+        u8* run_end = page + MEM_PAGE_SIZE;
+        while (run_end < hi && !mem_is_mapped(run_end, MEM_PAGE_SIZE))
+            run_end += MEM_PAGE_SIZE;
+        u64 count = (u64)(run_end - page) >> MEM_PAGE_SHIFT;
+        ok = mem_physical_alloc(count, pfns);
+        if (ok && !mem_map_physical(page, count, pfns)) {
+            mem_physical_free(count, pfns); // a failed map changes nothing
+            ok = false;
+        }
+        page = run_end;
+    }
+    free(pfns);
+    return ok ? base : nullptr;
+}
+
 void* xmem_virtual_alloc(void* base, usize size, u32 alloc_type, u64 xflags, u32 protect) {
     u32 cpu_prot = cpu_protect_from_console(protect);
     bool gpu = (xflags & XMEMF_GPU) || (protect & XMEM_PROT_GRAPHICS_MASK);
@@ -116,16 +148,23 @@ void* xmem_virtual_alloc(void* base, usize size, u32 alloc_type, u64 xflags, u32
         p = mem_reserve_placeholder(size, limits, range_flags, cpu_prot, xflags);
     } else if (alloc_type & XMEM_TYPE_PHYSICAL) {
         // As with plain VirtualAlloc, MEM_COMMIT without a base address implies MEM_RESERVE.
-        if (base || !(alloc_type & (MEM_RESERVE | MEM_COMMIT))) {
+        bool pages_64k = (alloc_type & XMEM_TYPE_64K_PAGES) == XMEM_TYPE_64K_PAGES;
+        if (base && (alloc_type & MEM_COMMIT) && pages_64k) {
+            p = commit_64k_pages(base, size);
+        } else if (base || !(alloc_type & (MEM_RESERVE | MEM_COMMIT))) {
             LOG_E("xmem", "unsupported physical allocation (base=%p type=0x%x xflags=0x%llx prot=0x%x)", base,
                   alloc_type, xflags, protect);
             SetLastError(ERROR_INVALID_PARAMETER);
             return nullptr;
-        }
-        if (alloc_type & MEM_COMMIT)
+        } else if (alloc_type & MEM_COMMIT) {
             p = mem_alloc_physical_backed(size, limits, range_flags, cpu_prot, xflags);
-        else
+        } else {
+            // Unless the title maps its own pages there, a reservation of 64 KiB pages gets them by
+            // committing, so it owns them.
+            if (pages_64k && !(xflags & XMEMF_MAPPABLE))
+                range_flags |= MEM_RANGE_OWNS_PAGES;
             p = mem_reserve_placeholder(size, limits, range_flags, cpu_prot, xflags);
+        }
     } else {
         u32 type = alloc_type & (MEM_RESERVE | MEM_COMMIT | MEM_TOP_DOWN | MEM_RESET | MEM_RESET_UNDO);
         p = mem_alloc_virtual(base, size, type, cpu_prot, limits, range_flags, xflags);
