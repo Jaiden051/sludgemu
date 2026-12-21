@@ -24,7 +24,7 @@ This repository includes no games or Microsoft GDK code or headers. Use only you
 3. Select **Add game**, choose a package folder or executable, then select **Play**. You can override the global settings for each game.
 
 <p align="center">
-  <img src="docs/images/launcher.png" width="800" alt="The stock sludgemu launcher with an empty library and the Add game button">
+  <img src="docs/images/launcher.png" width="800" alt="The sludgemu launcher showing a library of games and the Add game button">
 </p>
 
 **First run:** Shader compilation can cause hitches or skipped draws. sludgemu caches shaders between runs and may prepare them again after an emulator or driver update.
