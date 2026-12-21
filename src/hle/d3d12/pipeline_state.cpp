@@ -698,8 +698,8 @@ static bool read_stream(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, StreamPipe
 }
 
 // Container vertex shaders leave loading their inputs to the driver's fetch subroutine, which loads
-// each input layout element the shader has an input for (matched by semantic) into that input's
-// registers.
+// each input layout element the shader reads (matched by semantic) into four registers: inputs the code
+// never reads get none, so the ones it reads are packed in register order.
 static void fetch_layout(const D3D12_INPUT_LAYOUT_DESC& layout, const ConsoleContainerShader& vs,
                          ShaderInfo* info) {
     for (u32 i = 0; i < layout.NumElements && i < SHADER_MAX_VERTEX_ELEMENTS; i++) {
@@ -708,8 +708,11 @@ static void fetch_layout(const D3D12_INPUT_LAYOUT_DESC& layout, const ConsoleCon
             const ContainerInput& in = vs.inputs[k];
             if (in.semantic_index != e.SemanticIndex || _stricmp(in.semantic, e.SemanticName) != 0)
                 continue;
-            u32 vgpr = CONTAINER_FETCH_FIRST_VGPR + 4u * in.reg;
-            if (in.mask && vgpr + 4 <= 256) {
+            u32 rank = 0;
+            for (u32 j = 0; j < vs.input_count; j++)
+                rank += vs.inputs[j].used && vs.inputs[j].reg < in.reg;
+            u32 vgpr = CONTAINER_FETCH_FIRST_VGPR + 4u * rank;
+            if (in.used && vgpr + 4 <= 256) {
                 info->fetch_vgpr[i] = (u8)vgpr;
                 info->fetch_components[i] = in.mask & 8 ? 4 : in.mask & 4 ? 3 : in.mask & 2 ? 2 : 1;
             }
