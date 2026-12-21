@@ -145,8 +145,9 @@ static void set_watch_splits(Unit* u, u16 splits) {
 // at, and neither are a snapshot's there (a snapshot is a copy of the whole tile): sub-pages that join
 // the reach go up whole, never as changed dwords against the snapshot.
 
-// Eager units (gpu/eager_units.h): a unit copied back this often is made eager, where all GPU writes that
-// may reach it note their dwords (pages no other writes reach: see untracked_page).
+// Eager units (gpu/eager_units.h): promote after repeated copy backs, or sooner when a writer
+// submission is blocked behind the GPU wait. Only pages where all GPU writes note their dwords
+// qualify (see untracked_page).
 #define EAGER_COPYBACKS    4
 #define EAGER_COPYBACKS_MS 10000u
 
@@ -307,6 +308,7 @@ struct SegmentViewRefs {
 static struct {
     SRWLOCK lock;
     SRWLOCK download_lock;
+    volatile LONG waiting_writers; // admission pressure only; download_lock still orders every handoff
     bool live;
     Segment segments[PT_MAX_SEGMENTS];
     u32 active_segments[PT_MAX_SEGMENTS]; // indices of created segments, append-only under g_pt.lock
@@ -4226,7 +4228,11 @@ GpuPtWriter::GpuPtWriter(ID3D12CommandQueue* queue) {
     // pending flush is this submission's final preparation, after follow_fills and the drain's earlier
     // submit: it re-arms pages on_taken() gave back since, so work reserved before a handback and executed
     // after it runs prepared. Lock order as on_taken()'s: download_lock -> g_pt.lock -> g_submit_lock.
-    AcquireSRWLockShared(&g_pt.download_lock);
+    if (!TryAcquireSRWLockShared(&g_pt.download_lock)) {
+        InterlockedIncrement(&g_pt.waiting_writers);
+        AcquireSRWLockShared(&g_pt.download_lock);
+        InterlockedDecrement(&g_pt.waiting_writers);
+    }
     gpu_page_tables_submit_pending(queue);
 }
 
@@ -4634,7 +4640,9 @@ static void on_taken(const void* addr) {
         g_pt.counters.downloads++;
         g_pt.counters.downloads_by_route[dl_route]++;
         hot_note(g_pt.hot_dl, va, key, dl_route, (u32)(fault_wait_us / 1000));
-        // Copied back again and again while GPU work writes it: eager from now on, if it can be.
+        // A writer queued behind this handoff loses the GPU wait too. Don't wait for the usual
+        // repeat count in that case, but only accelerate a proven, complete copy back.
+        bool blocked_writer = fault_wait_us && (u->flags & UNIT_HOST_CURRENT) && g_pt.waiting_writers;
         u32 now = (u32)GetTickCount64();
         if (now - u->copybacks_since > EAGER_COPYBACKS_MS) {
             u->copybacks_since = now;
@@ -4644,7 +4652,8 @@ static void on_taken(const void* addr) {
         u16 writable = u->write_4k ? u->write_4k : 0xFFFFu;
         if (u->copybacks < EAGER_COPYBACKS)
             u->copybacks++;
-        if (u->copybacks >= EAGER_COPYBACKS && cur_host && (taken_mask & writable) == writable)
+        if ((blocked_writer || u->copybacks >= EAGER_COPYBACKS) && cur_host &&
+            (taken_mask & writable) == writable)
             make_eager(u, key, va, cur_host, g_pt.readback_mapped);
     }
     if (!u || !(u->flags & UNIT_TAKEN))
