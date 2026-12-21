@@ -123,6 +123,17 @@ void gpu_page_tables_submit_pending(ID3D12CommandQueue* queue);
 // Waits `queue` on the most recent already-submitted page-table work without flushing pending work.
 void gpu_page_tables_wait_submitted(ID3D12CommandQueue* queue);
 
+// Coverage epochs: whether a flush already published what a submission needs. A title submission needs
+// the CPU writes and translations made before its ExecuteCommandLists call; any gpu_page_tables_submit
+// that starts after the call began publishes all of them (it polls device writes, drains the watch reports
+// and flushes every listed unit). Take gpu_page_tables_epoch() when the call begins (it is never 0); once
+// gpu_page_tables_covers() says such a flush was submitted, gpu_page_tables_submit_pending() is all the
+// submission still needs (work listed since, pages on_taken() gave back), and work held back and handed to
+// the desktop queue later need not drain the watch reports of writes made after it was submitted.
+// covers(0) is false.
+u64 gpu_page_tables_epoch();
+bool gpu_page_tables_covers(u64 epoch);
+
 // Opportunistic consolidation of frame-read page-table tiles. The pool hands tiles of pages the GPU only
 // reads out of heaps of their own (gpu/tile_pool.h), so a heap goes back to D3D12 whole once its tiles are
 // unmapped and freed. `gpu_page_tables_request_pack(heaps)` notes that `heaps` whole frame-read heaps are

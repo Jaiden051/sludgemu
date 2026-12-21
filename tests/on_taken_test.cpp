@@ -2817,6 +2817,153 @@ static void run_fine_watches_taken_eager(ID3D12Device* device, ID3D12CommandQueu
     readback->Release();
 }
 
+// Coverage epochs: a full flush begun after a submission's call began publishes what that submission
+// needs (the CPU wrote it before the call), so the pending flush is all it still takes. A pending flush,
+// or a full flush begun before the call, covers nothing.
+static void run_coverage_epochs(ID3D12Device* device, ID3D12CommandQueue* queue, u32 slot,
+                                ID3D12CommandAllocator* allocator, ID3D12GraphicsCommandList* list) {
+    ID3D12Resource* readback = make_readback(device, PAGE_BYTES, 0xCD);
+    CHECK(readback != nullptr);
+    u8* page = reach_page(0x5A5A1234u);
+    if (!readback || !page)
+        return;
+    GpuAddress a = {};
+    bool pt = false;
+    CHECK(gpu_translate((u64)page, PAGE_BYTES, GPU_READ, &a, &pt));
+    CHECK(pt);
+    if (!pt)
+        return;
+    const u64 page_offset = a.offset;
+    read_tile(allocator, list, queue, slot, readback, a, page_offset); // uploaded and watched
+    CHECK(readback_equals(readback, page, PAGE_BYTES));
+    CHECK(!gpu_page_tables_covers(0));
+
+    // The CPU writes, then a call begins: nothing flushed since covers it.
+    *(volatile u32*)(page + 64) = 0x0C0FFEE1u;
+    u64 epoch = gpu_page_tables_epoch();
+    CHECK(epoch != 0);
+    CHECK(!gpu_page_tables_covers(epoch));
+    // A pending flush leaves the write's report for a full one: still not covered.
+    gpu_page_tables_submit_pending(queue);
+    CHECK(!gpu_page_tables_covers(epoch));
+    // A full flush begun now on another queue covers the call, and the write went up with it: the call's
+    // submission reads it after only the pending flush, whose wait is this queue's only one for that work.
+    D3D12_COMMAND_QUEUE_DESC other_desc = {D3D12_COMMAND_LIST_TYPE_COMPUTE};
+    ID3D12CommandQueue* other = nullptr;
+    CHECK(SUCCEEDED(device->CreateCommandQueue(&other_desc, IID_PPV_ARGS(&other))));
+    u32 other_slot = other ? gpu_queue_register(other) : GPU_NO_QUEUE;
+    CHECK(other_slot != GPU_NO_QUEUE);
+    if (other_slot == GPU_NO_QUEUE)
+        return;
+    gpu_page_tables_submit(other);
+    CHECK(gpu_page_tables_covers(epoch));
+    gpu_page_tables_submit_pending(queue);
+    CHECK(SUCCEEDED(allocator->Reset()));
+    CHECK(SUCCEEDED(list->Reset(allocator, nullptr)));
+    list->CopyBufferRegion(readback, 0, a.buffer, page_offset, PAGE_BYTES);
+    CHECK(SUCCEEDED(list->Close()));
+    ID3D12CommandList* lists[] = {list};
+    gpu_queue_wait(slot, gpu_queue_execute(queue, slot, 1, lists));
+    CHECK(tile_dword(readback, 64) == 0x0C0FFEE1u);
+    CHECK(readback_equals(readback, page, PAGE_BYTES));
+
+    // A call begun after that flush isn't covered by it; the next full flush covers it, also when it finds
+    // nothing left to do.
+    u64 later = gpu_page_tables_epoch();
+    CHECK(later > epoch);
+    CHECK(!gpu_page_tables_covers(later));
+    gpu_page_tables_submit(queue);
+    CHECK(gpu_page_tables_covers(later));
+    gpu_queue_unregister(other_slot);
+    other->Release();
+    readback->Release();
+}
+
+// Submissions on two queues from two threads at once, with fence signals between them, while this thread
+// takes handed points: the driver calls run outside the shared submission lock, so a number signaled out
+// of order, a handed point that goes back, or a lock-order deadlock between the queues' locks and the
+// shared one would show here.
+#define PARALLEL_SUBMISSIONS 400
+
+struct ParallelSubmitter {
+    ID3D12CommandQueue* queue;
+    u32 slot;
+    ID3D12Fence* fence;
+    u64 first;
+    u64 last;
+    bool ordered; // each number was the one after the number before
+};
+
+static DWORD WINAPI parallel_submitter(void* context) {
+    ParallelSubmitter* s = (ParallelSubmitter*)context;
+    s->ordered = true;
+    for (u32 i = 1; i <= PARALLEL_SUBMISSIONS; i++) {
+        u64 number = gpu_queue_execute(s->queue, s->slot, 0, nullptr);
+        if (i == 1)
+            s->first = number;
+        else if (number != s->last + 1)
+            s->ordered = false;
+        s->last = number;
+        gpu_queue_signal_on(s->queue, s->fence, i);
+    }
+    return 0;
+}
+
+static void run_parallel_submissions(ID3D12Device* device) {
+    ParallelSubmitter subs[2] = {};
+    bool ready = true;
+    for (u32 i = 0; i < 2; i++) {
+        D3D12_COMMAND_QUEUE_DESC qd = {i ? D3D12_COMMAND_LIST_TYPE_COMPUTE : D3D12_COMMAND_LIST_TYPE_DIRECT};
+        ready = ready && SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&subs[i].queue)));
+        subs[i].slot = ready ? gpu_queue_register(subs[i].queue) : GPU_NO_QUEUE;
+        ready = ready && subs[i].slot != GPU_NO_QUEUE &&
+                SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&subs[i].fence)));
+    }
+    CHECK(ready);
+    HANDLE threads[2] = {};
+    for (u32 i = 0; ready && i < 2; i++) {
+        threads[i] = CreateThread(nullptr, 0, parallel_submitter, &subs[i], 0, nullptr);
+        ready = threads[i] != nullptr;
+    }
+    CHECK(ready);
+    if (ready) {
+        u64 seen[2] = {};
+        bool grows = true;
+        while (WaitForMultipleObjects(2, threads, TRUE, 0) == WAIT_TIMEOUT) {
+            GpuRetirePoint point = {};
+            gpu_handed_point(&point);
+            for (u32 i = 0; i < 2; i++) {
+                grows = grows && point.after[subs[i].slot] >= seen[i];
+                seen[i] = point.after[subs[i].slot];
+            }
+        }
+        CHECK(grows);
+        GpuRetirePoint after = {};
+        gpu_handed_point(&after);
+        for (u32 i = 0; i < 2; i++) {
+            CHECK(subs[i].ordered);
+            CHECK(subs[i].last == subs[i].first + PARALLEL_SUBMISSIONS - 1);
+            CHECK(after.after[subs[i].slot] == subs[i].last); // all handed, nothing past them
+            gpu_queue_wait(subs[i].slot, subs[i].last);
+            CHECK(gpu_queue_completed(subs[i].slot) >= subs[i].last);
+            // Each signal followed its submission on the queue: the last one is the fence's value.
+            CHECK(subs[i].fence->GetCompletedValue() == PARALLEL_SUBMISSIONS);
+        }
+    }
+    for (u32 i = 0; i < 2; i++) {
+        if (threads[i]) {
+            WaitForSingleObject(threads[i], INFINITE);
+            CloseHandle(threads[i]);
+        }
+        if (subs[i].slot != GPU_NO_QUEUE)
+            gpu_queue_unregister(subs[i].slot);
+        if (subs[i].fence)
+            subs[i].fence->Release();
+        if (subs[i].queue)
+            subs[i].queue->Release();
+    }
+}
+
 int main(int argc, char** argv) {
     bool tile_reclaim = false;
     test_fail_page = argc == 2 && strcmp(argv[1], "--fail-page") == 0;
@@ -3202,6 +3349,8 @@ int main(int argc, char** argv) {
     run_bounded_list_translations(device, queue, slot, allocator, list);
     run_fine_watches(device, queue, slot, allocator, list);
     run_fine_watches_taken_eager(device, queue, slot, allocator, list);
+    run_coverage_epochs(device, queue, slot, allocator, list);
+    run_parallel_submissions(device);
 
     // The page tables' tiles are the only domain this test allocates, and the class's live/pending
     // split adds up to its used tiles.

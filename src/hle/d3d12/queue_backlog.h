@@ -45,6 +45,7 @@ struct BacklogOp {
     u64 after;
     u64 number; // EXECUTE, DEFERRED, UPLOAD, PRESENT: the queue submission reserved (gpu_queue_reserve)
     u64 upload_gen;     // texture_sync_release_gen() captured before full drain at submit (0 = force upload)
+    u64 pt_epoch;       // EXECUTE, DEFERRED: the page tables' coverage epoch of the call that held it (0 = none)
     ID3D12Fence* fence; // SIGNAL / WAIT: referenced
     u64 value;
     DeferredDispatch* deferred; // DEFERRED: referenced

@@ -90,7 +90,7 @@ void gpu_queue_unregister(u32 slot);
 bool gpu_clock_calibration(u64* gpu, u64* gpu_frequency, u64* cpu);
 u64 gpu_queue_submitted(u32 slot); // returns the submission's number
 // Executes `lists` (none: a submission of nothing) on `queue`, registered in `slot`, and counts the
-// submission in one step, so a retire point taken meanwhile includes work already handed to the queue.
+// submission before the driver call, so a retire point or handed point taken meanwhile includes it.
 // Returns the submission's number (0 for a queue without a slot, whose work runs uncounted).
 u64 gpu_queue_execute(ID3D12CommandQueue* queue, u32 slot, u32 count, ID3D12CommandList* const* lists);
 
@@ -171,8 +171,9 @@ struct GpuRetirePoint {
 };
 void gpu_retire_point(GpuRetirePoint* out);
 bool gpu_retire_point_reached(const GpuRetirePoint& point);
-// The point of the work handed to the queues so far: unlike gpu_retire_point, numbers reserved for work held
-// back (see the console queue backlog) aren't in it. Handed work only waits for other handed work (see
+// The point of the work handed to the queues so far, a submission still in the driver's ExecuteCommandLists
+// included: unlike gpu_retire_point, numbers reserved for work held back (see the console queue backlog)
+// aren't in it. Handed work only waits for other handed work (see
 // gpu_fence_wait_covered), so a thread may wait for this point without waiting for anything it would do.
 void gpu_handed_point(GpuRetirePoint* out);
 // Waits until `point` is reached, at most until the absolute GetTickCount64 deadline `deadline_ms`

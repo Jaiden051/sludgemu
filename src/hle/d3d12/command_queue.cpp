@@ -368,9 +368,11 @@ static void follow_fills(ID3D12CommandQueue* desktop) {
 // prior CPU writes (and any mid-call CPU-to-GPU fence release flushes via gpu_page_tables_release()).
 // Later flushes use gpu_page_tables_submit_pending(): pages a CPU fault gave back via on_taken()
 // (g_pt.work) or other direct page-table work still flush immediately, while concurrent watch-end
-// reports stay on the shared-lock fast path and only wait on the last page-table submission. Queue
-// lock held.
-static void submit_tiles_and_pt(ID3D12CommandQueue* desktop, bool* pt_synced = nullptr) {
+// reports stay on the shared-lock fast path and only wait on the last page-table submission. The first
+// one is skipped too when a full flush begun after the work's ExecuteCommandLists call (`pt_epoch`, see
+// gpu_page_tables_covers) was submitted already: the writes it needs went up with that flush, and the
+// pending flush (GpuPtWriter) waits for it. Queue lock held.
+static void submit_tiles_and_pt(ID3D12CommandQueue* desktop, bool* pt_synced, u64 pt_epoch) {
     if (prof_enabled()) {
         u64 t0 = prof_now_qpc();
         target_tiles_submit(); // textures recorded into the lists get their tiles first
@@ -381,9 +383,12 @@ static void submit_tiles_and_pt(ID3D12CommandQueue* desktop, bool* pt_synced = n
     // First preparation in a drain publishes and polls, later ones skip that; the pending flush after
     // follow_fills is the GpuPtWriter's, so it need not be repeated here.
     if (!pt_synced || !*pt_synced) {
-        gpu_page_tables_submit(desktop);
-        if (pt_synced)
-            *pt_synced = true;
+        // Covered work leaves the drain unsynced: what covers it need not cover the drain's later work.
+        if (!gpu_page_tables_covers(pt_epoch)) {
+            gpu_page_tables_submit(desktop);
+            if (pt_synced)
+                *pt_synced = true;
+        }
     }
     follow_fills(desktop);
 }
@@ -398,10 +403,19 @@ static void run_execute_batch(BacklogOp* const* ops, u32 op_count, void* ctx_ptr
     ID3D12CommandList* merged[BACKLOG_LISTS];
     IUnknown* to_retire[BACKLOG_LISTS];
     u32 total_lists = 0;
+    // The newest epoch of the calls that held the lists: a flush begun after the newest call began after
+    // all of them. 0 (a list held outside a call) stays 0: never covered.
+    u64 pt_epoch = 0;
+    bool pt_epoch_known = true;
     for (u32 i = 0; i < op_count; i++) {
         const BacklogOp& op = *ops[i];
-        if (op.count && !op.internal)
+        if (op.count && !op.internal) {
             any_non_internal = true;
+            if (!op.pt_epoch)
+                pt_epoch_known = false;
+            else if (op.pt_epoch > pt_epoch)
+                pt_epoch = op.pt_epoch;
+        }
         if (!ctx->uploaded && backlog_op_needs_uploads(self, op))
             need_uploads = true;
         for (u32 j = 0; j < op.count; j++) {
@@ -419,7 +433,7 @@ static void run_execute_batch(BacklogOp* const* ops, u32 op_count, void* ctx_ptr
     }
     u64 final_number = ops[op_count - 1]->number;
     if (any_non_internal)
-        submit_tiles_and_pt(self->desktop, &ctx->pt_synced);
+        submit_tiles_and_pt(self->desktop, &ctx->pt_synced, pt_epoch_known ? pt_epoch : 0);
     {
         // Execute and signal only (retire/report below are outside). Internal fence-value lists write
         // through a window, not the page tables, so they take no admission.
@@ -488,7 +502,7 @@ static void run_op(BacklogOp& op, void* ctx_ptr) {
         u32 entry;
         ID3D12CommandList* list = record_deferred(self, op.deferred, &entry);
         if (list)
-            submit_tiles_and_pt(self->desktop, &ctx->pt_synced);
+            submit_tiles_and_pt(self->desktop, &ctx->pt_synced, op.pt_epoch);
         {
             // Execute and signal only.
             GpuPtWriter writer(list ? self->desktop : nullptr);
@@ -744,7 +758,7 @@ static u64 submit(ConsoleCommandQueue* self, u32 count, ID3D12CommandList* const
     bool ready = after_slot == GPU_NO_QUEUE || gpu_queue_reached(after_slot, after_generation, after);
     if (!self->backlog.count && ready) {
         if (count && !internal)
-            submit_tiles_and_pt(self->desktop, pt_synced);
+            submit_tiles_and_pt(self->desktop, pt_synced, self->pt_epoch);
         GpuPtWriter writer(count && !internal ? self->desktop : nullptr);
         return gpu_queue_execute(self->desktop, self->slot, count, lists);
     }
@@ -755,7 +769,7 @@ static u64 submit(ConsoleCommandQueue* self, u32 count, ID3D12CommandList* const
         if (!ready)
             gpu_queue_wait(after_slot, after);
         if (count && !internal)
-            submit_tiles_and_pt(self->desktop, pt_synced);
+            submit_tiles_and_pt(self->desktop, pt_synced, self->pt_epoch);
         GpuPtWriter writer(count && !internal ? self->desktop : nullptr);
         return gpu_queue_execute(self->desktop, self->slot, count, lists);
     }
@@ -766,6 +780,7 @@ static u64 submit(ConsoleCommandQueue* self, u32 count, ID3D12CommandList* const
     op->after_generation = after_generation;
     op->after = after;
     op->upload_gen = upload_gen;
+    op->pt_epoch = self->pt_epoch;
     for (u32 i = 0; i < count; i++) {
         lists[i]->AddRef();
         op->lists[i] = lists[i];
@@ -929,6 +944,7 @@ static u64 submit_deferred(ConsoleCommandQueue* self, DeferredDispatch* d, Submi
         op->after_generation = batch->after_generation;
         op->after = batch->after;
         op->upload_gen = batch->upload_gen;
+        op->pt_epoch = self->pt_epoch;
         deferred_dispatch_add_ref(d);
         op->deferred = d;
         op->held_since = deferred_dispatch_ready(d) ? 0 : shader_wait_now_us();
@@ -961,6 +977,8 @@ static u64 submit_deferred(ConsoleCommandQueue* self, DeferredDispatch* d, Submi
 static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT count,
                                                ConsoleCommandList* const* lists) {
     cpu_steer_render_thread();
+    // Before anything of this call: the CPU writes and translations its work needs were made before it.
+    u64 pt_epoch = gpu_page_tables_epoch();
     // Opportunistic frame-read heap packing requested under memory pressure (see relieve_video_memory):
     // tries the page-table locks, never waits, and does nothing when nothing is requested. Called here
     // with no lock held, before any of this submission's own locks.
@@ -1011,6 +1029,7 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
     } else {
         AcquireSRWLockExclusive(&self->lock);
     }
+    self->pt_epoch = pt_epoch;
     backlog_run(self, tile_uploads_done && tile_uploads_drained); // what can go now goes first
     if (!tile_uploads_done)
         upload_textures(self);
@@ -1170,6 +1189,7 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
             }
         }
     }
+    self->pt_epoch = 0; // other entry points flush in full
     ReleaseSRWLockExclusive(&self->lock);
     // Structures the lists — or a mapping change since — dropped: after the work given now. Every
     // submission, built structures or not, so drops retire during trace-only stretches too instead of

@@ -65,6 +65,10 @@ struct ConsoleCommandQueue {
     GpuRing scratch; // detiled texture data on its way into textures
     GpuRing staging; // an upload ring
     QueueBacklog backlog;
+    // The page tables' coverage epoch (gpu_page_tables_epoch) of the ExecuteCommandLists call holding the
+    // lock, 0 outside one: its submissions skip the full page-table flush once a flush begun after the call
+    // began is submitted, and work it holds back carries it.
+    u64 pt_epoch;
     // Debug events begun and not ended yet, and which of the innermost 64 reached the desktop queue (bit
     // per depth): events begun while work is held back are left out, and so must their ends be.
     u32 event_depth;

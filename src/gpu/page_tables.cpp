@@ -3876,9 +3876,36 @@ static void report(const Counters& now, const Counters& then, u64 ms, u32 snapsh
     report_hot("up", hot_up, false);
 }
 
+// Coverage epochs (see gpu_page_tables_epoch). A full flush (polling device writes, draining the watch
+// reports) takes the next epoch before it polls, so all a submission that took an older epoch needs was
+// there for it to find: device writes finished before the poll, reports pushed and units listed before it
+// took the lock (the epoch is taken with a locked increment, ordered after the submission's locked read).
+// Once its work is submitted (last_submission set, under the lock) it raises g_pt_covered to its epoch.
+// Full flushes may finish out of epoch order, so covered only ever grows.
+static volatile LONG64 g_pt_epoch = 1;
+static volatile LONG64 g_pt_covered = 0;
+
+static void publish_covered(LONG64 epoch) {
+    for (LONG64 seen = g_pt_covered; seen < epoch;) {
+        LONG64 prev = InterlockedCompareExchange64(&g_pt_covered, epoch, seen);
+        if (prev == seen)
+            break;
+        seen = prev;
+    }
+}
+
+u64 gpu_page_tables_epoch() {
+    return (u64)InterlockedCompareExchange64(&g_pt_epoch, 0, 0);
+}
+
+bool gpu_page_tables_covers(u64 epoch) {
+    return epoch && g_pt.live && (u64)InterlockedCompareExchange64(&g_pt_covered, 0, 0) > epoch;
+}
+
 // Flushes what is pending and returns the page table work submitted so far. Under the lock: another
 // thread's flush may hold what the caller's work needs and not be submitted yet.
 static u64 flush(bool poll = true, bool flush_watches = true) {
+    LONG64 epoch = poll && flush_watches ? InterlockedIncrement64(&g_pt_epoch) : 0;
     if (poll)
         mem_poll_device_writes(); // writes finished since go up now
     u64 now_ms = GetTickCount64();
@@ -3903,6 +3930,9 @@ static u64 flush(bool poll = true, bool flush_watches = true) {
     if (!pt_flush_needed(flush_watches, g_pt_watch_inbox.pending != 0, work_pending(),
                          now_ms - g_pt.report_ms >= REPORT_MS)) {
         u64 last = g_pt.last_submission;
+        // Nothing reported, listed or polled is left over: what the epoch covers went up by `last`.
+        if (epoch)
+            publish_covered(epoch);
         ReleaseSRWLockShared(&g_pt.lock);
         if (lock_t0)
             prof_record(PROF_PT_LOCK_WAIT, prof_qpc_to_us(lock_ticks), 0, "gpu", "PTLockWait");
@@ -3918,6 +3948,8 @@ static u64 flush(bool poll = true, bool flush_watches = true) {
         if (work_pending())
             flush_locked();
     }
+    if (epoch)
+        publish_covered(epoch); // drained and flushed: what it covers went up by last_submission
     u64 last = g_pt.last_submission;
     if (now_ms - g_pt.report_ms >= REPORT_MS) {
         now = g_pt.counters;
