@@ -141,8 +141,9 @@ D3D12_BARRIER_LAYOUT console_layout_from_state(u32 state) {
         return D3D12_BARRIER_LAYOUT_COPY_DEST;
     if (state & D3D12_RESOURCE_STATE_RESOLVE_DEST)
         return D3D12_BARRIER_LAYOUT_RESOLVE_DEST;
-    // Read states can combine.
-    if (state & D3D12_RESOURCE_STATE_DEPTH_READ)
+    // Read states can combine. Desktop's depth read layout allows no other access: with shader or copy reads
+    // depth is read in the generic read layout.
+    if (state == D3D12_RESOURCE_STATE_DEPTH_READ)
         return D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ;
     if (state == D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE)
         return D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE;
