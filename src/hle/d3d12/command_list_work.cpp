@@ -1215,12 +1215,16 @@ static void flush_eager_units(ConsoleCommandList* self) {
 }
 
 static void write_bottom_of_pipe(ConsoleCommandList* self, u64 dst, u64 value, u32 words) {
-    flush_eager_units(self);
+    // With nothing recorded since the last signal, what it flushed is all there is.
+    bool signal_only = !self->desktop.used && self->segment_count > 1 &&
+                       self->segments[self->segment_count - 2].sync == LIST_SYNC_SIGNAL;
+    if (!signal_only)
+        flush_eager_units(self);
     u32 halves[2] = {(u32)value, (u32)(value >> 32)};
     write_values(self, dst, halves, words, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT);
     ID3D12Fence* fence = words == 2 ? console_sync_fence(dst) : nullptr;
-    if (fence)
-        list_split(self, LIST_SYNC_SIGNAL, fence, value, 0);
+    if (fence && list_split(self, LIST_SYNC_SIGNAL, fence, value, 0))
+        self->segments[self->segment_count - 2].signal_only = signal_only;
 }
 
 // Flags of 64-bit value writes asking for a clock value in place of the immediate one (which titles

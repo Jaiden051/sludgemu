@@ -1288,7 +1288,8 @@ static HRESULT begin_segment(ConsoleCommandList* self, u32 index) {
     seg.fence = nullptr;
     seg.deferred = nullptr;
     seg.closed = false;
-    self->desktop = seg.list;
+    seg.signal_only = false;
+    self->desktop = {seg.list, false};
     self->segment_count = index + 1;
     console_allocator_segment_recorded(self->allocator); // only successful segments count
     return S_OK;
@@ -1331,7 +1332,9 @@ static void release_segment_refs(ConsoleCommandList* self, bool free_arrays = fa
 // submissions (see ListSegment::closed), logged with what desktop D3D12 said.
 static void close_segment(ConsoleCommandList* self) {
     ListSegment& seg = self->segments[self->segment_count - 1];
-    if (self->type != D3D12_COMMAND_LIST_TYPE_COPY && self->type != D3D12_COMMAND_LIST_TYPE_BUNDLE)
+    seg.empty = !self->desktop.used;
+    if (!seg.empty && self->type != D3D12_COMMAND_LIST_TYPE_COPY &&
+        self->type != D3D12_COMMAND_LIST_TYPE_BUNDLE)
         gpu_directory_report(self->desktop, false);
     gpu_dred_close_list(self->desktop);
     HRESULT hr = self->desktop->Close();
@@ -1362,6 +1365,7 @@ static bool split(ConsoleCommandList* self, const ListSegment& between) {
         return false;
     }
     apply_state(self);
+    self->desktop.used = false; // state alone does nothing
     return true;
 }
 

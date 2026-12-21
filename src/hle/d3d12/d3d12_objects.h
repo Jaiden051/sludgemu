@@ -346,6 +346,18 @@ enum ListSyncKind : u8 {
 
 struct DeferredDispatch;
 
+// The desktop list being recorded. Any use of it counts as work recorded, so what is unused is surely empty.
+struct RecordingList {
+    ID3D12GraphicsCommandList8* list;
+    bool used;
+
+    operator ID3D12GraphicsCommandList8*() {
+        used = true;
+        return list;
+    }
+    ID3D12GraphicsCommandList8* operator->() { return *this; }
+};
+
 struct ListSegment {
     ID3D12GraphicsCommandList8* list;
     ListSyncKind sync;  // between this part and the next (none after the last)
@@ -355,6 +367,8 @@ struct ListSegment {
     DeferredDispatch* deferred; // LIST_SYNC_DEFERRED: the dispatch (referenced)
     // Closed successfully: executing a list whose Close failed removes the device.
     bool closed;
+    bool empty;       // nothing but state recorded: left out of submissions
+    bool signal_only; // follows a signal and only writes the value of its own: both go after one submission
     // Strong references keeping baked desktop addresses valid until this segment's recording is
     // reset/destroyed: private window buffers whose VAs were encoded into the segment (root
     // descriptors, inherited bundle segments), and executed bundle desktop lists themselves.
@@ -390,7 +404,7 @@ struct ConsoleCommandList {
 
     // The desktop list recording goes to: the last segment's. Console lists split where the GPU
     // signals or waits on a fence in memory, which desktop D3D12 only does between lists.
-    ID3D12GraphicsCommandList8* desktop;
+    RecordingList desktop;
     ListSegment* segments; // segment_capacity desktop lists, reused across resets
     u32 segment_count;
     u32 segment_capacity;
