@@ -257,6 +257,17 @@ static void test_offline_fallback() {
     CHECK(FAILED(hr) && hr != E_INVALIDARG && stage == SignInStage::Provider);
     SaveOwner owner;
     CHECK(xuser_save_owner(nullptr, &owner) == S_OK && !wcscmp(owner.folder, L"0009000000000001"));
+
+    // The host user's name is cut to whole characters that fit both the modern and classic gamertag.
+    xuser_name_offline(L"Jaiden");
+    CHECK(!strcmp(g_account.tags[0], "Jaiden") && !strcmp(g_account.tags[3], "Jaiden") && !g_account.tags[2][0]);
+    xuser_name_offline(L"AVeryLongWindowsName");
+    CHECK(!strcmp(g_account.tags[1], "AVeryLongWin"));
+    xuser_name_offline(L"\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9\u00e9"); // two bytes each
+    CHECK(!strcmp(g_account.tags[0], "\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9"));
+    xuser_name_offline(L"");
+    CHECK(g_account.tags[0][0]);
+    xuser_name_offline(L"Player");
 }
 
 static void test_selection(TaskQueue* queue) {

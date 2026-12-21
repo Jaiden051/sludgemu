@@ -2112,6 +2112,41 @@ static void test_wave64_lane_reads() {
     }
 }
 
+// A copy of J interpolates as J where it is the copy that reaches the interpolation, though lanes that
+// skip it (the if before an else) reuse its register on the way there; not where only other values do.
+static void test_copied_barycentrics() {
+    ShaderInfo info = pixel_info();
+    {
+        static const u32 k_program[] = {
+            0x7e0e0301,             // v_mov_b32 v7, v1
+            0xbf880001,             // s_cbranch_execz 1
+            0x200e0801,             // v_max_f32 v7, s1, v4
+            0xc8080700,             // v_interp_p1_f32 v2, v0, attr1.w
+            0xc8090707,             // v_interp_p2_f32 v2, v7, attr1.w
+            0xf800180f, 0x07070202, // exp mrt0, v2, v2, v7, v7 done vm
+            0xbf810000,             // s_endpgm
+        };
+        Asm a = {};
+        put_words(a, k_program, ARRAY_COUNT(k_program));
+        CHECK(translate(a, info));
+        CHECK(g_out.ps_attribute_mask == 1u << 1);
+    }
+    {
+        static const u32 k_program[] = {
+            0x7e0e0301,             // v_mov_b32 v7, v1
+            0x200e0801,             // v_max_f32 v7, s1, v4
+            0xc8080700,             // v_interp_p1_f32 v2, v0, attr1.w
+            0xc8090707,             // v_interp_p2_f32 v2, v7, attr1.w
+            0xf800180f, 0x02020202, // exp mrt0, v2, v2, v2, v2 done vm
+            0xbf810000,             // s_endpgm
+        };
+        Asm a = {};
+        put_words(a, k_program, ARRAY_COUNT(k_program));
+        CHECK(!translate(a, info));
+        CHECK(error_has("interpolation with unknown barycentrics v7"));
+    }
+}
+
 // Attributes holding two 16-bit values per dword: each half is interpolated from the vertices' values
 // (the attribute is declared flat), next to an attribute interpolated as 32-bit floats as declared.
 static void test_half_interpolation() {
@@ -2617,6 +2652,7 @@ void test_shader_translate() {
     test_raw_view_bias();
     test_image_descriptors();
     test_wave64_emission();
+    test_copied_barycentrics();
     test_half_interpolation();
     test_spills_apart();
     test_lds_size();

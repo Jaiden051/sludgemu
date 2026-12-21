@@ -184,13 +184,19 @@ pub fn sludgemu_exe() -> Result<PathBuf, String> {
 
 /// Re-validates the title at launch time: the package configuration may
 /// have changed since the title was added, so the canonical package and
-/// executable are resolved fresh (plain executable name, containment,
-/// MAX_PATH) and the resolved executable is what gets launched.
+/// executable are resolved fresh (executable path inside the package,
+/// MAX_PATH). A package is launched by its folder: the native side reads
+/// MicrosoftGame.Config beside the path it is given, and the executable may
+/// sit in a subfolder of the package.
 fn resolve_launch_target(entry: &TitleEntry) -> Result<PathBuf, String> {
     let resolved = crate::title::resolve_for_add(Path::new(&entry.path_label))?;
     check_max_path(&resolved.dir, "Title")?;
     check_max_path(&resolved.exe_path, "Title executable")?;
-    Ok(resolved.exe_path)
+    Ok(if resolved.kind == "package" {
+        resolved.dir
+    } else {
+        resolved.exe_path
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]

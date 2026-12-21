@@ -697,8 +697,9 @@ void layout_ps_inputs(Translator& t);
 // Whether the program reads `reg` before writing it, taken in program order (input VGPRs are read where
 // the program starts, before their registers are reused).
 bool vgpr_live_in(const Translator& t, u32 reg, bool relative = true);
-// The interpolation the I/J VGPR pair holding `reg` stands for, INTERP_NONE if none.
-Interpolation interpolation_of(const Translator& t, u32 reg);
+// The interpolation the I/J VGPR pair holding `reg` where instruction `at` reads it stands for, INTERP_NONE
+// if none.
+Interpolation interpolation_of(const Translator& t, u32 reg, u32 at);
 // Raw dword vertex fetches read their element as this many 32-bit unsigned integers (a DXGI_FORMAT).
 u32 raw_element_format(u32 components);
 

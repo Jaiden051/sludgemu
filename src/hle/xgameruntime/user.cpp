@@ -116,6 +116,28 @@ static bool WINAPI XUserUnregisterForDefaultAudioEndpointUtf16Changed(RuntimeSel
 //
 // Only startup selects the backend. Signing out never silently selects the offline profile.
 AccountProvider g_account = {AccountKind::Offline, {}, LOCAL_USER_XUID, {"Player", "Player", "", "Player"}};
+
+// The offline profile goes by the host user's name, cut to whole characters that fit every gamertag
+// component: a modern gamertag holds 12 characters and a classic one 15 bytes.
+void xuser_name_offline(const wchar_t* name) {
+    char tag[16]; // the classic component's capacity, terminator included
+    int bytes = 0;
+    for (u32 chars = 0; *name && chars < 12; ++chars) {
+        int units = IS_HIGH_SURROGATE(name[0]) && IS_LOW_SURROGATE(name[1]) ? 2 : 1;
+        int n = WideCharToMultiByte(CP_UTF8, 0, name, units, tag + bytes, (int)sizeof(tag) - 1 - bytes, nullptr,
+                                    nullptr);
+        if (!n)
+            break;
+        bytes += n;
+        name += units;
+    }
+    if (g_account.kind != AccountKind::Offline || !bytes)
+        return;
+    tag[bytes] = 0;
+    for (u32 part : {0u, 1u, 3u})
+        memcpy(g_account.tags[part], tag, bytes + 1);
+}
+
 static ThreadSlot g_callback_hold;
 static constexpr u64 LOCAL_USER_LOCAL_ID = 1;
 static u64 g_pad_user = LOCAL_USER_LOCAL_ID;

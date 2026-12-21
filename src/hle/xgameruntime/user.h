@@ -22,6 +22,7 @@ struct AccountProvider {
 };
 extern AccountProvider g_account;
 bool xuser_read_profile(HANDLE pipe);
+void xuser_name_offline(const wchar_t* name);
 bool xuser_read_selector(HANDLE pipe, u64* selected);
 HRESULT xuser_sign_in(const wchar_t* exe_dir, const char* title_id, u64 selected = 0, SignInStage* failure = nullptr);
 // Immutable after startup. Player one owns the virtual keyboard controller.

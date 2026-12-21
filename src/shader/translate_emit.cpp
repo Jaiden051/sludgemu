@@ -2,6 +2,7 @@
 // control flow.
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "shader/console_pipeline.h"
@@ -510,32 +511,74 @@ static bool writes_vgpr(const Translator& t, const RdnaInst& in, u32 reg) {
            (relative_vgpr_dst(in.op) && reg < t.vgpr_count); // a relative destination: any of them
 }
 
-// The register `reg` copies where the program writes it once only, with a plain move from a VGPR it hasn't
-// written yet (an input VGPR, as the program started with it); `reg` itself otherwise. Compilers copy
-// barycentrics so before reusing their registers.
-static u32 copied_input(const Translator& t, u32 reg) {
-    const Program& p = t.program;
-    u32 source = reg, writes = 0;
-    for (u32 i = 0; i < p.count; i++) {
-        const RdnaInst& in = p.insts[i];
-        if (!writes_vgpr(t, in, reg))
-            continue;
-        if (++writes > 1)
-            return reg;
-        const RdnaOperand& s = in.src[0];
-        if (in.op != OP_V_MOV_B32 || s.kind != OPND_VGPR || s.abs || s.neg || in.has_dpp || in.has_sdwa ||
-            in.dst[0].reg != reg)
-            return reg;
-        for (u32 k = 0; k < i; k++)
-            if (writes_vgpr(t, p.insts[k], s.reg))
-                return reg;
-        source = s.reg;
-    }
-    return source;
+#define NO_WRITE    (~0u) // the program's starting value reaches
+#define MIXED_WRITE (~1u) // different writes reach
+
+// Whether `in` copies a VGPR unchanged into `reg`.
+static bool plain_copy(const RdnaInst& in, u32 reg) {
+    const RdnaOperand& s = in.src[0];
+    return in.op == OP_V_MOV_B32 && s.kind == OPND_VGPR && !s.abs && !s.neg && !in.has_dpp && !in.has_sdwa &&
+           in.dst[0].reg == reg;
 }
 
-// The interpolation an I/J VGPR pair stands for (also through a copy, see copied_input).
-Interpolation interpolation_of(const Translator& t, u32 reg) {
+// The instruction whose write of `reg` reaches instruction `at` on every path to it, NO_WRITE where none
+// does, MIXED_WRITE where they differ: walking back from `at`, each path stops at its nearest write. With
+// `copies_only`, paths whose nearest write is not a plain copy are left out.
+static u32 reaching_write(const Translator& t, u32 reg, u32 at, bool copies_only) {
+    const Program& p = t.program;
+    bool* seen = (bool*)calloc(p.block_count, 1);
+    u32* pending = (u32*)malloc(p.block_count * sizeof(u32));
+    u32 found = MIXED_WRITE;
+    if (seen && pending) {
+        bool any = false;
+        u32 count = 0, b = p.block_of[at], end = at;
+        for (;;) {
+            u32 i = end;
+            while (i > p.blocks[b].first && !writes_vgpr(t, p.insts[i - 1], reg))
+                i--;
+            u32 write = i > p.blocks[b].first ? i - 1 : b == 0 ? NO_WRITE : MIXED_WRITE;
+            if (write == MIXED_WRITE) { // no write in this block: its predecessors decide
+                for (u32 k = 0; k < p.block_count; k++)
+                    if (!seen[k] && (p.blocks[k].next[0] == (s32)b || p.blocks[k].next[1] == (s32)b)) {
+                        seen[k] = true;
+                        pending[count++] = k;
+                    }
+            } else if (!copies_only || write == NO_WRITE || plain_copy(p.insts[write], reg)) {
+                if (any && write != found) {
+                    found = MIXED_WRITE;
+                    break;
+                }
+                found = write;
+                any = true;
+            }
+            if (!count)
+                break;
+            b = pending[--count];
+            end = p.blocks[b].end;
+        }
+    }
+    free(seen);
+    free(pending);
+    return found;
+}
+
+// The VGPR whose starting value `reg` holds where instruction `at` reads it, when the write reaching there
+// is a plain move from one; `reg` itself otherwise. Compilers copy barycentrics so before reusing their
+// registers, and may reuse the copy once the interpolations are done. Only lanes that interpolate matter,
+// and paths through the program are more than any lane takes (an else follows its if, which no lane runs
+// both of): a value other than a copy reaching an interpolation is taken as one no lane interpolates with,
+// as the barycentric inputs themselves are.
+static u32 copied_input(const Translator& t, u32 reg, u32 at) {
+    u32 copy = reaching_write(t, reg, at, true);
+    if (copy == NO_WRITE || copy == MIXED_WRITE)
+        return reg;
+    u32 source = t.program.insts[copy].src[0].reg;
+    return reaching_write(t, source, copy, false) == NO_WRITE ? source : reg;
+}
+
+// The interpolation an I/J VGPR pair read by instruction `at` stands for (also through a copy, see
+// copied_input).
+Interpolation interpolation_of(const Translator& t, u32 reg, u32 at) {
     static const Interpolation k_modes[7] = {
         INTERP_PERSPECTIVE_SAMPLE, INTERP_PERSPECTIVE, INTERP_PERSPECTIVE_CENTROID, INTERP_NONE,
         INTERP_LINEAR_SAMPLE,      INTERP_LINEAR,      INTERP_LINEAR_CENTROID};
@@ -545,13 +588,15 @@ Interpolation interpolation_of(const Translator& t, u32 reg) {
             if (first != ~0u && (reg == first || reg == first + 1))
                 return k_modes[i];
         }
-        u32 source = copied_input(t, reg);
+        u32 source = copied_input(t, reg, at);
         if (source == reg)
             break;
         reg = source;
     }
     return INTERP_NONE;
 }
+#undef NO_WRITE
+#undef MIXED_WRITE
 
 static const char* const k_mode_names[8] = {"none",   "center",          "centroid",      "sample",
                                             "linear", "linear_centroid", "linear_sample", "flat"};
@@ -589,7 +634,7 @@ static bool emit_interpolation(Translator& t, const RdnaInst& in) {
     }
     Interpolation mode = INTERP_FLAT;
     if (in.op != OP_V_INTERP_MOV_F32) {
-        mode = interpolation_of(t, in.src[0].reg);
+        mode = interpolation_of(t, in.src[0].reg, (u32)(&in - t.program.insts));
         if (mode == INTERP_NONE) {
             translator_fail(t, "interpolation with unknown barycentrics v%u", in.src[0].reg);
             return false;

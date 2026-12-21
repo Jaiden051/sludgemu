@@ -368,6 +368,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         SetStdHandle(STD_INPUT_HANDLE, nullptr);
         CloseHandle(input);
     }
+    wchar_t user_name[257]; // UNLEN + 1
+    DWORD user_name_size = ARRAY_COUNT(user_name);
+    if (GetUserNameW(user_name, &user_name_size))
+        xuser_name_offline(user_name);
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 

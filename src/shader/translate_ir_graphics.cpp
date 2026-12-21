@@ -171,7 +171,7 @@ static bool interpolation_read(Translator& t, const RdnaInst& in, bool report, u
     }
     *mode = INTERP_FLAT;
     if (in.op != OP_V_INTERP_MOV_F32) {
-        *mode = interpolation_of(t, in.src[0].reg);
+        *mode = interpolation_of(t, in.src[0].reg, (u32)(&in - t.program.insts));
         if (*mode == INTERP_NONE) {
             if (report)
                 translator_fail(t, "interpolation with unknown barycentrics v%u", in.src[0].reg);

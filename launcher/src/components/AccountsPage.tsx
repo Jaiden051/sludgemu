@@ -110,7 +110,7 @@ export function AccountsPage({ account, titles, launching, onNativeLaunch }: Pro
             <CircleUserRound className="size-9 shrink-0 text-primary" />
             <div className="min-w-0 flex-1">
               <h2 className="truncate text-sm font-medium">{profile?.name || "Microsoft account"}</h2>
-              <p className="text-xs text-muted-foreground">{profile?.name ? "Signed in to SludgeMu" : busy === "restore" ? "Checking saved session…" : "Not signed in"}</p>
+              <p className="text-xs text-muted-foreground">{profile?.name ? "Signed into sludgemu" : busy === "restore" ? "Checking saved session…" : "Not signed in"}</p>
             </div>
             <Button size="sm" disabled={disabled} onClick={() => void run("signin")}>
               {profile?.name ? "Switch account" : "Sign in with Microsoft"}
