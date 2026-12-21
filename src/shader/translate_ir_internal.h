@@ -418,6 +418,9 @@ IrVal ti_f16_bits(IrTranslator& x, IrVal f, bool rtz);
 // A 16-bit float result from f32 `f` (the exact result of halves, or a value narrowed), rounded as MODE says at
 // this point of the program (round16).
 IrVal ti_f16_narrow(IrTranslator& x, IrVal f);
+// Float to integer as the console converts: NaN 0, saturating, rounding toward zero (translate_ir_alu.cpp).
+IrVal ti_f32_to_u32(IrTranslator& x, IrVal v);
+IrVal ti_f32_to_i32(IrTranslator& x, IrVal v);
 // MODE written: `value` (bits at `offset`, `size` of them) of hardware register `id`.
 void ti_set_mode(IrTranslator& x, u32 id, u32 offset, u32 size, IrVal value);
 // Program instruction `i` with all the bookkeeping around it (lane analysis, halves, tags after it), as

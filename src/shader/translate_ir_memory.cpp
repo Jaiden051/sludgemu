@@ -91,22 +91,6 @@ static IrVal fptoui(IrTranslator& x, IrVal v) {
     return ir_cast(x.m, IR_FPTOUI, IR_I32, v);
 }
 
-// The HLSL preamble's f32_to_u32 / f32_to_i32 (as translate_ir_alu.cpp builds them): NaN 0, saturating,
-// rounding toward zero.
-static IrVal f32_to_u32(IrTranslator& x, IrVal v) {
-    return x.sel(
-        x.fcmp(IR_FCMP_UNE, v, v), x.k(0),
-        x.sel(x.fcmp(IR_FCMP_OGE, v, x.kf(4294967040.0f)), x.k(0xFFFFFFFFu),
-              x.sel(x.fcmp(IR_FCMP_OLE, v, x.kf(0.0f)), x.k(0), ir_cast(x.m, IR_FPTOUI, IR_I32, v))));
-}
-
-static IrVal f32_to_i32(IrTranslator& x, IrVal v) {
-    return x.sel(x.fcmp(IR_FCMP_UNE, v, v), x.k(0),
-                 x.sel(x.fcmp(IR_FCMP_OGE, v, x.kf(2147483520.0f)), x.k(0x7FFFFFFFu),
-                       x.sel(x.fcmp(IR_FCMP_OLE, v, x.kf(-2147483648.0f)), x.k(0x80000000u),
-                             ir_cast(x.m, IR_FPTOSI, IR_I32, v))));
-}
-
 // Loaded components (a ResRet's first `n`) into the vector registers from `first` on, under EXEC.
 static void write_loaded(IrTranslator& x, const RdnaInst& in, u32 first, IrVal ret, u32 n) {
     for (u32 i = 0; i < n; i++)
@@ -1491,10 +1475,10 @@ static bool emit_mtbuf_access(IrTranslator& x, const RdnaInst& in, IrVal handle,
                 break;
             }
             case MTBUF_USCALED:
-                enc = x.band(f32_to_u32(x, in_c[i]), x.k(max_u));
+                enc = x.band(ti_f32_to_u32(x, in_c[i]), x.k(max_u));
                 break;
             case MTBUF_SSCALED:
-                enc = x.band(f32_to_i32(x, in_c[i]), x.k(max_u));
+                enc = x.band(ti_f32_to_i32(x, in_c[i]), x.k(max_u));
                 break;
             default:
                 enc = bits == 32 ? in_c[i] : x.band(in_c[i], x.k(max_u));

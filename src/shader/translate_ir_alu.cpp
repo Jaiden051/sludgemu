@@ -1312,19 +1312,18 @@ static IrVal is_nan(IrTranslator& x, IrVal v) {
     return x.icmp(IR_ICMP_UGT, x.band(x.as_u(v), x.k(0x7FFFFFFFu)), x.k(0x7F800000u));
 }
 
-// f32_to_u32: NaN 0, saturating, rounding toward zero.
-static IrVal f32_to_u32(IrTranslator& x, IrVal v) {
-    return x.sel(
-        is_nan(x, v), x.k(0),
-        x.sel(x.fcmp(IR_FCMP_OGE, v, x.kf(4294967296.0f)), x.k(0xFFFFFFFFu),
-              x.sel(x.fcmp(IR_FCMP_OLE, v, x.kf(0.0f)), x.k(0), ir_cast(x.m, IR_FPTOUI, IR_I32, v))));
+// A maximum takes the other operand of a NaN, so the lower bound covers NaN too where it is 0.
+IrVal ti_f32_to_u32(IrTranslator& x, IrVal v) {
+    IrVal c = x.fmax(v, x.kf(0.0f));
+    return x.sel(x.fcmp(IR_FCMP_OGE, c, x.kf(4294967296.0f)), x.k(0xFFFFFFFFu),
+                 ir_cast(x.m, IR_FPTOUI, IR_I32, c));
 }
 
-static IrVal f32_to_i32(IrTranslator& x, IrVal v) {
-    return x.sel(is_nan(x, v), x.k(0),
-                 x.sel(x.fcmp(IR_FCMP_OGE, v, x.kf(2147483648.0f)), x.k(0x7FFFFFFFu),
-                       x.sel(x.fcmp(IR_FCMP_OLE, v, x.kf(-2147483648.0f)), x.k(0x80000000u),
-                             ir_cast(x.m, IR_FPTOSI, IR_I32, v))));
+IrVal ti_f32_to_i32(IrTranslator& x, IrVal v) {
+    IrVal c = x.fmax(v, x.kf(-2147483648.0f));
+    IrVal r = x.sel(x.fcmp(IR_FCMP_OGE, c, x.kf(2147483648.0f)), x.k(0x7FFFFFFFu),
+                    ir_cast(x.m, IR_FPTOSI, IR_I32, c));
+    return x.sel(is_nan(x, v), x.k(0), r);
 }
 
 static IrVal sitofp(IrTranslator& x, IrVal v) {
@@ -2159,16 +2158,16 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         vfloat(x, in, uitofp(x, u(x, in, 0)));
         return true;
     case OP_V_CVT_U32_F32:
-        vwrite(x, in, f32_to_u32(x, f(x, in, 0)));
+        vwrite(x, in, ti_f32_to_u32(x, f(x, in, 0)));
         return true;
     case OP_V_CVT_I32_F32:
-        vwrite(x, in, f32_to_i32(x, f(x, in, 0)));
+        vwrite(x, in, ti_f32_to_i32(x, f(x, in, 0)));
         return true;
     case OP_V_CVT_RPI_I32_F32:
-        vwrite(x, in, f32_to_i32(x, x.funary(DXOP_Round_ni, x.fadd(f(x, in, 0), x.kf(0.5f)))));
+        vwrite(x, in, ti_f32_to_i32(x, x.funary(DXOP_Round_ni, x.fadd(f(x, in, 0), x.kf(0.5f)))));
         return true;
     case OP_V_CVT_FLR_I32_F32:
-        vwrite(x, in, f32_to_i32(x, x.funary(DXOP_Round_ni, f(x, in, 0))));
+        vwrite(x, in, ti_f32_to_i32(x, x.funary(DXOP_Round_ni, f(x, in, 0))));
         return true;
     case OP_V_CVT_F16_F32:
         vhalf(x, in, f(x, in, 0));
@@ -2516,10 +2515,10 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         vhalf(x, in, sitofp(x, x.ashri(x.shli(u(x, in, 0), 16u), 16u)));
         return true;
     case OP_V_CVT_U16_F16:
-        vhalf_u16(x, in, x.umin(f32_to_u32(x, h(x, in, 0)), x.k(0xFFFFu)));
+        vhalf_u16(x, in, x.umin(ti_f32_to_u32(x, h(x, in, 0)), x.k(0xFFFFu)));
         return true;
     case OP_V_CVT_I16_F16:
-        vhalf_u16(x, in, iclamp(x, f32_to_i32(x, h(x, in, 0)), x.k((u32)-32768), x.k(32767)));
+        vhalf_u16(x, in, iclamp(x, ti_f32_to_i32(x, h(x, in, 0)), x.k((u32)-32768), x.k(32767)));
         return true;
     case OP_V_CVT_NORM_I16_F16:
     case OP_V_CVT_NORM_U16_F16:
