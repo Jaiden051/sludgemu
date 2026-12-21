@@ -2954,6 +2954,8 @@ void* mem_alloc_virtual(void* base, u64 size, u32 alloc_type, u32 protect, const
     // A title's big commits are pools it fills over time: reserve them, commit as they're touched.
     bool lazy = !base && (alloc_type & MEM_COMMIT) && size >= LAZY_COMMIT_MIN;
     if (lazy) {
+        // Reserve the whole range tracked below: granules commit up to its end.
+        size = ALIGN_UP(size, MEM_PAGE_SIZE);
         alloc_type = (alloc_type & ~MEM_COMMIT) | MEM_RESERVE;
         range_flags |= MEM_RANGE_LAZY;
     }
