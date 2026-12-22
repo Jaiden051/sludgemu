@@ -143,15 +143,21 @@ static bool read_config(IStream* file, TitleInfo* out, const wchar_t* selected) 
             if (n < 0 || n >= MAX_PATH || !attribute(xml.Get(), L"Id", out->application_id))
                 return false;
             attribute(xml.Get(), L"OverrideDisplayName", override_name);
+            char family[32] = {};
+            if (!attribute(xml.Get(), L"TargetDeviceFamily", family))
+                return false;
+            out->xbox_one = !_stricmp(family, "XboxOne");
         } else if (depth == 2 && parent == Storage && !wcscmp(name, L"SizeMB")) {
             char size[32] = {};
             if (!scalar(xml.Get(), size))
                 return false;
             out->pls_quota = strtoull(size, nullptr, 10) << 20;
         } else if (depth == 2 && parent == Machine &&
-                   (!wcscmp(name, L"XboxAnacondaTitleMemory") || !wcscmp(name, L"XboxLockhartTitleMemory"))) {
-            bool& advanced = !wcscmp(name, L"XboxAnacondaTitleMemory") ? out->advanced_memory_series_x
-                                                                      : out->advanced_memory_series_s;
+                   (!wcscmp(name, L"XboxAnacondaTitleMemory") || !wcscmp(name, L"XboxLockhartTitleMemory") ||
+                    !wcscmp(name, L"XboxOneXTitleMemory"))) {
+            bool& advanced = !wcscmp(name, L"XboxAnacondaTitleMemory")   ? out->advanced_memory_series_x
+                             : !wcscmp(name, L"XboxLockhartTitleMemory") ? out->advanced_memory_series_s
+                                                                         : out->advanced_memory_one_x;
             char mode[32] = {};
             if (!scalar(xml.Get(), mode))
                 return false;

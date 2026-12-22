@@ -9,6 +9,7 @@
 enum ConsoleModel {
     CONSOLE_SERIES_X,
     CONSOLE_SERIES_S,
+    CONSOLE_ONE_X,
 };
 
 struct ConsoleProfile {
@@ -27,8 +28,9 @@ const ConsoleProfile& console_profile();
 // MicrosoftGame.Config (Standard unless it asks for Advanced).
 u64 console_title_memory();
 
-// The console a host can run titles for: a Series X title fills about 13 GB of memory and 10 GB of
-// it at full GPU bandwidth, so smaller machines get a Series S, whose titles budget about 8 GB in all.
+// The console a host can run Xbox Series titles for: a Series X title fills about 13 GB of memory and
+// 10 GB of it at full GPU bandwidth, so smaller machines get a Series S, whose titles budget about 8 GB
+// in all.
 ConsoleModel console_model_for_host();
 
 // Accepts "series-x"/"x" and "series-s"/"s" (case-insensitive).

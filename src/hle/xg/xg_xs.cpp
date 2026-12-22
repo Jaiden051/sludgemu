@@ -289,4 +289,5 @@ static const HleExport k_exports[] = {
     HLE_EXPORT(XGCreateTextureComputer),
 };
 
+HLE_EMPTY_MODULE(g_hle_module_xg_x, "xg_x.dll");
 extern const HleModule g_hle_module_xg_xs = {"xg_xs.dll", k_exports, ARRAY_COUNT(k_exports)};

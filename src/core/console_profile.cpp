@@ -7,17 +7,19 @@
 
 #include "core/title.h"
 
+// Indexed by ConsoleModel.
 static const ConsoleProfile k_profiles[] = {
     // Standard: 10 GB at full GPU bandwidth; Advanced adds 3 GB of standard-bandwidth memory.
     {CONSOLE_SERIES_X, "Xbox Series X", GiB(16), GiB(10), GiB(13), 0x64},
     // Standard: 7904 MiB GPU-optimal + 94 MiB standard; Advanced adds 574 MiB.
     {CONSOLE_SERIES_S, "Xbox Series S", GiB(10), MiB(7998), MiB(7998 + 574), 0x60},
+    {CONSOLE_ONE_X, "Xbox One X", GiB(12), MiB(8128), MiB(9152), 0x50},
 };
 
 static const ConsoleProfile* g_profile = &k_profiles[0];
 
 void console_profile_select(ConsoleModel model) {
-    g_profile = &k_profiles[model == CONSOLE_SERIES_S ? 1 : 0];
+    g_profile = &k_profiles[model];
 }
 
 const ConsoleProfile& console_profile() {
@@ -25,8 +27,9 @@ const ConsoleProfile& console_profile() {
 }
 
 u64 console_title_memory() {
-    bool advanced = g_profile->model == CONSOLE_SERIES_S ? g_title.advanced_memory_series_s
-                                                         : g_title.advanced_memory_series_x;
+    bool advanced = g_profile->model == CONSOLE_ONE_X      ? g_title.advanced_memory_one_x
+                    : g_profile->model == CONSOLE_SERIES_S ? g_title.advanced_memory_series_s
+                                                           : g_title.advanced_memory_series_x;
     return advanced ? g_profile->title_memory_advanced : g_profile->title_memory_standard;
 }
 

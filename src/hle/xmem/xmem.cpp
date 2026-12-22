@@ -237,8 +237,8 @@ static BOOL WINAPI XMemGetWorkingSetStatistics(DWORD flags, XMemWorkingSetStats*
     stats->game_limit = console_title_memory();
     stats->game_used = phys_used;
     stats->game_physical_pages = (u32)mem_physical_used_pages();
-    stats->gpu_optimal_limit = GiB(10);
-    stats->gpu_optimal_used = phys_used < GiB(10) ? phys_used : GiB(10);
+    stats->gpu_optimal_limit = stats->game_limit < GiB(10) ? stats->game_limit : GiB(10);
+    stats->gpu_optimal_used = phys_used < stats->gpu_optimal_limit ? phys_used : stats->gpu_optimal_limit;
     stats->game_used_peak = g_peak_used;
     LOG_D("xmem", "GetWorkingSetStatistics(0x%lx): %llu MiB used", flags, phys_used >> 20);
     return TRUE;

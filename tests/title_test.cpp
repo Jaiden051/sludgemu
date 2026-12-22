@@ -78,6 +78,13 @@ void test_title() {
     CHECK(get_id(nullptr, &id) == S_OK && id == 0xabcdef);
     bool seen = false;
     CHECK(enumerate(nullptr, 0, 0, &seen, inspect) == S_OK && seen);
+    CHECK(!g_title.xbox_one);
+    CHECK(put(config, "<Game><ExecutableList><Executable Name='first.exe' TargetDeviceFamily='XboxOne'/>"
+                      "<Executable Name='second.exe' TargetDeviceFamily='Scarlett'/></ExecutableList>"
+                      "<VirtualMachine><XboxOneXTitleMemory>Advanced</XboxOneXTitleMemory></VirtualMachine></Game>"));
+    CHECK(title_resolve(first, &g_title, nullptr, 0));
+    CHECK(g_title.xbox_one && g_title.advanced_memory_one_x && !g_title.advanced_memory_series_x);
+    CHECK(title_resolve(second, &g_title, nullptr, 0) && !g_title.xbox_one);
     CHECK(put(config, "<Game><TitleId>ABCD123X</TitleId></Game>"));
     CHECK(!title_resolve(second, &g_title, nullptr, 0));
     CHECK(put(config, "<Game><TitleId>11111111</TitleId><TitleId>22222222</TitleId></Game>"));
