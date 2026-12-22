@@ -660,13 +660,18 @@ static void test_recipes() {
     CHECK(book_recipe_id(a) == book_recipe_id(slower));
     CHECK(book_merge_recipe(&b, a) == BOOK_CHANGE_NEW);
     CHECK(book_merge_recipe(&b, other_format) == BOOK_CHANGE_NEW);
-    CHECK(book_merge_recipe(&b, other_signature) == BOOK_CHANGE_NEW);
     CHECK(book_merge_recipe(&b, a) == BOOK_CHANGE_NONE);
     CHECK(book_merge_recipe(&b, slower, true) == BOOK_CHANGE_TIME);
     CHECK(book_find_recipe(&b, 1, book_recipe_id(a))->driver_ms == 300); // a dry run changes nothing
     CHECK(book_merge_recipe(&b, slower) == BOOK_CHANGE_TIME);
     CHECK(book_find_recipe(&b, 1, book_recipe_id(a))->driver_ms == 9000);
     CHECK(!book_find_recipe(&b, 2, book_recipe_id(a)));
+    // Another root signature replaces the one it was recorded with.
+    CHECK(book_merge_recipe(&b, other_signature, true) == BOOK_CHANGE_NEW && b.recipes[0].signature == 10);
+    CHECK(book_merge_recipe(&b, other_signature) == BOOK_CHANGE_NEW && b.recipes.count == 2);
+    CHECK(!book_find_recipe(&b, 1, book_recipe_id(a)));
+    CHECK(book_find_recipe(&b, 1, book_recipe_id(other_signature))->driver_ms == 9000);
+    CHECK(book_has_stage(&b, 100, 11));
     // An identity's formats, distinct, in recording order, at most as many as asked for.
     PipelineOutputs outs[PIPELINE_BOOK_MAX_OUTPUTS];
     CHECK(book_recipe_outputs(&b, 1, outs, PIPELINE_BOOK_MAX_OUTPUTS) == 2);
@@ -748,6 +753,24 @@ static void test_recipes() {
     CHECK(added == 4 && dropped == 1);
     CHECK(into.recipes.count == 4 && book_recipe_outputs(&into, 10, outs, 4) == 1 &&
           outs[0].render_target_formats[0] == 87);
+    book_free(&into);
+    // A quad mask variant takes the root signature of the pipeline drawn without; alone it keeps its own.
+    book_init(&into);
+    PipelineBook older;
+    book_init(&older);
+    book_add_signature(&older, 10, blob, sizeof(blob));
+    book_add_signature(&older, 11, blob, sizeof(blob));
+    BookRecipe quad = recipe(30, 11, 130, 231, 28, 1);
+    quad.outputs.quad_mask = 1;
+    BookRecipe alone = quad;
+    alone.identity = 31;
+    book_merge_recipe(&older, quad);
+    book_merge_recipe(&older, recipe(30, 10, 130, 230, 28, 1));
+    book_merge_recipe(&older, alone);
+    CHECK(book_carry(&into, &older, nullptr, &dropped) == 3 && into.recipes.count == 3);
+    CHECK(into.recipes[0].outputs.quad_mask == 1 && into.recipes[0].signature == 10);
+    CHECK(into.recipes[1].signature == 10 && into.recipes[2].signature == 11);
+    book_free(&older);
     book_free(&into);
     // `keep` refusing a pixel program drops the recipe.
     book_init(&into);

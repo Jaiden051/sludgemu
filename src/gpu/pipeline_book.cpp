@@ -238,6 +238,20 @@ static s64 find_recipe(const PipelineBook* book, u64 identity, u64 id) {
     return -1;
 }
 
+// The recipe of the same pipeline drawn to the same formats, whatever its root signature.
+static s64 find_recipe_of(const PipelineBook* book, const BookRecipe& r) {
+    if (!book->recipe_index_size)
+        return -1;
+    for (u32 slot = recipe_home(book, r.identity); book->recipe_index[slot];
+         slot = (slot + 1) & (book->recipe_index_size - 1)) {
+        const BookRecipe& e = book->recipes[book->recipe_index[slot] - 1];
+        if (e.identity == r.identity && e.flags == r.flags &&
+            !memcmp(&e.outputs, &r.outputs, sizeof(r.outputs)))
+            return book->recipe_index[slot] - 1;
+    }
+    return -1;
+}
+
 const BookRecipe* book_find_recipe(const PipelineBook* book, u64 identity, u64 id) {
     s64 i = find_recipe(book, identity, id);
     return i < 0 ? nullptr : &book->recipes[(u32)i];
@@ -342,7 +356,7 @@ static u32 merge_undrawn(PipelineBook* book, const BookRecipe& r, bool dry_run) 
 u32 book_merge_recipe(PipelineBook* book, const BookRecipe& r, bool dry_run) {
     if (r.flags & RECIPE_UNDRAWN)
         return merge_undrawn(book, r, dry_run);
-    s64 found = find_recipe(book, r.identity, book_recipe_id(r));
+    s64 found = find_recipe_of(book, r);
     if (found < 0) {
         if (dry_run)
             return BOOK_CHANGE_NEW;
@@ -357,6 +371,15 @@ u32 book_merge_recipe(PipelineBook* book, const BookRecipe& r, bool dry_run) {
         return BOOK_CHANGE_NEW;
     }
     BookRecipe& e = book->recipes[(u32)found];
+    if (r.signature != e.signature) {
+        if (!dry_run) {
+            u32 driver_ms = r.driver_ms > e.driver_ms ? r.driver_ms : e.driver_ms;
+            e = r;
+            e.driver_ms = driver_ms;
+            add_stages(book, r);
+        }
+        return BOOK_CHANGE_NEW;
+    }
     if (r.driver_ms <= e.driver_ms)
         return BOOK_CHANGE_NONE;
     if (!dry_run)
@@ -481,6 +504,21 @@ static bool has_identity(const PipelineBook* book, u64 identity) {
     return false;
 }
 
+// The root signature a recipe of an older book is made with now. Quad sample mask variants had one of their
+// own, with room for the mask; they take that of the same pipeline drawn without (if it was), whose user
+// data holds the mask.
+static u64 carried_signature(const PipelineBook* from, const BookRecipe& r) {
+    if (!r.outputs.quad_mask)
+        return r.signature;
+    for (u32 slot = recipe_home(from, r.identity); from->recipe_index[slot];
+         slot = (slot + 1) & (from->recipe_index_size - 1)) {
+        const BookRecipe& e = from->recipes[from->recipe_index[slot] - 1];
+        if (e.identity == r.identity && !e.outputs.quad_mask)
+            return e.signature;
+    }
+    return r.signature;
+}
+
 u32 book_carry(PipelineBook* into, const PipelineBook* from, bool (*keep)(u64 program), u32* dropped) {
     *dropped = 0;
     // Which identities `into` had before: one book may hold several entries of an identity (root
@@ -511,7 +549,8 @@ u32 book_carry(PipelineBook* into, const PipelineBook* from, bool (*keep)(u64 pr
     for (u32 i = 0; i < from->recipes.count; i++)
         known[i] = has_recipe_identity(into, from->recipes[i].identity);
     for (u32 i = 0; i < from->recipes.count; i++) {
-        const BookRecipe& r = from->recipes[i];
+        BookRecipe r = from->recipes[i];
+        r.signature = carried_signature(from, r);
         const BookSignature* s = book_find_signature(from, r.signature);
         if (known[i] || !s)
             continue;

@@ -24,7 +24,8 @@
 // drawn to and the desktop root signature. A recipe's ID is a hash of all that, the title pipeline's
 // identity (its programs and fixed state) standing for the programs and fixed state: never the translator
 // generation, so recipes carry over to new generations as compute entries do. Recorded in the order first
-// drawn; the warm-up makes them in that order, after the compute pipelines.
+// drawn; the warm-up makes them in that order, after the compute pipelines. A pipeline drawn to one set of
+// formats has one root signature: recorded again with another, laid out by a later build, that replaces it.
 //
 // Drivers keep what they compiled per program and root signature: another pipeline of the same pair takes
 // milliseconds, where a large program's first one takes seconds. Of the pipelines a title creates and hasn't
