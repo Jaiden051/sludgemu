@@ -28,8 +28,6 @@ struct ConsoleDeviceParams {
 static_assert(sizeof(ConsoleDeviceParams) == 80, "console device parameters layout");
 
 HRESULT console_create_device(void* adapter, const ConsoleDeviceParams* params, REFIID iid, void** out);
-// Queue and command list must use the same PIX marker layout.
-bool console_markerless_commands();
 
 // Device entries beyond creating the core objects (device_x.cpp): resource and pipeline variants,
 // residency, features, footprints, and the console's debugging and tuning entries.

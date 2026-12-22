@@ -289,5 +289,18 @@ static const HleExport k_exports[] = {
     HLE_EXPORT(XGCreateTextureComputer),
 };
 
-HLE_EMPTY_MODULE(g_hle_module_xg_x, "xg_x.dll");
+// Xbox One's tile modes aren't laid out yet: no computer, rather than one with Xbox Series layouts.
+static HRESULT __cdecl create_tile_mode_computer(const void*, TextureComputer** out) {
+    LOG_W_ONCE("xg", "texture layouts of Xbox One titles are not implemented");
+    if (out)
+        *out = nullptr;
+    return E_NOTIMPL;
+}
+
+static const HleExport k_xbox_one_exports[] = {
+    HLE_EXPORT_AS(create_tile_mode_computer, "XGCreateTexture2DComputer"),
+    HLE_EXPORT_AS(create_tile_mode_computer, "XGCreateTextureComputer"),
+};
+
+extern const HleModule g_hle_module_xg_x = {"xg_x.dll", k_xbox_one_exports, ARRAY_COUNT(k_xbox_one_exports)};
 extern const HleModule g_hle_module_xg_xs = {"xg_xs.dll", k_exports, ARRAY_COUNT(k_exports)};

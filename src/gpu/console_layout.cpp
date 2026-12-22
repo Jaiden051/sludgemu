@@ -406,7 +406,8 @@ static void place_plane(ConsoleTextureLayout* out, const ConsolePlaneLayout& pla
 static bool compute_texture_layout(const ConsoleTextureDesc& d, ConsoleTextureLayout* out) {
     memset(out, 0, sizeof(*out));
     FormatInfo info = format_info(d.format);
-    if (!g_addrlib || info.kind == FORMAT_KIND_UNKNOWN || d.width == 0 || d.height == 0)
+    if (!g_addrlib || info.kind == FORMAT_KIND_UNKNOWN || d.width == 0 || d.height == 0 ||
+        mip_count(d) > CONSOLE_MAX_MIPS)
         return false;
     AddrSwizzleMode swizzle = (AddrSwizzleMode)console_swizzle_mode(d);
 

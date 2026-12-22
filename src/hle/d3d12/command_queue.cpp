@@ -30,7 +30,6 @@
 #include "hle/d3d12/d3d12_tables.h"
 #include "hle/d3d12/device.h"
 #include "hle/d3d12/deferred_dispatch.h"
-#include "hle/d3d12/queue_abi.h"
 #include "hle/d3d12/target_tiles.h"
 #include "hle/d3d12/texture_sync.h"
 
@@ -45,7 +44,6 @@ static const ConsoleClass k_queue_class = {"ID3D12CommandQueue", k_queue_iids, A
                                            queue_destroy};
 
 static void* const* g_queue_table = nullptr;
-static void* const* g_queue_table_legacy = nullptr;
 
 // Queues by slot, so a queued signal can wake the queues holding waits back.
 static ConsoleCommandQueue* g_slot_queues[GPU_MAX_QUEUES];
@@ -1531,8 +1529,8 @@ static const ConsoleEntry k_queue_impl[] = {
     CONSOLE_ENTRY(8, queue_update_tile_mappings),
     CONSOLE_ENTRY(9, queue_copy_tile_mappings),
     CONSOLE_ENTRY(10, queue_execute_command_lists),
-    CONSOLE_ENTRY(k_queue_entry_insert_gpu_marker, queue_insert_gpu_marker),
-    CONSOLE_ENTRY(k_queue_entry_insert_timing_marker, queue_insert_timing_marker),
+    CONSOLE_ENTRY(14, queue_insert_gpu_marker),
+    CONSOLE_ENTRY(15, queue_insert_timing_marker),
     CONSOLE_ENTRY(20, queue_pix_capture),
     CONSOLE_ENTRY(21, queue_pix_capture),
     CONSOLE_ENTRY(22, queue_pix_end_capture),
@@ -1546,12 +1544,12 @@ static const ConsoleEntry k_queue_impl[] = {
     CONSOLE_ENTRY(11, queue_set_marker),
     CONSOLE_ENTRY(12, queue_begin_event),
     CONSOLE_ENTRY(13, queue_end_event),
-    CONSOLE_ENTRY(k_queue_entry_signal, queue_signal),
-    CONSOLE_ENTRY(k_queue_entry_wait, queue_wait),
+    CONSOLE_ENTRY(16, queue_signal),
+    CONSOLE_ENTRY(17, queue_wait),
     CONSOLE_ENTRY(25, queue_signal_x),
     CONSOLE_ENTRY(27, queue_kickoff_x),
-    CONSOLE_ENTRY(k_queue_entry_get_timestamp_frequency, queue_get_timestamp_frequency),
-    CONSOLE_ENTRY(k_queue_entry_get_clock_calibration, queue_get_clock_calibration),
+    CONSOLE_ENTRY(18, queue_get_timestamp_frequency),
+    CONSOLE_ENTRY(19, queue_get_clock_calibration),
     CONSOLE_ENTRY(28, queue_get_desc),
     CONSOLE_ENTRY(29, queue_copy_page_mappings_x),
     CONSOLE_ENTRY(30, queue_clear_page_mappings_x),
@@ -1560,17 +1558,10 @@ static const ConsoleEntry k_queue_impl[] = {
     CONSOLE_ENTRY(35, queue_execute_command_lists_2x),
 };
 
-static_assert(ARRAY_COUNT(k_command_queue_entries) == k_queue_entry_count, "queue entry count");
-
 void console_command_queue_init() {
     g_queue_table =
         console_build_table("ID3D12CommandQueue", k_command_queue_entries,
                             ARRAY_COUNT(k_command_queue_entries), k_queue_impl, ARRAY_COUNT(k_queue_impl));
-    // A title built against the revision before InsertGpuMarker and InsertTimingMarker addresses the
-    // queue's other calls two entries earlier (queue_abi.h).
-    static void* s_legacy[k_queue_legacy_entry_count];
-    queue_build_legacy_table(g_queue_table, s_legacy);
-    g_queue_table_legacy = s_legacy;
 }
 
 HRESULT console_create_command_queue(ConsoleDevice* device, const D3D12_COMMAND_QUEUE_DESC* desc, REFIID iid,
@@ -1581,6 +1572,7 @@ HRESULT console_create_command_queue(ConsoleDevice* device, const D3D12_COMMAND_
     // Console-only queue flags have no desktop meaning.
     D3D12_COMMAND_QUEUE_DESC d = *desc;
     d.Flags &= D3D12_COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT;
+    d.Type = console_desktop_list_type(desc->Type);
     ID3D12CommandQueue* desktop = nullptr;
     // Under Streamline the title's queues come from its device proxy (manual hooking: it sees the queues
     // the swap chain presents from).
@@ -1591,11 +1583,9 @@ HRESULT console_create_command_queue(ConsoleDevice* device, const D3D12_COMMAND_
     if (FAILED(hr))
         return hr;
 
-    void* const* table = console_markerless_commands() ? g_queue_table_legacy
-                                                                              : g_queue_table;
-    ConsoleCommandQueue* queue =
-        (ConsoleCommandQueue*)console_alloc(sizeof(ConsoleCommandQueue), &k_queue_class, table, desktop);
-    queue->type = desc->Type;
+    ConsoleCommandQueue* queue = (ConsoleCommandQueue*)console_alloc(
+        sizeof(ConsoleCommandQueue), &k_queue_class, g_queue_table, desktop);
+    queue->type = d.Type;
     queue->desktop = desktop;
     queue->slot = gpu_queue_register(desktop);
     queue->generation = gpu_queue_generation(queue->slot);
@@ -1607,7 +1597,7 @@ HRESULT console_create_command_queue(ConsoleDevice* device, const D3D12_COMMAND_
         g_slot_queues[queue->slot] = queue;
         ReleaseSRWLockExclusive(&g_slot_queues_lock);
     }
-    queue->writers.type = queue->uploaders.type = queue->deferred_lists.type = desc->Type;
+    queue->writers.type = queue->uploaders.type = queue->deferred_lists.type = d.Type;
     queue->writers.name = "fence value writes";
     queue->uploaders.name = "texture uploads";
     queue->deferred_lists.name = "deferred dispatches";

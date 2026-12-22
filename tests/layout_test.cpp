@@ -73,6 +73,20 @@ static void check_texture(const ConsoleTextureDesc& d) {
 
 // A placement layout names the swizzle mode the texture's own flags picked, so a description made from
 // it with other flags and a format of the same element size lays the memory out the same.
+// Descriptions come from the title: more mips than a texture can have are refused, not written.
+static void test_mip_limit() {
+    ConsoleTextureDesc d = {};
+    d.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.width = d.height = 2048;
+    d.depth_or_array_size = d.sample_count = 1;
+    d.format = DXGI_FORMAT_A8_UNORM;
+    d.mip_levels = 12;
+    ConsoleTextureLayout layout;
+    CHECK(console_texture_layout(d, &layout));
+    d.mip_levels = 0xF801;
+    CHECK(!console_texture_layout(d, &layout));
+}
+
 static void test_placement_layout() {
     ConsoleTextureDesc target = {};
     target.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -128,6 +142,7 @@ void test_layout_addressing() {
         g_failures++;
         return;
     }
+    test_mip_limit();
     test_placement_layout();
     const DXGI_FORMAT formats[] = {DXGI_FORMAT_R8_UNORM,           DXGI_FORMAT_R8G8_UNORM,
                                    DXGI_FORMAT_R8G8B8A8_UNORM,     DXGI_FORMAT_R16G16B16A16_FLOAT,
