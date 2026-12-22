@@ -708,16 +708,6 @@ static DxilResource user_data_resource(const Translator& t) {
     return r;
 }
 
-static DxilResource quad_mask_resource() {
-    DxilResource r = {};
-    r.resource_class = DXIL_CLASS_CBV;
-    r.kind = DXIL_KIND_CBUFFER;
-    r.space = SHADER_QUAD_MASK_SPACE;
-    r.count = 1;
-    r.size = 16;
-    return r;
-}
-
 static DxilResource shadow_resource() {
     DxilResource r = {};
     r.resource_class = DXIL_CLASS_SRV;
@@ -770,11 +760,10 @@ IrVal ti_user_data(IrTranslator& x, u32 slot) {
 }
 
 IrVal ti_quad_sample_mask(IrTranslator& x, IrVal px, IrVal py) {
-    x.uses_quad_mask = true;
-    IrVal handle = binding_handle(x, quad_mask_resource());
-    IrVal row = x.dx(DXOP_CBufferLoadLegacy, IR_I32, handle, x.k(0));
     // Pixels (0,0) and (1,0) of the quad are the first dword's halves, (0,1) and (1,1) the second's.
-    IrVal pair = x.sel(x.nonzero(x.band(py, x.k(1))), ir_extract(x.m, row, 1), ir_extract(x.m, row, 0));
+    IrVal upper = ti_user_data(x, SHADER_QUAD_MASK_SLOT);
+    IrVal lower = ti_user_data(x, SHADER_QUAD_MASK_SLOT + 1);
+    IrVal pair = x.sel(x.nonzero(x.band(py, x.k(1))), lower, upper);
     return x.sel(x.nonzero(x.band(px, x.k(1))), x.lshri(pair, 16u), x.band(pair, x.k(0xFFFFu)));
 }
 
@@ -2711,7 +2700,7 @@ static void emit_prologue(IrTranslator& x) {
     }
     IrVal wave_index = x.k(0);
     // Mesh shaders always number their waves: the outputs go by thread index.
-    if (t.group_waves > 1 && (mesh || thread_ids_read(t) || tg_size_sgpr != ~0u)) {
+    if (t.group_waves > 1 && (mesh || t.split || thread_ids_read(t) || tg_size_sgpr != ~0u)) {
         // Without room for the counter next to the program's LDS, its first dword holds it at the start:
         // console LDS starts undefined. (Mesh shaders keep it apart: check_mesh_program counts it.)
         bool borrow = !mesh && lds_bytes + 4 > DESKTOP_MAX_LDS_BYTES;
@@ -2737,12 +2726,15 @@ static void emit_prologue(IrTranslator& x) {
         if (borrow)
             x.dx(DXOP_Barrier, IR_VOID, x.k(9));
     }
+    IrVal console_wave = t.split ? x.lshri(wave_index, 1u) : wave_index;
+    u32 console_waves = t.split ? t.group_waves / 2 : t.group_waves;
+    x.upper_half = t.split ? x.nonzero(x.band(wave_index, x.k(1))) : IR_NONE;
     if (tg_size_sgpr != ~0u)
-        write_var(x, x.sgpr_var[tg_size_sgpr], x.bor(x.shli(wave_index, 6u), x.k(t.group_waves & 0x3Fu)));
+        write_var(x, x.sgpr_var[tg_size_sgpr], x.bor(x.shli(console_wave, 6u), x.k(console_waves & 0x3Fu)));
     x.thread[0] = x.add(x.mul(wave_index, x.k(t.lanes * (u32)t.wave_lanes)), x.lane);
     x.thread[1] = x.add(x.thread[0], x.k(32));
     if (mesh)
-        ti_mesh_registers(x, wave_index);
+        ti_mesh_registers(x, console_wave);
 
     // EXEC starts with the lanes that run: a group that doesn't fill its last console wave has its last
     // lanes off.
@@ -2916,8 +2908,6 @@ static bool describe(IrTranslator& x) {
     if (x.uses_shadow) {
         d.resources[n++] = shadow_resource();
     }
-    if (x.uses_quad_mask)
-        d.resources[n++] = quad_mask_resource();
     if (t.out->uses_address_directory)
         d.resources[n++] = directory_resource(false);
     if (t.out->uses_miss_record)
@@ -3249,6 +3239,7 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     x->stub_memory = options.stub_memory;
     x->flat_choice = options.flat;
     x->stub_sink = ~0u;
+    x->t.may_split = !options.whole_waves;
     bool ok = translate_prepare(x->t, code, size, info, target, out, keep_exec_guards);
     if (ok)
         ir_set_wave_lanes(ir, any_wave_size ? 0 : x->t.wave_lanes);

@@ -33,6 +33,7 @@ void log_printf(LogLevel level, const char* channel, const char* fmt, ...);
 // Called by a fatal error after its message is logged and before the process ends: for a report that
 // explains the error and would be cut off otherwise (a device removal's). One hook; may block.
 void log_set_fatal_hook(void (*hook)());
+#define FATAL_EXIT_CODE 0xDEADu // of a process a FATAL ended
 [[noreturn]] void sludge_fatal(const char* file, int line, const char* fmt, ...);
 
 #define FATAL(...) sludge_fatal(__FILE__, __LINE__, __VA_ARGS__)

@@ -482,6 +482,47 @@ static ID3D12Resource* create_small_texture(ConsoleResource* r, const D3D12_RESO
     return texture;
 }
 
+// Set while video memory has room for textures that keep their tiles when the title unmaps their memory
+// (sampled with the memory relief below).
+#define PLACED_RUN_HEADROOM MiB(512)
+static volatile long g_placed_run_room;
+
+// Views of placed memory whose title memory is all mapped get textures placed in a run of tiles: making
+// one costs the driver a tenth of mapping a reserved texture's tiles and unmapping them again, which
+// titles streaming textures otherwise pay for thousands of them a minute. They keep their tiles for the
+// moment titles take from unmapping a texture's memory to dropping its views, so only with room for that.
+// nullptr where that can't be (reserved then).
+static ID3D12Resource* create_run_texture(ConsoleResource* r, const D3D12_RESOURCE_DESC1& desc,
+                                          D3D12_BARRIER_LAYOUT layout) {
+    // Mips no view reads get no tiles in a reserved texture.
+    bool mips_unviewed = r->view_first_mip != 0xFFFFFFFFu && r->view_first_mip > r->first_mip;
+    if (!g_placed_run_room || !r->placed_view || mips_unviewed || !r->sync_size ||
+        !texture_sync_tiles(r->desc) || !reserved_texture_supported(desc))
+        return nullptr;
+    D3D12_RESOURCE_ALLOCATION_INFO info = cached_allocation_info(desc);
+    u32 count = (u32)((info.SizeInBytes + GPU_TILE_SIZE - 1) / GPU_TILE_SIZE);
+    if (info.SizeInBytes > (u64)GPU_TILE_RUN_MAX * GPU_TILE_SIZE || info.Alignment > GPU_TILE_SIZE ||
+        !mem_is_mapped((const void*)r->gpu_address, r->sync_size))
+        return nullptr;
+    u32 first;
+    if (!gpu_tiles_alloc_run(count, &first))
+        return nullptr;
+    ID3D12Resource* texture = nullptr;
+    u64 offset = (u64)gpu_tile_offset(first) * GPU_TILE_SIZE;
+    HRESULT hr = gpu_device()->CreatePlacedResource2(gpu_tile_heap(first), offset, &desc, layout, nullptr, 0,
+                                                     nullptr, IID_PPV_ARGS(&texture));
+    if (FAILED(hr)) {
+        gpu_tiles_free_run(count, first);
+        if (!gpu_device_lost(hr))
+            LOG_W_ONCE("d3d12", "cannot place a texture in %u tiles (0x%08lx); making it reserved", count,
+                       (unsigned long)hr);
+        return nullptr;
+    }
+    r->run_first = first;
+    r->run_count = count;
+    return texture;
+}
+
 // --- castable formats ---------------------------------------------------------------------------------
 //
 // Written colour textures whose console memory never holds compression metadata get castable formats:
@@ -688,13 +729,18 @@ static ID3D12Resource* create_texture(ConsoleResource* r, bool allow_whole) {
                                                                : r->initial_layout);
     texture = create_small_texture(r, desc, layout);
     if (!texture)
+        texture = create_run_texture(r, desc, layout);
+    if (!texture)
         texture = create_reserved_texture(r, desc, layout, allow_whole);
     if (!texture && !allow_whole)
         return nullptr;
     if (!texture)
         texture = create_target_texture(r, desc, layout, clear);
     if (texture) {
-        const char* kind = r->reserved ? "reserved" : r->target ? "render target" : "small";
+        const char* kind = r->reserved    ? "reserved"
+                           : r->target    ? "render target"
+                           : r->run_count ? "placed"
+                                          : "small";
         gpu_set_name(texture, "%s texture at 0x%llx (dim %d, %llux%ux%u, format %d, from mip %u)", kind,
                      r->gpu_address, r->desc.Dimension, r->desc.Width,
                      r->desc.Height, r->desc.DepthOrArraySize, r->desc.Format, r->first_mip);
@@ -1083,6 +1129,8 @@ static void resource_destroy(void* object) {
         gpu_page_tables_view_unpin(r->gpu_address, r->desc.Width);
     gpu_retire(r->twin_through);
     gpu_slots_free(r->slots); // handed out again once the GPU is done with the texture
+    if (r->run_count)
+        gpu_tiles_free_run(r->run_count, r->run_first); // likewise
     if (r->owned_memory)
         xmem_free(r->owned_memory, r->owned_attributes);
 }
@@ -2023,11 +2071,12 @@ static TextureKind texture_kind(const ConsoleResource* r) {
 
 // Counts the desktop texture just created for `r`.
 static void count_texture(ConsoleResource* r, const D3D12_RESOURCE_DESC1& desktop_desc) {
-    // Reserved textures take tiles, which the tile pool counts (and target_tiles, for render targets).
+    // Reserved textures and those placed in runs take tiles, which the tile pool counts (and target_tiles,
+    // for render targets).
     D3D12_RESOURCE_ALLOCATION_INFO desktop = {};
     if (r->slots.count)
         desktop.SizeInBytes = (u64)r->slots.count * GPU_SLOT_SIZE;
-    else if (!r->reserved && !r->target)
+    else if (!r->reserved && !r->target && !r->run_count)
         desktop = cached_allocation_info(desktop_desc);
     u64 console_bytes = r->console_bytes;
     if (!console_bytes)
@@ -2072,7 +2121,10 @@ static void relieve_video_memory() {
         InterlockedCompareExchange64(&g_memory_relief_due_ms, now + MEMORY_RELIEF_INTERVAL_MS, due) != due)
         return;
     GpuVideoMemory video = {};
-    bool over = gpu_video_memory(&video) && video.local_budget && video.local_usage > video.local_budget;
+    bool known = gpu_video_memory(&video) && video.local_budget;
+    bool over = known && video.local_usage > video.local_budget;
+    InterlockedExchange(&g_placed_run_room,
+                        known && video.local_usage + PLACED_RUN_HEADROOM <= video.local_budget);
     bool lasting = InterlockedExchange(&g_memory_over_budget, over) && over;
     if (!lasting) {
         gpu_page_tables_request_pack(0); // the pressure went (or just came): nothing is asked

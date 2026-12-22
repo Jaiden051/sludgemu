@@ -471,6 +471,16 @@ static void end_helper(Pool* pool, Helper* h) {
     h->made_cap = 0;
 }
 
+// Whether a helper whose pipe broke by itself crashed. Ended from outside (its process tree in the task
+// manager, a log-off), its exit code is no exception's, and the pipeline it was making is not to blame.
+static bool helper_crashed(const Helper* h) {
+    DWORD code = 0;
+    WaitForSingleObject(h->process, 2000);
+    if (!GetExitCodeProcess(h->process, &code) || code == STILL_ACTIVE || code == FATAL_EXIT_CODE)
+        return true;
+    return code >> 30 == 3 && code != (DWORD)STATUS_CONTROL_C_EXIT;
+}
+
 // The helper's pipe broke: it ended, crashed or was stopped.
 static void helper_gone(Pool* pool, Helper* h) {
     if (!h->ready && !pool->broken && !pool->stopping) {
@@ -489,10 +499,12 @@ static void helper_gone(Pool* pool, Helper* h) {
     if (h->inflight_count > 0 && !pool->stopping) {
         // When a single entry was in flight, blame it accurately; when multiple entries shared a
         // multi-threaded small-PSO helper, report WARM_LATER so innocent shaders are never blacklisted.
-        WarmStatus st = h->inflight_count == 1 ? (h->mem_stopped ? WARM_TOO_MUCH_MEMORY
-                                                  : h->stopped   ? WARM_HUNG
-                                                                 : WARM_LOST)
-                                               : WARM_LATER;
+        WarmStatus st = WARM_LATER;
+        if (h->inflight_count == 1)
+            st = h->mem_stopped ? WARM_TOO_MUCH_MEMORY
+                 : h->stopped   ? WARM_HUNG
+                 : helper_crashed(h) ? WARM_LOST
+                                     : WARM_LATER;
         for (u32 k = 0; k < h->inflight_count; k++)
             pool->desc->done(pool->desc->context, h->inflight[k], st, 0);
     }
@@ -785,8 +797,8 @@ bool warm_pool_run(const WarmPool& desc) {
         }
     }
     if (pool->measured)
-        LOG_I("gpu", "pipeline warm-up: a driver compile took up to %llu MiB of commit (the largest rise of %u "
-                     "helper processes, each making one pipeline at a time)",
+        LOG_I("gpu", "pipeline warm-up: a helper process took up to %llu MiB of commit for its pipelines (of %u "
+                     "helpers)",
               (unsigned long long)(pool->compile_commit_peak >> 20), pool->measured);
     bool any = pool->any_ready || pool->stopping;
     if (!any)
@@ -855,10 +867,18 @@ static WarmStatus make_graphics(ID3D12Device* device, const WarmListEntry& e, ID
     if (graphics_pipeline_describe(*e.fixed, e.outputs, e.mesh, rs, first, e.pixel_program ? &pixel : nullptr,
                                    e.geometry_size ? &gs : nullptr, &d)) {
         ID3D12PipelineState* pso = nullptr;
+        PipelineOrigin origin;
+        // One kept already is made without its blob: the driver would take the shaders in it from there and
+        // leave them out of its disk cache, where new pipelines of them look.
+        PipelineDigest digest;
+        graphics_pipeline_digest(d, &digest);
+        u64 stored[PIPELINE_DIGEST_PARTS];
+        bool kept =
+            pipeline_store_read_digest(e.key, stored) && !memcmp(stored, digest.parts, sizeof(stored));
         LARGE_INTEGER start;
         QueryPerformanceCounter(&start);
-        PipelineOrigin origin;
-        HRESULT hr = graphics_pipeline_create(d, e.key, &pso, &origin);
+        HRESULT hr = kept ? graphics_pipeline_compile(d, &pso)
+                          : graphics_pipeline_create(d, e.key, &pso, &origin);
         *ms = elapsed_ms(start);
         status = SUCCEEDED(hr) ? WARM_MADE : no_verdict(device, hr) ? WARM_LATER : WARM_FAILED;
         if (pso)

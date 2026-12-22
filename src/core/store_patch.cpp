@@ -736,18 +736,49 @@ struct Pending {
     u8* site;
     const u8* thunk;
     u32 bytes;
+    bool busy; // a stopped thread is inside the bytes, or goes on there
     bool written;
 };
 
+// Whether execution can't go on at `rip` once the site's jump is written: past its start, where the
+// instructions moved with the store were.
+static bool inside(const Pending& p, u64 rip) {
+    return rip > (u64)p.site && rip < (u64)p.site + p.bytes;
+}
+
+// Marks the sites a stopped thread goes on in once it returns from an exception. A store that faults and is
+// stepped over leaves its thread in the handler, whose own address says nothing, with the next instruction's
+// address in the context record on its stack. Any value on the stack that names one counts (`rsp`: its top):
+// nothing else keeps such an address, as no call is ever moved with a store.
+static void mark_resumed(Pending* pending, u32 count, u64 rsp) {
+    u64 low = ~0ull, high = 0;
+    for (u32 i = 0; i < count; i++) {
+        u64 site = (u64)pending[i].site;
+        low = site < low ? site : low;
+        high = site + pending[i].bytes > high ? site + pending[i].bytes : high;
+    }
+    // The stack from there to its base is one committed region.
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery((const void*)rsp, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
+        (mbi.Protect & 0xFF) != PAGE_READWRITE || (mbi.Protect & PAGE_GUARD))
+        return;
+    const u64* end = (const u64*)((u64)mbi.BaseAddress + mbi.RegionSize);
+    for (const u64* at = (const u64*)ALIGN_UP(rsp, 8); at < end; at++) {
+        if (*at <= low || *at >= high)
+            continue;
+        for (u32 i = 0; i < count; i++)
+            pending[i].busy |= inside(pending[i], *at);
+    }
+}
+
 // Writes the jumps over the sites of `pending` with every other thread stopped, each only if no thread is
-// inside the bytes it replaces (such a site stays unwritten: the caller tries it again later). `alone`:
-// no other thread runs this code (tests).
+// inside the bytes it replaces or returns there from an exception (such a site stays unwritten: the caller
+// tries it again later). `alone`: no other thread runs this code (tests).
 static void write_jumps(Pending* pending, u32 count, bool alone) {
     static HANDLE threads[1024];
-    static u64 rips[1024];
     u32 thread_count = 0;
     for (u32 i = 0; i < count; i++)
-        pending[i].written = false;
+        pending[i].busy = pending[i].written = false;
     if (!alone) {
         // Listed before anything is suspended: nothing below may take a lock a stopped thread can hold.
         // The process's own thread list, walked by handle: a snapshot lists every thread of the system,
@@ -783,21 +814,22 @@ static void write_jumps(Pending* pending, u32 count, bool alone) {
             return;
         }
         for (u32 i = 0; i < thread_count; i++) {
-            rips[i] = 0;
             if (SuspendThread(threads[i]) == (DWORD)-1)
                 continue; // gone
             CONTEXT c;
             c.ContextFlags = CONTEXT_CONTROL;
             // A thread whose context can't be read counts as inside everything.
-            rips[i] = GetThreadContext(threads[i], &c) ? c.Rip : ~0ull;
+            bool known = GetThreadContext(threads[i], &c);
+            for (u32 k = 0; k < count; k++)
+                pending[k].busy |= !known || inside(pending[k], c.Rip);
+            // Handlers run outside the title's image.
+            if (known && c.Rip - (u64)g_sp.image.base >= g_sp.image.size)
+                mark_resumed(pending, count, c.Rsp);
         }
     }
     for (u32 i = 0; i < count; i++) {
         Pending& p = pending[i];
-        bool clear = true;
-        for (u32 t = 0; t < thread_count && clear; t++)
-            clear = rips[t] != ~0ull && !(rips[t] > (u64)p.site && rips[t] < (u64)p.site + p.bytes);
-        if (!clear)
+        if (p.busy)
             continue;
         u8 patch[MAX_MOVED];
         Emit e = {patch, 0, sizeof(patch), true};
@@ -877,7 +909,7 @@ static bool prepare_site(Site* site_entry, u8* site, const u8* function, u32 fun
     FlushInstructionCache(GetCurrentProcess(), at, n);
     if (known_targets)
         mark_replaced(site, m.bytes, true);
-    *out = {site_entry, site, at, m.bytes, false};
+    *out = {site_entry, site, at, m.bytes, false, false};
     return true;
 }
 
@@ -1002,6 +1034,8 @@ static bool start(const u8* near_address) {
         return false; // the gates save vector registers with AVX moves
     g_sp.sites =
         (Site*)VirtualAlloc(nullptr, sizeof(Site) * MAX_SITES, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    g_sp.next_thread = (decltype(g_sp.next_thread))(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
+                                                                        "NtGetNextThread");
     if (!g_sp.sites || !make_arena(near_address) || !make_gates())
         return false;
     FlushInstructionCache(GetCurrentProcess(), g_sp.arena, g_sp.arena_used);
@@ -1015,8 +1049,6 @@ void store_patch_init(const u8* code_end, StorePatchImageOf image_of) {
         return;
     }
     g_sp.wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    g_sp.next_thread = (decltype(g_sp.next_thread))(void*)GetProcAddress(GetModuleHandleW(L"ntdll.dll"),
-                                                                        "NtGetNextThread");
     if (!g_sp.next_thread) {
         LOG_W("memory", "store patches are off: this system has no walk over a process's threads");
         return;
@@ -1075,7 +1107,7 @@ void store_patch_counts(u32* patched, u32* refused) {
     *refused = (u32)g_sp.refused;
 }
 
-bool store_patch_test_site(u8* code, u8* function, u32 function_size) {
+bool store_patch_test_site(u8* code, u8* function, u32 function_size, bool others_run) {
     AcquireSRWLockExclusive(&g_sp.lock);
     bool ok = start(function);
     Site* entry = ok ? find_site((u64)code, true) : nullptr;
@@ -1083,7 +1115,7 @@ bool store_patch_test_site(u8* code, u8* function, u32 function_size) {
     Refusal why;
     ok = entry && prepare_site(entry, code, function, function_size, false, &pending, &why);
     if (ok) {
-        write_jumps(&pending, 1, true);
+        write_jumps(&pending, 1, !others_run);
         ok = pending.written;
     }
     ReleaseSRWLockExclusive(&g_sp.lock);

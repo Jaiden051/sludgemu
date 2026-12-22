@@ -74,6 +74,16 @@ static void retire_buffer(GpuRing* r) {
     gpu_retire(r->buffer);
 }
 
+// Leaves a ring without a buffer; what its looks remember stays.
+static void drop_buffer(GpuRing* r) {
+    if (r->buffer)
+        retire_buffer(r);
+    r->buffer = nullptr;
+    r->mapped = nullptr;
+    r->address = 0;
+    ring_space_move(&r->space, 0);
+}
+
 static bool ring_is_uma() {
     static volatile long s_uma_state = 0; // 1 = non-UMA, 2 = UMA
     long st = s_uma_state;
@@ -226,7 +236,7 @@ void gpu_ring_trim(GpuRing* r) {
         if (ring_space_in_use(&r->space) == 0) {
             LOG_I("gpu", "a drained GPU ring of %llu MiB goes (next at %llu MiB)", r->space.size >> 20,
                   size >> 20);
-            gpu_ring_release(r);
+            drop_buffer(r);
             r->floor_size = size; // until look_at: a look period with no allocation lets it lapse
         } else if (create(r, size)) {
             LOG_I("gpu", "a GPU ring shrinks to %llu MiB", size >> 20);
@@ -235,11 +245,7 @@ void gpu_ring_trim(GpuRing* r) {
 }
 
 void gpu_ring_release(GpuRing* r) {
-    if (r->buffer)
-        retire_buffer(r);
-    r->buffer = nullptr;
-    r->mapped = nullptr;
-    r->address = 0;
+    drop_buffer(r);
     r->floor_size = 0; // an explicit release drops the shrink target too (trim re-sets it after releasing)
     ring_space_reset(&r->space, 0);
 }

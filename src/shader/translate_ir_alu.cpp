@@ -2028,6 +2028,11 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
             vwrite(x, in, x.add(count, u(x, in, 1)));
             return true;
         }
+        if (t.split) { // only full masks (waves_split)
+            IrVal count = lo ? x.sel(x.upper_half, x.k(32), x.lane) : x.sel(x.upper_half, x.lane, x.k(0));
+            vwrite(x, in, x.add(count, u(x, in, 1)));
+            return true;
+        }
         IrVal below = all ? x.lane : countbits(x, x.band(u(x, in, 0), x.sub(x.shl(x.k(1), x.lane), x.k(1))));
         IrVal whole = all ? x.k(32) : countbits(x, u(x, in, 0));
         IrVal count = lo ? (t.half ? whole : below) : (t.half ? below : IR_NONE);

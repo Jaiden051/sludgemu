@@ -1,8 +1,10 @@
 #pragma once
 
+#include <intrin.h>
+
 #include "gpu/gpu.h"
 
-// VRAM for reserved textures, handed out in 64 KiB tiles from heaps of GPU_TILE_HEAP_TILES tiles.
+// VRAM for reserved and placed textures, handed out in 64 KiB tiles from heaps of GPU_TILE_HEAP_TILES tiles.
 //
 // Console titles map memory into textures page by page as they stream their contents in; the desktop
 // textures of such memory are reserved resources whose tiles get VRAM from here only where the title
@@ -74,6 +76,36 @@ inline GpuTileClass gpu_tile_domain_class(GpuTileDomain domain) {
 // `count` tiles of `domain`, all from one heap (one tile mapping call covers them). False, logged
 // once, if VRAM runs out.
 bool gpu_tiles_alloc(GpuTileDomain domain, u32 count, u32* tiles);
+
+// Tiles following each other in one heap, for a texture placed there whole (GPU_TILE_DOMAIN_TEXTURE tiles):
+// `first` and the `count` - 1 after it, at most GPU_TILE_RUN_MAX. Only from room there is: false when no heap
+// has such a run, since a new heap for one would leave the scattered room of the others unused. The
+// resource placed there is retired before the tiles are freed; nothing needs unmapping. Compaction can't
+// move them: a draining heap empties of them as their textures go.
+#define GPU_TILE_RUN_MAX 128u
+bool gpu_tiles_alloc_run(u32 count, u32* first);
+void gpu_tiles_free_run(u32 count, u32 first);
+
+// The first of `count` clear bits in a row among the `bits` (a multiple of 64) of `taken`, or `bits`.
+inline u32 gpu_tile_find_run(const u64* taken, u32 bits, u32 count) {
+    u32 at = 0;
+    while (at + count <= bits) {
+        // The last taken tile of those the run would cover: the next place to try is past it.
+        u32 last = at + count - 1;
+        u32 w = last / 64;
+        u64 word = taken[w] & (~0ull >> (63 - last % 64));
+        while (!word && w > at / 64)
+            word = taken[--w];
+        if (w == at / 64)
+            word &= ~0ull << (at % 64);
+        if (!word)
+            return at;
+        unsigned long bit;
+        _BitScanReverse64(&bit, word);
+        at = w * 64 + bit + 1;
+    }
+    return bits;
+}
 
 // One page-table tile for a frame page the GPU only reads. The tile is a GPU_TILE_DOMAIN_PT tile (same
 // frees, same accounting), taken from a heap whose tiles back frame reads: that affinity is a hint on

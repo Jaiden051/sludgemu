@@ -29,7 +29,9 @@
 //                                                    run by an IR interpreter over the same synthetic
 //                                                    memory: what they store must agree; --flat: every
 //                                                    compute program built flat and with its branches
-//                                                    (see shader_tool_lanes.cpp)
+//                                                    --split: wave64 compute and mesh programs with whole
+//                                                    waves and with split ones; --uniform: every address
+//                                                    of a resource holds the same (see shader_tool_lanes.cpp)
 //   shader_tool ir-stats <dir> [-o <csv>] [-l] [-b | -f] [key ...]   the optimized IR's instructions by
 //                                                    category, in and out of loops, and how many are loop
 //                                                    invariant (see shader_tool_irstats.cpp)

@@ -24,7 +24,13 @@
 // drawn to and the desktop root signature. A recipe's ID is a hash of all that, the title pipeline's
 // identity (its programs and fixed state) standing for the programs and fixed state: never the translator
 // generation, so recipes carry over to new generations as compute entries do. Recorded in the order first
-// drawn; the warm-up makes them in that order, after the compute pipelines.
+// drawn; the warm-up makes them in that order, after the compute pipelines. A pipeline drawn to one set of
+// formats has one root signature: recorded again with another, laid out by a later build, that replaces it.
+//
+// Drivers keep what they compiled per program and root signature: another pipeline of the same pair takes
+// milliseconds, where a large program's first one takes seconds. Of the pipelines a title creates and hasn't
+// drawn with, far more than it ever does, the book holds only one for each such pair no other recipe has
+// (undrawn recipes); with those made, no first draw waits for a large program's compile.
 //
 // Also here: the warm log, the entries that failed or hung a helper process for one driver (its
 // fingerprint), never tried again for it, and those the driver refused at warm-up, which later warm-ups
@@ -55,7 +61,8 @@ struct BookSignature {
     u32 size;
 };
 
-#define RECIPE_MESH 1u // a mesh pipeline (programs: mesh, pixel); otherwise vertex, pixel
+#define RECIPE_MESH    1u // a mesh pipeline (programs: mesh, pixel); otherwise vertex, pixel
+#define RECIPE_UNDRAWN 2u // created, not drawn: its formats are those the title made it for (not in the ID)
 
 // A desktop graphics pipeline a draw used. Its layout is the record's: a change needs BOOK_FORMAT bumped.
 struct BookRecipe {
@@ -80,6 +87,11 @@ struct PipelineBook {
     // The same over `recipes`, by identity.
     u32* recipe_index;
     u32 recipe_index_size;
+    Array<BookRecipe> undrawn; // RECIPE_UNDRAWN ones, in the order recorded
+    // The program and root signature pairs of both: open addressing over hashes of them, 0 for free slots.
+    u64* stages;
+    u32 stage_count;
+    u32 stage_slots; // a power of two, at least twice the count
 };
 
 u64 book_hash(const void* data, usize size);
@@ -101,7 +113,10 @@ const BookRecipe* book_find_recipe(const PipelineBook* book, u64 identity, u64 i
 // recording order. Returns the count.
 #define PIPELINE_BOOK_MAX_OUTPUTS 8
 u32 book_recipe_outputs(const PipelineBook* book, u64 identity, PipelineOutputs* out, u32 max);
-// Merges `r` into its recipe (the longest time is kept); `r.fixed` must be normalized. Returns
+// Whether a recipe, drawn or not, has the program with the root signature.
+bool book_has_stage(const PipelineBook* book, u64 program, u64 signature);
+// Merges `r` into its recipe (the longest time is kept); `r.fixed` must be normalized. An undrawn one is
+// added only if one of its programs is in no recipe with its root signature yet. Returns
 // BOOK_CHANGE_NEW, BOOK_CHANGE_TIME or BOOK_CHANGE_NONE (without changing anything when `dry_run`).
 u32 book_merge_recipe(PipelineBook* book, const BookRecipe& r, bool dry_run = false);
 
@@ -165,19 +180,24 @@ bool warm_set_has(const WarmSet* set, u64 id);
 // create first (the long poles start early, the short ones fill in behind them). Entries no dispatch has
 // used are left out: titles create far more compute pipelines than they run, and the warm-up doesn't hold
 // the title's start for compiles it may never need (the title makes one at its first dispatch).
-// `out` holds as many as the book has dispatched entries. Returns the count.
-u32 book_warm_order(const PipelineBook* book, const WarmSet* done, u32* out);
+// `never_dispatched`: those left out instead, for a warm-up asked to make everything.
+// `out` holds as many as the book has such entries. Returns the count.
+u32 book_warm_order(const PipelineBook* book, const WarmSet* done, u32* out, bool never_dispatched = false);
 // The recipes of `book` to make, as indices in the order to make them: those with a vertex or mesh
 // program and a stored root signature that aren't in `done`, in recording order (the first drawn first:
 // what a title draws soon after it starts). `out` holds as many as the book has recipes.
 u32 book_recipe_warm_order(const PipelineBook* book, const WarmSet* done, u32* out);
+// The same for the undrawn recipes, for a warm-up asked to make everything: indices into `undrawn`.
+u32 book_undrawn_warm_order(const PipelineBook* book, const WarmSet* done, u32* out);
 
 // The warm log: a header naming the driver (its fingerprint), then fixed-size records of entry IDs with
-// what became of them. Only failures and refusals are recorded now: a pipeline is made when the pipeline
-// store (gpu/pipeline_store.h) holds it; records of made ones from earlier runs are skipped when read.
+// what became of them. Only failures and refusals, and what is made after a failure, are recorded: a pipeline
+// is made when the pipeline store (gpu/pipeline_store.h) holds it.
 enum WarmOutcome : u32 {
-    WARM_OUTCOME_MADE = 1, // no longer written
-    WARM_OUTCOME_BAD = 2,  // crashed or hung its helper's compiler: never made for this driver
+    WARM_OUTCOME_MADE = 1, // made after a failure: the failure no longer counts
+    // Crashed or hung its helper's compiler: the title's process leaves it alone. The next warm-up tries it
+    // once more (a machine out of memory or busy fails innocent pipelines too), never after a second failure.
+    WARM_OUTCOME_BAD = 2,
     // The driver returned an error at warm-up (WARM_FAILED, WARM_BAD_SIGNATURE): the title's process may
     // well make it when it is used, with the root signature its programs need now, so it is only kept out
     // of later warm-ups for this driver/generation, never out of the title.
@@ -235,6 +255,7 @@ bool pipeline_book_would_change(const BookPipeline& p);
 void pipeline_book_note(const BookPipeline& p, const void* blob, u32 blob_size);
 // The same for recipes (`r.fixed` normalized).
 bool pipeline_book_recipe_would_change(const BookRecipe& r);
+bool pipeline_book_has_stage(u64 program, u64 signature);
 void pipeline_book_note_recipe(const BookRecipe& r, const void* blob, u32 blob_size);
 // The formats of up to `max` recipes of the identity (book_recipe_outputs). Returns the count.
 u32 pipeline_book_recipe_outputs(u64 identity, PipelineOutputs* out, u32 max);
@@ -244,9 +265,9 @@ const PipelineBook* pipeline_book_hold();
 void pipeline_book_release();
 
 // The warm log of `folder` for the driver `fingerprint`: false if another process owns it (it is warming
-// or running the title with this cache). Fills `done` with the failures and refusals it holds (sorted):
-// both keep an entry out of this warm-up, while only failures make warm_log_is_bad true. Kept open for
-// the run.
+// or running the title with this cache). Fills `done` with what failed twice and the refusals it
+// holds (sorted): both keep an entry out of this warm-up, while failures alone, a first one too, make
+// warm_log_is_bad true. Kept open for the run.
 bool warm_log_open(const wchar_t* folder, u64 fingerprint, WarmSet* done);
 bool warm_log_append(u64 id, WarmOutcome outcome);
 void warm_log_close();
@@ -259,8 +280,8 @@ void warm_log_load_bad(const wchar_t* folder, u64 fingerprint);
 // succeeded, or an equivalent exclusive hold): then no warmer — and so no helper, which lives only
 // under its warmer — is running, and every such list is stale by construction.
 void warm_lists_remove_stale(const wchar_t* folder);
-// Whether `id` was marked WARM_OUTCOME_BAD for the current driver/generation. A refusal is not bad: the
-// title's process makes it (or tries to) as it would without the warm log.
+// Whether `id` was marked WARM_OUTCOME_BAD, and not made since, for the current driver/generation. A
+// refusal is not bad: the title's process makes it (or tries to) as it would without the warm log.
 bool warm_log_is_bad(u64 id);
 // Whether the compute program `key` was recorded WARM_OUTCOME_FLAT for the current driver/generation.
 bool warm_log_is_flat(u64 key);

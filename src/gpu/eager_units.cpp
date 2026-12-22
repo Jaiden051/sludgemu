@@ -363,17 +363,17 @@ u64 gpu_eager_idle_page(u32 idle_ms) {
     u64 page = 0;
     AcquireSRWLockExclusive(&g_eager.lock);
     u64 oldest = GetTickCount64() - idle_ms;
-    bool full = g_eager.high == LIVE_SLOTS;
-    for (u32 s = 0; s < g_eager.high && full; s++) {
+    // Slots given up already are free soon: they don't make another page go.
+    bool crowded = (u32)g_eager.live + GPU_EAGER_SPARE > LIVE_SLOTS;
+    for (u32 s = 0; s < g_eager.high && crowded; s++) {
         const Slot& slot = g_eager.slots[s];
-        full = slot.page || slot.retiring;
         if (slot.page && slot.used <= oldest) {
             oldest = slot.used;
             page = slot.page;
         }
     }
     ReleaseSRWLockExclusive(&g_eager.lock);
-    return full ? page : 0;
+    return page;
 }
 
 // Slots whose work handed before they were taken is done get their sync. Lock held.

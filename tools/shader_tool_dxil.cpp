@@ -554,7 +554,7 @@ static void mesh_pixel_shader_hlsl(const DxilSignature& outputs, Text* hlsl) {
     for (u32 i = 0; i < outputs.count; i++)
         if (outputs.elements[i].kind != DXIL_SEM_CLIP_DISTANCE &&
             outputs.elements[i].kind != DXIL_SEM_CULL_DISTANCE)
-            hlsl->put("    r += input.v%u;\n", i);
+            hlsl->put("    r.%.*s += input.v%u;\n", (int)outputs.elements[i].cols, "xyzw", i);
     hlsl->put("    return r;\n}\n");
 }
 

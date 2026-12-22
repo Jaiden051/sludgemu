@@ -41,9 +41,9 @@
 // reclaim and after the trim (each after a retirement drain) and only printed - its deltas depend on the
 // driver and on UMA, so they are never assertions.
 //
-// The same mode ends with the GPU ring's drained shrink (gpu/gpu_ring.cpp): a burst grows a ring, a quiet
-// look shrinks it with nothing in flight, and the buffer is released instead of a replacement being
-// created, with the shrink target kept as the next allocation's floor for both gpu_ring_alloc and
+// The same mode ends with the GPU ring's drained shrink (gpu/gpu_ring.cpp): a burst grows a ring, enough
+// quiet looks later it shrinks with nothing in flight, and the buffer is released instead of a replacement
+// being created, with the shrink target kept as the next allocation's floor for both gpu_ring_alloc and
 // gpu_ring_alloc_serial_scratch - until that allocation, an explicit release, or the look it was due at.
 
 #include <stdio.h>
@@ -442,6 +442,22 @@ static void ring_submit_empty(ID3D12CommandQueue* queue, u32 slot, GpuRing* ring
     gpu_queue_wait(slot, number);
 }
 
+// Has the ring looked at (no sleeps) after 12 MiB of work each time, until the burst before is forgotten; the
+// ring must stay as it is until the last look. False when an allocation failed.
+static bool ring_forget_burst(ID3D12CommandQueue* queue, u32 slot, GpuRing* ring, bool serial) {
+    u64 size = ring->space.size;
+    u64 off = 0;
+    for (u32 i = 0; i < RING_SPACE_LOOKS; i++) {
+        CHECK(ring->buffer != nullptr && ring->space.size == size);
+        if (!ring_alloc_or_stop(ring, MiB(12), serial, &off))
+            return false;
+        ring_submit_empty(queue, slot, ring);
+        ring->look_at = 0;
+        gpu_ring_trim(ring);
+    }
+    return true;
+}
+
 // A ring grows for a burst, then a look with nothing in flight shrinks it: the buffer is released and the
 // shrink target becomes the next allocation's floor, honoured by both allocation paths until it is used,
 // explicitly released, or its look passes. Memory counters are deltas on the current bytes at entry.
@@ -463,13 +479,10 @@ static void run_ring_floor_case(ID3D12CommandQueue* queue, u32 slot) {
     CHECK(ring.buffer != nullptr);
     CHECK(ring.space.size == MiB(64));
 
-    // 12 MiB more: the next look targets 24 MiB, a quarter of the ring, and nothing is in flight, so
-    // the buffer goes at once and 24 MiB is kept as the floor.
-    if (!ring_alloc_or_stop(&ring, MiB(12), false, &off))
+    // 12 MiB at a time from there: once the burst is forgotten a look targets 24 MiB, less than half of the
+    // ring, and nothing is in flight, so the buffer goes at once and 24 MiB is kept as the floor.
+    if (!ring_forget_burst(queue, slot, &ring, false))
         return;
-    ring_submit_empty(queue, slot, &ring);
-    ring.look_at = 0;
-    gpu_ring_trim(&ring);
     CHECK(ring.buffer == nullptr);
     CHECK(ring.address == 0);
     CHECK(ring.mapped == nullptr);
@@ -494,6 +507,10 @@ static void run_ring_floor_case(ID3D12CommandQueue* queue, u32 slot) {
     CHECK(ring.buffer != nullptr);
     CHECK(ring.space.size == MiB(24));
     ring_submit_empty(queue, slot, &ring);
+    // The 12 MiB of the looks before are remembered though the buffer went meanwhile: 5 MiB keep 24 MiB.
+    ring.look_at = 0;
+    gpu_ring_trim(&ring);
+    CHECK(ring.space.size == MiB(24));
 
     // The serial-scratch path takes the same floor, on a default-heap buffer (scratch is GPU-only): grow
     // to 64 MiB, look (nothing shrinks yet), then shrink to 24 with nothing in flight, then allocate a
@@ -507,11 +524,8 @@ static void run_ring_floor_case(ID3D12CommandQueue* queue, u32 slot) {
     ring.look_at = 0;
     gpu_ring_trim(&ring);
     CHECK(ring.space.size == MiB(64)); // the burst is still the peak
-    if (!ring_alloc_or_stop(&ring, MiB(12), true, &off))
+    if (!ring_forget_burst(queue, slot, &ring, true))
         return;
-    ring_submit_empty(queue, slot, &ring);
-    ring.look_at = 0;
-    gpu_ring_trim(&ring);
     CHECK(ring.buffer == nullptr);
     CHECK(ring.floor_size == MiB(24));
     if (!ring_alloc_or_stop(&ring, 4096, true, &off))

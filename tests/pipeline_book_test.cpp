@@ -124,6 +124,10 @@ static void test_warm_order() {
     u32 expected[] = {5, 2, 6};
     CHECK(n == ARRAY_COUNT(expected));
     CHECK(n == ARRAY_COUNT(expected) && memcmp(order, expected, sizeof(expected)) == 0);
+    // Asked for the others: only those, longest first.
+    u32 rest[] = {1, 0};
+    n = book_warm_order(&b, &done, order, true);
+    CHECK(n == ARRAY_COUNT(rest) && memcmp(order, rest, sizeof(rest)) == 0);
     done.ids.release();
     book_free(&b);
 }
@@ -337,13 +341,30 @@ static void test_files() {
     CHECK(warm_log_append(500, WARM_OUTCOME_MADE));
     CHECK(warm_log_append(501, WARM_OUTCOME_BAD));
     warm_log_close();
-    // Only failures are read back: what is made is what the pipeline store holds.
+    // A failure keeps the title from making it, and the warm-up tries it once more.
     CHECK(warm_log_open(folder, 0xD1, &done));
-    CHECK(done.ids.count == 1 && !warm_set_has(&done, 500) && warm_set_has(&done, 501));
+    CHECK(done.ids.count == 0 && !warm_log_is_bad(500) && warm_log_is_bad(501));
+    CHECK(warm_log_append(501, WARM_OUTCOME_BAD));
     CHECK(warm_log_append(502, WARM_OUTCOME_BAD));
+    CHECK(warm_log_append(503, WARM_OUTCOME_BAD));
+    warm_log_close();
+    // Failed again: never again. Made the second time: as if it had never failed.
+    CHECK(warm_log_open(folder, 0xD1, &done));
+    CHECK(done.ids.count == 1 && warm_set_has(&done, 501));
+    CHECK(warm_log_is_bad(501) && warm_log_is_bad(502) && warm_log_is_bad(503));
+    CHECK(warm_log_append(502, WARM_OUTCOME_MADE));
+    CHECK(warm_log_is_bad(501) && !warm_log_is_bad(502) && warm_log_is_bad(503));
     warm_log_close();
     CHECK(warm_log_open(folder, 0xD1, &done));
-    CHECK(done.ids.count == 2 && warm_set_has(&done, 502));
+    CHECK(done.ids.count == 1 && warm_set_has(&done, 501));
+    CHECK(warm_log_is_bad(501) && !warm_log_is_bad(502) && warm_log_is_bad(503));
+    CHECK(warm_log_append(502, WARM_OUTCOME_BAD)); // counted anew
+    warm_log_close();
+    CHECK(warm_log_open(folder, 0xD1, &done));
+    CHECK(!warm_set_has(&done, 502) && warm_log_is_bad(502));
+    warm_log_close();
+    warm_log_load_bad(folder, 0xD1); // the same for runs without a warm-up
+    CHECK(warm_log_is_bad(501) && warm_log_is_bad(502) && warm_log_is_bad(503) && !warm_log_is_bad(500));
     warm_log_close();
     done.ids.release();
     // Another process holding it (warming, or running a title with this cache): refused.
@@ -568,6 +589,76 @@ static BookRecipe recipe(u64 identity, u64 signature, u64 vs, u64 ps, u8 rt_form
     return r;
 }
 
+// An undrawn recipe: one a title created and no draw used.
+static BookRecipe undrawn(u64 identity, u64 signature, u64 first, u64 pixel) {
+    BookRecipe r = recipe(identity, signature, first, pixel, 28, 0);
+    r.flags |= RECIPE_UNDRAWN;
+    return r;
+}
+
+// Undrawn recipes: kept only for program and root signature pairs no other recipe has, apart from the drawn
+// ones, and round tripped and carried with them.
+static void test_undrawn_recipes() {
+    PipelineBook b;
+    book_init(&b);
+    u8 blob[32] = {5, 4, 3};
+    book_add_signature(&b, 10, blob, sizeof(blob));
+    BookRecipe drawn = recipe(1, 10, 100, 200, 28, 300);
+    CHECK(book_merge_recipe(&b, drawn) == BOOK_CHANGE_NEW);
+    CHECK(book_has_stage(&b, 100, 10) && book_has_stage(&b, 200, 10));
+    CHECK(!book_has_stage(&b, 100, 11) && !book_has_stage(&b, 101, 10));
+    // Both programs in a drawn recipe with the root signature: nothing to add. One new, or both with
+    // another signature: added, once.
+    CHECK(book_merge_recipe(&b, undrawn(2, 10, 100, 200)) == BOOK_CHANGE_NONE);
+    BookRecipe pixel = undrawn(3, 10, 100, 201);
+    CHECK(book_merge_recipe(&b, pixel, true) == BOOK_CHANGE_NEW && !b.undrawn.count);
+    CHECK(book_merge_recipe(&b, pixel) == BOOK_CHANGE_NEW);
+    CHECK(book_merge_recipe(&b, undrawn(4, 10, 100, 201)) == BOOK_CHANGE_NONE);
+    CHECK(book_merge_recipe(&b, undrawn(5, 11, 100, 200)) == BOOK_CHANGE_NEW);
+    CHECK(book_merge_recipe(&b, undrawn(6, 10, 102, 0)) == BOOK_CHANGE_NEW); // no pixel program
+    CHECK(b.recipes.count == 1 && b.undrawn.count == 3);
+    // Apart from the drawn ones, whose formats are built ahead in play.
+    PipelineOutputs outs[PIPELINE_BOOK_MAX_OUTPUTS];
+    CHECK(book_recipe_outputs(&b, 3, outs, PIPELINE_BOOK_MAX_OUTPUTS) == 0);
+    // The same pipeline once drawn: the same ID, a recipe of its own.
+    BookRecipe then = recipe(3, 10, 100, 201, 28, 7);
+    CHECK(book_recipe_id(then) == book_recipe_id(pixel));
+    CHECK(book_merge_recipe(&b, then) == BOOK_CHANGE_NEW && b.recipes.count == 2);
+
+    WarmSet done = {};
+    u32 order[8];
+    u32 expected[] = {0, 2}; // 1: its signature isn't stored
+    CHECK(book_undrawn_warm_order(&b, &done, order) == 2 && memcmp(order, expected, sizeof(expected)) == 0);
+    CHECK(book_recipe_warm_order(&b, &done, order) == 2);
+
+    // Written and read back, then carried to another generation's book, but for what that one has.
+    const u64 gen = 0x78;
+    usize bytes = book_encoded_bytes(&b);
+    u8* data = (u8*)malloc(bytes);
+    CHECK(book_encode_all(&b, gen, data) == bytes);
+    PipelineBook c;
+    book_init(&c);
+    CHECK(book_decode(&c, data, bytes, gen) == bytes);
+    CHECK(c.recipes.count == 2 && c.undrawn.count == 2); // 201's pair has a drawn recipe now
+    free(data);
+    PipelineBook into;
+    book_init(&into);
+    u32 dropped = 0;
+    CHECK(book_carry(&into, &c, nullptr, &dropped) == 3 && !dropped);
+    CHECK(into.recipes.count == 2 && into.undrawn.count == 1 && into.undrawn[0].programs[0] == 102);
+    book_free(&into);
+    book_free(&c);
+
+    // Enough to grow the set of pairs several times.
+    for (u32 i = 0; i < 1500; i++)
+        book_merge_recipe(&b, undrawn(1000 + i, 10, 5000 + i, 9000 + i));
+    bool all = true;
+    for (u32 i = 0; i < 1500; i++)
+        all &= book_has_stage(&b, 5000 + i, 10) && book_has_stage(&b, 9000 + i, 10);
+    CHECK(all && !book_has_stage(&b, 5000 + 1500, 10));
+    book_free(&b);
+}
+
 // Recipes: keyed by content (formats, signature, flags), the longest time kept, found by identity in
 // recording order, round tripped through records whole, and ordered for warming in recording order.
 static void test_recipes() {
@@ -586,13 +677,18 @@ static void test_recipes() {
     CHECK(book_recipe_id(a) == book_recipe_id(slower));
     CHECK(book_merge_recipe(&b, a) == BOOK_CHANGE_NEW);
     CHECK(book_merge_recipe(&b, other_format) == BOOK_CHANGE_NEW);
-    CHECK(book_merge_recipe(&b, other_signature) == BOOK_CHANGE_NEW);
     CHECK(book_merge_recipe(&b, a) == BOOK_CHANGE_NONE);
     CHECK(book_merge_recipe(&b, slower, true) == BOOK_CHANGE_TIME);
     CHECK(book_find_recipe(&b, 1, book_recipe_id(a))->driver_ms == 300); // a dry run changes nothing
     CHECK(book_merge_recipe(&b, slower) == BOOK_CHANGE_TIME);
     CHECK(book_find_recipe(&b, 1, book_recipe_id(a))->driver_ms == 9000);
     CHECK(!book_find_recipe(&b, 2, book_recipe_id(a)));
+    // Another root signature replaces the one it was recorded with.
+    CHECK(book_merge_recipe(&b, other_signature, true) == BOOK_CHANGE_NEW && b.recipes[0].signature == 10);
+    CHECK(book_merge_recipe(&b, other_signature) == BOOK_CHANGE_NEW && b.recipes.count == 2);
+    CHECK(!book_find_recipe(&b, 1, book_recipe_id(a)));
+    CHECK(book_find_recipe(&b, 1, book_recipe_id(other_signature))->driver_ms == 9000);
+    CHECK(book_has_stage(&b, 100, 11));
     // An identity's formats, distinct, in recording order, at most as many as asked for.
     PipelineOutputs outs[PIPELINE_BOOK_MAX_OUTPUTS];
     CHECK(book_recipe_outputs(&b, 1, outs, PIPELINE_BOOK_MAX_OUTPUTS) == 2);
@@ -674,6 +770,24 @@ static void test_recipes() {
     CHECK(added == 4 && dropped == 1);
     CHECK(into.recipes.count == 4 && book_recipe_outputs(&into, 10, outs, 4) == 1 &&
           outs[0].render_target_formats[0] == 87);
+    book_free(&into);
+    // A quad mask variant takes the root signature of the pipeline drawn without; alone it keeps its own.
+    book_init(&into);
+    PipelineBook older;
+    book_init(&older);
+    book_add_signature(&older, 10, blob, sizeof(blob));
+    book_add_signature(&older, 11, blob, sizeof(blob));
+    BookRecipe quad = recipe(30, 11, 130, 231, 28, 1);
+    quad.outputs.quad_mask = 1;
+    BookRecipe alone = quad;
+    alone.identity = 31;
+    book_merge_recipe(&older, quad);
+    book_merge_recipe(&older, recipe(30, 10, 130, 230, 28, 1));
+    book_merge_recipe(&older, alone);
+    CHECK(book_carry(&into, &older, nullptr, &dropped) == 3 && into.recipes.count == 3);
+    CHECK(into.recipes[0].outputs.quad_mask == 1 && into.recipes[0].signature == 10);
+    CHECK(into.recipes[1].signature == 10 && into.recipes[2].signature == 11);
+    book_free(&older);
     book_free(&into);
     // `keep` refusing a pixel program drops the recipe.
     book_init(&into);
@@ -832,10 +946,11 @@ static void test_warm_log_refused() {
     CHECK(!warm_log_is_flat(flat_program));
     done.ids.release();
 
-    // Reopened: both outcomes keep the entry out of this run's warm-up, only the failure is bad.
+    // Reopened: the refusals are kept out of this run's warm-up, the failure (its first) only out of the
+    // title's process.
     CHECK(warm_log_open(folder, fp, &done));
     CHECK(warm_set_has(&done, refused_id));
-    CHECK(warm_set_has(&done, failed_id));
+    CHECK(!warm_set_has(&done, failed_id));
     CHECK(warm_set_has(&done, both_id));
     CHECK(!warm_set_has(&done, other_id));
     CHECK(!warm_set_has(&done, flat_program));
@@ -974,6 +1089,7 @@ void test_pipeline_book() {
     test_files();
     test_carry_over();
     test_recipes();
+    test_undrawn_recipes();
     test_recipe_files();
     test_warm_log_refused();
     test_warm_log_bad_query();

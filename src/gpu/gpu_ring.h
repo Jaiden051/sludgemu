@@ -43,9 +43,9 @@ bool gpu_ring_alloc_serial_scratch(GpuRing* ring, u64 bytes, u64 alignment, u64*
 // The regions handed out since the last call are used by submission `number` of the ring's queue.
 void gpu_ring_submitted(GpuRing* ring, u64 number);
 
-// Gives back what a burst of work grew the ring to: every few seconds it is recreated at twice what it
-// held at most since the last look, when that is a quarter of it or less, and released altogether when
-// nothing was taken from it meanwhile. A shrink with nothing in flight releases the buffer instead of
+// Gives back what a burst of work grew the ring to: every few seconds it is recreated at the size
+// ring_space_look finds for it, when that is half of it or less, and released altogether when nothing was
+// taken from it for a minute. A shrink with nothing in flight releases the buffer instead of
 // creating the replacement, keeping its size as the next allocation's floor (one look period at most):
 // the memory is gone until work needs the ring, and comes back at the size the shrink chose. The owner
 // calls it often (once per submission is fine: it is a clock read until a look is due), never between a

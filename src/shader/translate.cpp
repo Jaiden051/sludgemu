@@ -3312,7 +3312,6 @@ static bool name_image_dimensions(Translator& t) {
 
 static bool analyze_tags(Translator& t) {
     Program& p = t.program;
-    find_spill_vgprs(t);
     t.xor_swap_role = (u8*)calloc(p.count + 1, 1);
     if (!t.xor_swap_role)
         return false;
@@ -3497,6 +3496,7 @@ static bool choose_lanes(Translator& t) {
     }
     t.wave_threads = threads;
     t.group_waves = (threads + console_wave - 1) / console_wave;
+    u32 desktop_max = info.stage == SHADER_MESH ? MESH_MAX_DESKTOP_THREADS : 1024u;
     bool can_wave64 = info.stage == SHADER_COMPUTE && !t.wave32 && t.target->wave_min <= 64 &&
                       t.target->wave_max >= 64 && t.group_waves * 64u <= 1024u;
     if (can_wave64) {
@@ -3510,8 +3510,14 @@ static bool choose_lanes(Translator& t) {
         }
         t.wave_lanes = 32;
         t.lanes = t.wave32 ? 1 : 2;
+        // A group of one console wave has no barriers between its lanes, which two desktop waves would need.
+        if (t.lanes == 2 && t.may_split && t.group_waves > 1 && threads % 64 == 0 && threads <= desktop_max &&
+            waves_split(t)) {
+            t.split = true;
+            t.lanes = 1;
+            t.group_waves *= 2;
+        }
     }
-    u32 desktop_max = info.stage == SHADER_MESH ? MESH_MAX_DESKTOP_THREADS : 1024u;
     if (t.group_waves * (u32)t.wave_lanes > desktop_max) {
         translator_fail(t, "%u threads per group", threads);
         return false;
@@ -3574,6 +3580,7 @@ bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderIn
         // GRANULATED_WORKITEM_VGPR_COUNT. A container already carries a decoded count.
         u32 count = info.vgpr_count ? info.vgpr_count : info.vgpr_blocks * (t.wave32 ? 8u : 4u);
         t.vgpr_count = count <= 256 ? count : 0;
+        find_spill_vgprs(t);
         ok = choose_lanes(t) && analyze_tags(t);
     }
     if (ok) {

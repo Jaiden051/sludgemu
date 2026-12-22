@@ -707,6 +707,13 @@ HRESULT graphics_pipeline_create(const GraphicsPipelineDesc& desc, u64 key, ID3D
     return hr;
 }
 
+HRESULT graphics_pipeline_compile(const GraphicsPipelineDesc& desc, ID3D12PipelineState** out) {
+    *out = nullptr;
+    if (desc.mesh ? !g_device2 : !g_device)
+        return E_NOINTERFACE;
+    return create_described((void*)&desc, {}, out);
+}
+
 bool graphics_pipeline_mesh_cached() {
     return g_mesh_cache_refused == 0;
 }

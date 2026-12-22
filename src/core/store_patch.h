@@ -39,6 +39,7 @@ void store_patch_counts(u32* patched, u32* refused);
 
 // --- for tests ---------------------------------------------------------------------------------------
 
-// Patches the store at `code` at once (no learning, no other threads running it). `function` and
-// `function_size` bound the code that may branch into the instructions moved with it. False if refused.
-bool store_patch_test_site(u8* code, u8* function, u32 function_size);
+// Patches the store at `code` at once, without learning. `function` and `function_size` bound the code that
+// may branch into the instructions moved with it; `others_run`: other threads may be running it, so they are
+// stopped meanwhile. False if refused.
+bool store_patch_test_site(u8* code, u8* function, u32 function_size, bool others_run = false);

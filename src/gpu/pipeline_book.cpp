@@ -58,7 +58,8 @@ u64 book_recipe_id(const BookRecipe& r) {
     h = fnv(&r.identity, 8, h);
     h = fnv(&r.signature, 8, h);
     h = fnv(&r.outputs, sizeof(r.outputs), h);
-    return fnv(&r.flags, 4, h);
+    u32 flags = r.flags & ~RECIPE_UNDRAWN; // the same desktop pipeline once drawn
+    return fnv(&flags, 4, h);
 }
 
 // --- the book in memory ------------------------------------------------------------------------------
@@ -72,6 +73,9 @@ void book_init(PipelineBook* book) {
     book->recipes = {};
     book->recipe_index = nullptr;
     book->recipe_index_size = 0;
+    book->undrawn = {};
+    book->stages = nullptr;
+    book->stage_count = book->stage_slots = 0;
 }
 
 void book_free(PipelineBook* book) {
@@ -85,6 +89,10 @@ void book_free(PipelineBook* book) {
     free(book->recipe_index);
     book->recipe_index = nullptr;
     book->recipe_index_size = 0;
+    book->undrawn.release();
+    free(book->stages);
+    book->stages = nullptr;
+    book->stage_count = book->stage_slots = 0;
 }
 
 static u32 home_slot(const PipelineBook* book, u64 identity) {
@@ -230,6 +238,20 @@ static s64 find_recipe(const PipelineBook* book, u64 identity, u64 id) {
     return -1;
 }
 
+// The recipe of the same pipeline drawn to the same formats, whatever its root signature.
+static s64 find_recipe_of(const PipelineBook* book, const BookRecipe& r) {
+    if (!book->recipe_index_size)
+        return -1;
+    for (u32 slot = recipe_home(book, r.identity); book->recipe_index[slot];
+         slot = (slot + 1) & (book->recipe_index_size - 1)) {
+        const BookRecipe& e = book->recipes[book->recipe_index[slot] - 1];
+        if (e.identity == r.identity && e.flags == r.flags &&
+            !memcmp(&e.outputs, &r.outputs, sizeof(r.outputs)))
+            return book->recipe_index[slot] - 1;
+    }
+    return -1;
+}
+
 const BookRecipe* book_find_recipe(const PipelineBook* book, u64 identity, u64 id) {
     s64 i = find_recipe(book, identity, id);
     return i < 0 ? nullptr : &book->recipes[(u32)i];
@@ -276,8 +298,65 @@ u32 book_recipe_outputs(const PipelineBook* book, u64 identity, PipelineOutputs*
     return taken;
 }
 
+static u64 stage_id(u64 program, u64 signature) {
+    u64 h = fnv(&signature, 8, fnv(&program, 8, FNV_BASIS));
+    return h ? h : 1;
+}
+
+// The slot holding `id`, or the free one it goes to.
+static u32 stage_slot(const u64* stages, u32 slots, u64 id) {
+    u32 slot = (u32)(id ^ id >> 32) & (slots - 1);
+    while (stages[slot] && stages[slot] != id)
+        slot = (slot + 1) & (slots - 1);
+    return slot;
+}
+
+bool book_has_stage(const PipelineBook* book, u64 program, u64 signature) {
+    if (!book->stage_slots)
+        return false;
+    return book->stages[stage_slot(book->stages, book->stage_slots, stage_id(program, signature))] != 0;
+}
+
+static void add_stages(PipelineBook* book, const BookRecipe& r) {
+    if (book->stage_slots < (book->stage_count + 2) * 2) {
+        u32 slots = book->stage_slots ? book->stage_slots * 2 : 256;
+        u64* stages = (u64*)calloc(slots, sizeof(u64));
+        if (!stages)
+            FATAL("out of memory for the pipeline book index");
+        for (u32 i = 0; i < book->stage_slots; i++)
+            if (book->stages[i])
+                stages[stage_slot(stages, slots, book->stages[i])] = book->stages[i];
+        free(book->stages);
+        book->stages = stages;
+        book->stage_slots = slots;
+    }
+    for (u32 i = 0; i < 2; i++) {
+        if (!r.programs[i])
+            continue;
+        u64 id = stage_id(r.programs[i], r.signature);
+        u64* slot = &book->stages[stage_slot(book->stages, book->stage_slots, id)];
+        book->stage_count += !*slot;
+        *slot = id;
+    }
+}
+
+static u32 merge_undrawn(PipelineBook* book, const BookRecipe& r, bool dry_run) {
+    bool wanted = false;
+    for (u32 i = 0; i < 2; i++)
+        wanted |= r.programs[i] && !book_has_stage(book, r.programs[i], r.signature);
+    if (!wanted || book->undrawn.count >= BOOK_MAX_ENTRIES)
+        return BOOK_CHANGE_NONE;
+    if (!dry_run) {
+        book->undrawn.push(r);
+        add_stages(book, r);
+    }
+    return BOOK_CHANGE_NEW;
+}
+
 u32 book_merge_recipe(PipelineBook* book, const BookRecipe& r, bool dry_run) {
-    s64 found = find_recipe(book, r.identity, book_recipe_id(r));
+    if (r.flags & RECIPE_UNDRAWN)
+        return merge_undrawn(book, r, dry_run);
+    s64 found = find_recipe_of(book, r);
     if (found < 0) {
         if (dry_run)
             return BOOK_CHANGE_NEW;
@@ -288,9 +367,19 @@ u32 book_merge_recipe(PipelineBook* book, const BookRecipe& r, bool dry_run) {
             grow_recipe_index(book);
         else
             recipe_index_insert(book, book->recipes.count - 1);
+        add_stages(book, r);
         return BOOK_CHANGE_NEW;
     }
     BookRecipe& e = book->recipes[(u32)found];
+    if (r.signature != e.signature) {
+        if (!dry_run) {
+            u32 driver_ms = r.driver_ms > e.driver_ms ? r.driver_ms : e.driver_ms;
+            e = r;
+            e.driver_ms = driver_ms;
+            add_stages(book, r);
+        }
+        return BOOK_CHANGE_NEW;
+    }
     if (r.driver_ms <= e.driver_ms)
         return BOOK_CHANGE_NONE;
     if (!dry_run)
@@ -384,7 +473,7 @@ usize book_decode(PipelineBook* book, const u8* data, usize size, u64 seed) {
 
 usize book_encoded_bytes(const PipelineBook* book) {
     usize size = (usize)book->pipelines.count * BOOK_PIPELINE_RECORD_BYTES +
-                 (usize)book->recipes.count * BOOK_RECIPE_RECORD_BYTES;
+                 ((usize)book->recipes.count + book->undrawn.count) * BOOK_RECIPE_RECORD_BYTES;
     for (u32 i = 0; i < book->signatures.count; i++)
         size += book_signature_record_bytes(book->signatures[i].size);
     return size;
@@ -401,6 +490,8 @@ usize book_encode_all(const PipelineBook* book, u64 seed, u8* out) {
         at += book_encode_pipeline(book->pipelines[i], seed, out + at);
     for (u32 i = 0; i < book->recipes.count; i++)
         at += book_encode_recipe(book->recipes[i], seed, out + at);
+    for (u32 i = 0; i < book->undrawn.count; i++)
+        at += book_encode_recipe(book->undrawn[i], seed, out + at);
     return at;
 }
 
@@ -411,6 +502,21 @@ static bool has_identity(const PipelineBook* book, u64 identity) {
         if (book->pipelines[book->index[slot] - 1].identity == identity)
             return true;
     return false;
+}
+
+// The root signature a recipe of an older book is made with now. Quad sample mask variants had one of their
+// own, with room for the mask; they take that of the same pipeline drawn without (if it was), whose user
+// data holds the mask.
+static u64 carried_signature(const PipelineBook* from, const BookRecipe& r) {
+    if (!r.outputs.quad_mask)
+        return r.signature;
+    for (u32 slot = recipe_home(from, r.identity); from->recipe_index[slot];
+         slot = (slot + 1) & (from->recipe_index_size - 1)) {
+        const BookRecipe& e = from->recipes[from->recipe_index[slot] - 1];
+        if (e.identity == r.identity && !e.outputs.quad_mask)
+            return e.signature;
+    }
+    return r.signature;
 }
 
 u32 book_carry(PipelineBook* into, const PipelineBook* from, bool (*keep)(u64 program), u32* dropped) {
@@ -443,7 +549,8 @@ u32 book_carry(PipelineBook* into, const PipelineBook* from, bool (*keep)(u64 pr
     for (u32 i = 0; i < from->recipes.count; i++)
         known[i] = has_recipe_identity(into, from->recipes[i].identity);
     for (u32 i = 0; i < from->recipes.count; i++) {
-        const BookRecipe& r = from->recipes[i];
+        BookRecipe r = from->recipes[i];
+        r.signature = carried_signature(from, r);
         const BookSignature* s = book_find_signature(from, r.signature);
         if (known[i] || !s)
             continue;
@@ -455,6 +562,19 @@ u32 book_carry(PipelineBook* into, const PipelineBook* from, bool (*keep)(u64 pr
         added += book_merge_recipe(into, r) == BOOK_CHANGE_NEW;
     }
     free(known);
+    // Undrawn ones whose programs `into` has in no recipe.
+    for (u32 i = 0; i < from->undrawn.count; i++) {
+        const BookRecipe& r = from->undrawn[i];
+        const BookSignature* s = book_find_signature(from, r.signature);
+        if (!s || book_merge_recipe(into, r, true) != BOOK_CHANGE_NEW)
+            continue;
+        if (keep && ((r.programs[0] && !keep(r.programs[0])) || (r.programs[1] && !keep(r.programs[1])))) {
+            (*dropped)++;
+            continue;
+        }
+        book_add_signature(into, s->hash, from->blobs.data + s->offset, s->size);
+        added += book_merge_recipe(into, r) == BOOK_CHANGE_NEW;
+    }
     return added;
 }
 
@@ -485,13 +605,14 @@ static int compare_warm(const void* a, const void* b) {
     return i < k ? -1 : i > k; // the order they were first recorded in
 }
 
-u32 book_warm_order(const PipelineBook* book, const WarmSet* done, u32* out) {
+u32 book_warm_order(const PipelineBook* book, const WarmSet* done, u32* out, bool never_dispatched) {
     u32 count = 0;
     for (u32 i = 0; i < book->pipelines.count; i++) {
         const BookPipeline& p = book->pipelines[i];
-        // Only those a dispatch used: the rest would hold the title's start for compiles it may never need.
-        if ((p.flags & BOOK_DISPATCHED) && p.program && book_find_signature(book, p.signature) &&
-            !warm_set_has(done, book_entry_id(p)))
+        // Those a dispatch used, or the others, which would hold the title's start for compiles it may never
+        // need: they are made only when asked for.
+        if (((p.flags & BOOK_DISPATCHED) == 0) == never_dispatched && p.program &&
+            book_find_signature(book, p.signature) && !warm_set_has(done, book_entry_id(p)))
             out[count++] = i;
     }
     // Only ever sorted by the thread warming before the title starts.
@@ -502,14 +623,23 @@ u32 book_warm_order(const PipelineBook* book, const WarmSet* done, u32* out) {
     return count;
 }
 
-u32 book_recipe_warm_order(const PipelineBook* book, const WarmSet* done, u32* out) {
+static u32 recipe_warm_order(const PipelineBook* book, const Array<BookRecipe>& recipes, const WarmSet* done,
+                             u32* out) {
     u32 count = 0;
-    for (u32 i = 0; i < book->recipes.count; i++) {
-        const BookRecipe& r = book->recipes[i];
+    for (u32 i = 0; i < recipes.count; i++) {
+        const BookRecipe& r = recipes[i];
         if (r.programs[0] && book_find_signature(book, r.signature) && !warm_set_has(done, book_recipe_id(r)))
             out[count++] = i;
     }
     return count;
+}
+
+u32 book_recipe_warm_order(const PipelineBook* book, const WarmSet* done, u32* out) {
+    return recipe_warm_order(book, book->recipes, done, out);
+}
+
+u32 book_undrawn_warm_order(const PipelineBook* book, const WarmSet* done, u32* out) {
+    return recipe_warm_order(book, book->undrawn, done, out);
 }
 
 struct WarmRecord {
@@ -539,7 +669,23 @@ void warm_log_encode(u64 id, WarmOutcome outcome, u64 fingerprint, u8* out) {
     memcpy(out, &r, sizeof(r));
 }
 
-// Only dangerous failures block runtime creation. Startup also excludes ordinary driver refusals.
+static bool holds_id(const Array<u64>& ids, u64 id) {
+    for (u32 i = 0; i < ids.count; i++)
+        if (ids[i] == id)
+            return true;
+    return false;
+}
+
+static void remove_id(Array<u64>* ids, u64 id) { // the others keep their order
+    u32 kept = 0;
+    for (u32 i = 0; i < ids->count; i++)
+        if ((*ids)[i] != id)
+            (*ids)[kept++] = (*ids)[i];
+    ids->count = kept;
+}
+
+// `bad`: what failed and wasn't made since, which the title's process leaves alone. `done`: what the warm-up
+// leaves out, having failed twice or been refused. Failures are a handful at most.
 static usize warm_log_read(const u8* data, usize size, u64 fingerprint, WarmSet* bad, WarmSet* done,
                            Array<u64>* flat = nullptr) {
     u8 header[WARM_LOG_HEADER_BYTES];
@@ -553,11 +699,16 @@ static usize warm_log_read(const u8* data, usize size, u64 fingerprint, WarmSet*
         if (r.check != fnv(&r, 16, FNV_BASIS ^ fingerprint) ||
             (r.outcome != WARM_OUTCOME_MADE && r.outcome != WARM_OUTCOME_BAD))
             break;
-        // What is made is what the pipeline store holds: records of made pipelines (written before the
-        // store, when the driver's cache was relied on) say nothing any more.
-        if (r.outcome == WARM_OUTCOME_BAD)
+        // What is made is what the pipeline store holds: a record of a made pipeline only ends its failures.
+        if (r.outcome == WARM_OUTCOME_MADE && !r.detail) {
+            remove_id(&bad->ids, r.id);
+            if (done)
+                remove_id(&done->ids, r.id);
+        }
+        bool failed_before = r.outcome == WARM_OUTCOME_BAD && holds_id(bad->ids, r.id);
+        if (r.outcome == WARM_OUTCOME_BAD && !failed_before)
             bad->ids.push(r.id);
-        if (done && (r.outcome == WARM_OUTCOME_BAD || r.detail == WARM_OUTCOME_REFUSED))
+        if (done && (failed_before || r.detail == WARM_OUTCOME_REFUSED))
             done->ids.push(r.id);
         if (flat && r.detail == WARM_OUTCOME_FLAT)
             flat->push(r.id);
@@ -582,7 +733,7 @@ static struct {
     SRWLOCK file_lock;
     HANDLE warm; // the warm log, or INVALID_HANDLE_VALUE
     u64 warm_fingerprint;
-    WarmSet warm_done;     // what it held when opened (sorted)
+    WarmSet warm_done;     // the failures it held when opened (sorted)
     Array<u64> warm_added; // what this process added since
     Array<u64> warm_flat;  // programs built flat (WARM_OUTCOME_FLAT): a handful at most
 } g_book = {false, 0, {}, SRWLOCK_INIT, INVALID_HANDLE_VALUE, SRWLOCK_INIT, INVALID_HANDLE_VALUE, 0, {}, {}};
@@ -977,6 +1128,13 @@ bool pipeline_book_recipe_would_change(const BookRecipe& r) {
     return change;
 }
 
+bool pipeline_book_has_stage(u64 program, u64 signature) {
+    AcquireSRWLockShared(&g_book.lock);
+    bool has = g_book.open && book_has_stage(&g_book.book, program, signature);
+    ReleaseSRWLockShared(&g_book.lock);
+    return has;
+}
+
 void pipeline_book_note_recipe(const BookRecipe& r, const void* blob, u32 blob_size) {
     // As pipeline_book_note: the signature's record goes before (in the same write as) any recipe naming it.
     AcquireSRWLockExclusive(&g_book.file_lock);
@@ -1062,20 +1220,14 @@ bool warm_log_open(const wchar_t* folder, u64 fingerprint, WarmSet* done) {
 }
 
 static bool warm_flat_has(u64 key) {
-    for (u32 i = 0; i < g_book.warm_flat.count; i++)
-        if (g_book.warm_flat[i] == key)
-            return true;
-    return false;
+    return holds_id(g_book.warm_flat, key);
 }
 
 static bool warm_known(u64 id) {
     if (warm_set_has(&g_book.warm_done, id))
         return true;
     // What this process adds: about as many as the title has compute pipelines, each looked up once.
-    for (u32 i = 0; i < g_book.warm_added.count; i++)
-        if (g_book.warm_added[i] == id)
-            return true;
-    return false;
+    return holds_id(g_book.warm_added, id);
 }
 
 bool warm_log_append(u64 id, WarmOutcome outcome) {
@@ -1087,6 +1239,10 @@ bool warm_log_append(u64 id, WarmOutcome outcome) {
         g_book.warm_added.push(id);
     if (open && outcome == WARM_OUTCOME_FLAT && !warm_flat_has(id))
         g_book.warm_flat.push(id);
+    if (open && outcome == WARM_OUTCOME_MADE) {
+        remove_id(&g_book.warm_done.ids, id);
+        remove_id(&g_book.warm_added, id);
+    }
     u8 record[WARM_LOG_RECORD_BYTES];
     warm_log_encode(id, outcome, g_book.warm_fingerprint, record);
     ReleaseSRWLockExclusive(&g_book.lock);

@@ -157,7 +157,7 @@ void sludge_fatal(const char* file, int line, const char* fmt, ...) {
     log_flush();
     if (IsDebuggerPresent())
         __debugbreak();
-    TerminateProcess(GetCurrentProcess(), 0xDEAD);
+    TerminateProcess(GetCurrentProcess(), FATAL_EXIT_CODE);
     for (;;) {
     }
 }

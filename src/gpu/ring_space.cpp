@@ -1,19 +1,22 @@
 #include "gpu/ring_space.h"
 
+#include <string.h>
+
 void ring_space_reset(RingSpace* s, u64 size) {
     s->size = size;
     s->head = 0;
     s->first = s->count = 0;
     s->peak = 0;
     s->takes = 0;
+    memset(s->looks, 0, sizeof(s->looks));
+    s->look = 0;
 }
 
 void ring_space_move(RingSpace* s, u64 size) {
-    u64 carried = ring_space_in_use(s);
-    u32 takes = s->takes;
-    ring_space_reset(s, size);
-    s->peak = carried;
-    s->takes = takes;
+    s->peak = ring_space_in_use(s);
+    s->size = size;
+    s->head = 0;
+    s->first = s->count = 0;
 }
 
 void ring_space_reclaim(RingSpace* s, u64 done) {
@@ -111,10 +114,18 @@ u64 ring_space_grown_size(const RingSpace* s, u64 bytes, u64 soft_cap) {
 }
 
 u64 ring_space_look(RingSpace* s, u64 least) {
-    bool idle = s->takes == 0;
-    u64 want = ALIGN_UP(s->peak * 2, MiB(1));
+    s->looks[s->look] = s->takes ? s->peak : 0;
+    s->look = (s->look + 1) % RING_SPACE_LOOKS;
+    u64 recent = 0;
+    for (u32 i = 0; i < RING_SPACE_LOOKS; i++)
+        recent = s->looks[i] > recent ? s->looks[i] : recent;
+    bool idle = recent == 0;
+    u64 keep = recent * 2 < RING_SPACE_KEEP ? recent * 2 : RING_SPACE_KEEP;
+    u64 want = s->peak * 2 > keep ? s->peak * 2 : keep;
+    bool shrink = want * 2 <= s->size;
+    want = ALIGN_UP(want, MiB(1));
     want = want > least ? want : least;
-    bool shrink = s->peak * 4 <= s->size && want < s->size;
+    shrink &= want < s->size;
     s->peak = ring_space_in_use(s);
     s->takes = 0;
     // Unsubmitted regions hold the ring against both idle release and shrink-replacement:

@@ -32,7 +32,7 @@ struct PipelineOutputs {
     // differ in the targets' samples, so the default (0) stays the pipeline's own mask.
     u8 sample_mask_override;
     // OMSetSampleMaskX gives the pixels of each 2x2 quad masks of their own: the pixel program is the one
-    // dropping pixels per the draw's quad mask (ShaderInfo::ps_quad_mask), given in root constants.
+    // dropping pixels per the draw's quad mask (ShaderInfo::ps_quad_mask), given in the user data.
     u8 quad_mask;
     u16 sample_mask;
 };
@@ -239,6 +239,8 @@ void graphics_pipeline_digest(const GraphicsPipelineDesc& desc, PipelineDigest* 
 // (gpu/pipeline_store.h) under `key` (book_recipe_id; 0: compiled, not kept). `origin` says how.
 HRESULT graphics_pipeline_create(const GraphicsPipelineDesc& desc, u64 key, ID3D12PipelineState** out,
                                  PipelineOrigin* origin);
+// The same without the pipeline store: nothing kept is used, nor is what it makes kept.
+HRESULT graphics_pipeline_compile(const GraphicsPipelineDesc& desc, ID3D12PipelineState** out);
 
 // False once the current device's driver refuses a mesh pipeline's cached blob with E_INVALIDARG.
 bool graphics_pipeline_mesh_cached();

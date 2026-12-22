@@ -640,6 +640,14 @@ static void watch_for_removal(ID3D12Device* device) {
 
 static u64 driver_fingerprint_locked();
 
+// A device on a hardware adapter.
+static HRESULT make_device(IDXGIAdapter* adapter, ID3D12Device13** device) {
+    DXGI_ADAPTER_DESC desc;
+    if (SUCCEEDED(adapter->GetDesc(&desc)) && desc.VendorId == 0x10DE) // NVIDIA: reads its cache in here
+        driver_cache_pages_start();
+    return D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(device));
+}
+
 static BOOL CALLBACK create_device(PINIT_ONCE, void*, void**) {
     if (g_options.debug_layer) {
         ID3D12Debug* debug = nullptr;
@@ -697,8 +705,7 @@ static BOOL CALLBACK create_device(PINIT_ONCE, void*, void**) {
         DXGI_ADAPTER_DESC1 desc;
         adapter->GetDesc1(&desc);
         ID3D12Device13* device = nullptr;
-        if (!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
-            SUCCEEDED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&device)))) {
+        if (!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) && SUCCEEDED(make_device(adapter, &device))) {
             if (check_features(device)) {
                 LOG_I("gpu", "adapter: %ls (%llu MiB VRAM)", desc.Description,
                       (u64)desc.DedicatedVideoMemory >> 20);
@@ -716,16 +723,13 @@ static BOOL CALLBACK create_device(PINIT_ONCE, void*, void**) {
         LOG_E("gpu", "no suitable D3D12 adapter found");
         return TRUE;
     }
-    DXGI_ADAPTER_DESC adapter_desc;
-    if (SUCCEEDED(g_adapter->GetDesc(&adapter_desc)) && adapter_desc.VendorId == 0x10DE) // NVIDIA
-        driver_cache_pages_start();
     if (g_options.device_only) {
         // Drivers may keep a file of their disk cache per process using it at once, and one was seen to
         // write nothing for a device that had to create its file while another process had the cache open:
         // what a warm-up helper made was lost. The second device finds the file there and keeps its work.
         g_device->Release();
         g_device = nullptr;
-        if (FAILED(D3D12CreateDevice(g_adapter, D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&g_device)))) {
+        if (FAILED(make_device(g_adapter, &g_device))) {
             LOG_E("gpu", "cannot make the warm-up helper's device again");
             return TRUE;
         }
@@ -786,11 +790,11 @@ IDXGIFactory6* gpu_factory() {
     return g_factory;
 }
 
-bool gpu_reopen_device() {
+bool gpu_close_device() {
     if (!g_device || !g_adapter || g_options.device_only)
         return false;
     if (streamline_active()) {
-        LOG_E("gpu", "cannot make the device again under Streamline (its proxies hold the device)");
+        LOG_E("gpu", "cannot release the device under Streamline (its proxies hold the device)");
         return false;
     }
     if (g_removal_wait) {
@@ -825,10 +829,16 @@ bool gpu_reopen_device() {
     ULONG rem = g_device->Release();
     g_device = nullptr;
     if (rem != 0)
-        LOG_W("gpu", "reopening D3D12 device after pipeline warm-up: %lu references remained on the previous device",
+        LOG_W("gpu", "%lu references remained on the D3D12 device released for the pipeline warm-up",
               (unsigned long)rem);
+    return true;
+}
+
+bool gpu_reopen_device() {
+    if (!g_adapter || g_options.device_only || (g_device && !gpu_close_device()))
+        return false;
     ID3D12Device13* fresh = nullptr;
-    HRESULT hr = D3D12CreateDevice(g_adapter, D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&fresh));
+    HRESULT hr = make_device(g_adapter, &fresh);
     if (FAILED(hr) || !fresh) {
         LOG_E("gpu", "reopening D3D12 device after pipeline warm-up failed (0x%08lx)", (unsigned long)hr);
         return false;
@@ -838,7 +848,7 @@ bool gpu_reopen_device() {
         route_debug_messages(g_device);
     watch_for_removal(g_device);
     static_samplers_rebind(g_device);
-    LOG_I("gpu", "reopened D3D12 device after pipeline warm-up (old refs left: %lu)", (unsigned long)rem);
+    LOG_I("gpu", "reopened D3D12 device after pipeline warm-up");
     return true;
 }
 

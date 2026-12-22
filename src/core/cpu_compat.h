@@ -13,3 +13,10 @@ void cpu_compat_init();
 // onto P-core logical processors without oversubscribing them. No-op on homogeneous CPUs.
 void cpu_hybrid_init();
 void cpu_steer_render_thread();
+
+// Work one of our own threads does for a thread of priority `priority`, which may come to wait for it (at a
+// lock it holds): until cpu_end_work_for, the calling thread runs at that priority, if higher than its own, and
+// on the P-cores as threads that render do. Left at a pool thread's own priority, it could be kept off the CPU
+// by threads the waiting one goes before. Returns its own priority, for cpu_end_work_for.
+int cpu_begin_work_for(int priority);
+void cpu_end_work_for(int own_priority);
