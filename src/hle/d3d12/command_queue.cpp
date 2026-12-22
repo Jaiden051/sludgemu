@@ -1567,7 +1567,39 @@ static const ConsoleEntry k_queue_impl[] = {
 
 static_assert(ARRAY_COUNT(k_command_queue_entries) == k_queue_entry_count, "queue entry count");
 
+// The device title queues are made on: under Streamline its device proxy (manual hooking: it sees the queues
+// the swap chain presents from).
+static ID3D12Device* title_queue_device() {
+    return streamline_active() ? streamline_proxy_device() : gpu_device();
+}
+
+// The title's first graphics queue, made before any queue of our own and handed out when the title asks for
+// it. NVIDIA's driver gives every graphics queue a GPU context, and compute queues, whoever makes them, share
+// the first one's. The GPU switches contexts at ~90 us each way and runs one at a time: with a graphics queue
+// of ours first, the title's compute queues ran in that queue's context and never beside its graphics.
+static ID3D12CommandQueue* volatile g_first_graphics_queue = nullptr;
+
+static void make_first_graphics_queue() {
+    D3D12_COMMAND_QUEUE_DESC desc = {D3D12_COMMAND_LIST_TYPE_DIRECT};
+    ID3D12CommandQueue* queue = nullptr;
+    HRESULT hr = title_queue_device()->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue));
+    if (FAILED(hr)) {
+        LOG_W("d3d12", "cannot make the title's graphics queue ahead (0x%08lx): it is made when asked for",
+              (unsigned long)hr);
+        return;
+    }
+    g_first_graphics_queue = queue;
+}
+
+// The queue made ahead if `desc` describes it and nobody took it yet, else nullptr.
+static ID3D12CommandQueue* take_first_graphics_queue(const D3D12_COMMAND_QUEUE_DESC& desc) {
+    if (desc.Type != D3D12_COMMAND_LIST_TYPE_DIRECT || desc.Priority || desc.Flags || desc.NodeMask > 1)
+        return nullptr;
+    return (ID3D12CommandQueue*)InterlockedExchangePointer((void* volatile*)&g_first_graphics_queue, nullptr);
+}
+
 void console_command_queue_init() {
+    make_first_graphics_queue();
     g_queue_table =
         console_build_table("ID3D12CommandQueue", k_command_queue_entries,
                             ARRAY_COUNT(k_command_queue_entries), k_queue_impl, ARRAY_COUNT(k_queue_impl));
@@ -1578,7 +1610,7 @@ void console_command_queue_init() {
     g_queue_table_legacy = s_legacy;
 }
 
-HRESULT console_create_command_queue(ConsoleDevice* device, const D3D12_COMMAND_QUEUE_DESC* desc, REFIID iid,
+HRESULT console_create_command_queue(ConsoleDevice*, const D3D12_COMMAND_QUEUE_DESC* desc, REFIID iid,
                                      void** out) {
     if (!desc)
         return E_INVALIDARG;
@@ -1586,11 +1618,8 @@ HRESULT console_create_command_queue(ConsoleDevice* device, const D3D12_COMMAND_
     // Console-only queue flags have no desktop meaning.
     D3D12_COMMAND_QUEUE_DESC d = *desc;
     d.Flags &= D3D12_COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT;
-    ID3D12CommandQueue* desktop = nullptr;
-    // Under Streamline the title's queues come from its device proxy (manual hooking: it sees the queues
-    // the swap chain presents from).
-    ID3D12Device* create_device = streamline_active() ? streamline_proxy_device() : device->desktop;
-    HRESULT hr = create_device->CreateCommandQueue(&d, IID_PPV_ARGS(&desktop));
+    ID3D12CommandQueue* desktop = take_first_graphics_queue(d);
+    HRESULT hr = desktop ? S_OK : title_queue_device()->CreateCommandQueue(&d, IID_PPV_ARGS(&desktop));
     LOG_I("d3d12", "CreateCommandQueue(type %d, priority %d, flags 0x%x) -> 0x%08lx", desc->Type,
           desc->Priority, desc->Flags, (unsigned long)hr);
     if (FAILED(hr))
