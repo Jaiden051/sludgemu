@@ -263,9 +263,37 @@ static void test_ring_shrink() {
     CHECK(s.peak == MiB(8) && s.count == 1);
     CHECK(ring_space_in_use(&s) == MiB(4));
     CHECK(ring_space_look(&s, MiB(1)) == MiB(16));
-    // The look started a new period, carrying what is in use; taking nothing more makes it idle.
+    // The look started a new period, carrying what is in use; taking nothing more makes it idle once the
+    // last period that took something is forgotten.
     CHECK(s.takes == 0 && s.peak == MiB(4));
+    for (u32 i = 1; i < RING_SPACE_LOOKS; i++)
+        CHECK(ring_space_look(&s, MiB(1)) == MiB(16));
     CHECK(ring_space_look(&s, MiB(1)) == RING_SPACE_IDLE);
+
+    // A burst is remembered for as many looks, moves included, so the ring stays large enough for the next...
+    ring_space_reset(&s, MiB(64));
+    CHECK(ring_space_take(&s, MiB(40), 256, &at));
+    ring_space_submitted(&s, number);
+    ring_space_reclaim(&s, number++);
+    CHECK(ring_space_look(&s, MiB(16)) == 0);
+    ring_space_move(&s, MiB(100));
+    for (u32 i = 1; i < RING_SPACE_LOOKS; i++) {
+        CHECK(ring_space_take(&s, MiB(1), 256, &at));
+        ring_space_submitted(&s, number);
+        ring_space_reclaim(&s, number++);
+        CHECK(ring_space_look(&s, MiB(16)) == 0);
+    }
+    CHECK(ring_space_take(&s, MiB(1), 256, &at));
+    ring_space_submitted(&s, number);
+    ring_space_reclaim(&s, number++);
+    CHECK(ring_space_look(&s, MiB(16)) == MiB(16));
+    // ...but no larger than RING_SPACE_KEEP.
+    ring_space_reset(&s, GiB(1));
+    CHECK(ring_space_take(&s, MiB(400), 256, &at));
+    ring_space_submitted(&s, number);
+    ring_space_reclaim(&s, number++);
+    CHECK(ring_space_look(&s, MiB(16)) == 0);
+    CHECK(ring_space_look(&s, MiB(16)) == RING_SPACE_KEEP);
 
     // Outstanding unsubmitted regions hold the ring against both idle release and shrink, even
     // with takes reset to 0 by a look: on an oversized ring a tiny pending region would
@@ -276,7 +304,7 @@ static void test_ring_shrink() {
     CHECK(ring_space_look(&s, MiB(1)) == 0);
     CHECK(ring_space_look(&s, MiB(1)) == 0); // takes == 0 now, sub0 still outstanding
     ring_space_submitted(&s, 7);
-    CHECK(ring_space_look(&s, MiB(1)) == RING_SPACE_IDLE);
+    CHECK(ring_space_look(&s, MiB(1)) == MiB(1));
     ring_space_reclaim(&s, 7);
     CHECK(ring_space_in_use(&s) == 0);
 

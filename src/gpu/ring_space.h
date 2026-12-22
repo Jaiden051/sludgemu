@@ -7,6 +7,9 @@
 // bookkeeping, no GPU objects. Not thread safe.
 
 #define RING_SPACE_MAX_USES 512
+// What ring_space_look remembers: the peaks of so many looks, for rings of up to so many bytes.
+#define RING_SPACE_LOOKS 15
+#define RING_SPACE_KEEP MiB(128)
 
 struct RingSpace {
     u64 size;
@@ -23,6 +26,8 @@ struct RingSpace {
     // ring_space_look.
     u64 peak;
     u32 takes;
+    u64 looks[RING_SPACE_LOOKS]; // the peaks of the periods before (0: nothing was taken), since the reset
+    u32 look;                    // the oldest of them
 };
 
 // Empties the ring and gives it `size` bytes.
@@ -67,10 +72,12 @@ u64 ring_space_grown_size(const RingSpace* s, u64 bytes, u64 soft_cap);
 
 // A ring grows instead of waiting for the GPU, so a burst of work leaves it far larger than the work
 // after needs, and its memory counts against the system's commit for as long as it lives. Its owner
-// looks now and then, after ring_space_reclaim: this returns the size to recreate the ring at when the
-// most it held at once since the last look left three quarters of it unused (twice that peak, at least
-// `least`), RING_SPACE_IDLE when nothing was taken from it since the last look (it can go altogether),
-// else 0. Submitted regions still in use don't stop either: they live in the buffer the owner
+// looks now and then, after ring_space_reclaim: this returns the size to recreate the ring at (at least
+// `least`) when that is half of it or less, RING_SPACE_IDLE when nothing was taken from it during the last
+// RING_SPACE_LOOKS looks (it can go altogether), else 0. The size is twice the most the ring held at once
+// since the last look, or during those looks up to RING_SPACE_KEEP: bursts come back every few seconds
+// while a title streams, and making a buffer takes the driver tens of milliseconds, a stall for the
+// thread submitting. Submitted regions still in use don't stop either: they live in the buffer the owner
 // retires. Unsubmitted regions (submission 0, always the newest) stop both: the look returns 0
 // until they are submitted, or the owner shuts the ring down after a recording failure. Each look
 // starts a new period whose peak is what is in use now.
