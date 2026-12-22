@@ -465,18 +465,20 @@ struct DumpCandidate {
     D3D12_BARRIER_LAYOUT title_after;
 };
 
-static bool needs_snapshot(const ConsoleCommandList* self, const ConsoleResource* r,
-                           D3D12_BARRIER_LAYOUT layout, D3D12_BARRIER_LAYOUT before, D3D12_BARRIER_LAYOUT after,
+static bool needs_snapshot(const ConsoleCommandList* self, ConsoleResource* r, D3D12_BARRIER_LAYOUT layout,
+                           D3D12_BARRIER_LAYOUT before, D3D12_BARRIER_LAYOUT after,
                            const D3D12_BARRIER_SUBRESOURCE_RANGE& s) {
-    if ((!frame_dump_armed() && !r->readback) || self->type == D3D12_COMMAND_LIST_TYPE_COPY ||
-        self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE)
+    if ((!frame_dump_armed() && !r->readback && !r->cpu_reads) ||
+        self->type == D3D12_COMMAND_LIST_TYPE_COPY || self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE)
         return false;
-    if (!console_barrier_ends_write(before, after, r->readback != nullptr) ||
+    if (!console_barrier_ends_write(before, after, r->readback || r->cpu_reads) ||
         layout == D3D12_BARRIER_LAYOUT_UNDEFINED || layout == D3D12_BARRIER_LAYOUT_RENDER_TARGET ||
         layout == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE)
         return false;
-    return s.NumMipLevels == 0 ? s.IndexOrFirstMipLevel == 0 || s.IndexOrFirstMipLevel == 0xffffffffu
-                               : s.IndexOrFirstMipLevel == 0 && s.FirstArraySlice == 0 && s.FirstPlane == 0;
+    bool first = s.NumMipLevels == 0
+                     ? s.IndexOrFirstMipLevel == 0 || s.IndexOrFirstMipLevel == 0xffffffffu
+                     : s.IndexOrFirstMipLevel == 0 && s.FirstArraySlice == 0 && s.FirstPlane == 0;
+    return first && (target_readback_due(r) || frame_dump_armed());
 }
 
 static_assert(ARRAY_COUNT(((ConsoleCommandList*)nullptr)->dump_reads) == FRAME_DUMP_MAX_READS,
@@ -500,10 +502,27 @@ static void record_snapshot(ConsoleCommandList* self, const DumpCandidate& d) {
     source.read_kinds = self->dump_read_kinds;
     source.read_count = self->dump_read_count;
     source.reads_more = self->dump_reads_more;
-    bool recorded = frame_dump_armed() && frame_dump_snapshot(self->desktop, d.texture, d.layout, source);
-    recorded |= target_readback_record(self, d.r, d.texture, d.layout);
-    if (recorded)
+    if (frame_dump_snapshot(self->desktop, d.texture, d.layout, source))
         list_restore_state(self);
+}
+
+// The write-backs one title barrier call asks for: recorded together after its barriers, as one pass.
+struct Writebacks {
+    TargetWriteback items[TARGET_WRITEBACKS_MAX];
+    u32 count;
+};
+
+static bool writes_back(const Writebacks& w, const ConsoleResource* r) {
+    for (u32 i = 0; i < w.count; i++)
+        if (w.items[i].r == r)
+            return true;
+    return false;
+}
+
+static void record_writebacks(ConsoleCommandList* self, Writebacks* w) {
+    if (w->count && target_readback_record(self, w->items, w->count))
+        list_restore_state(self);
+    w->count = 0;
 }
 
 static void reset_snapshot_reads(ConsoleCommandList* self) {
@@ -613,7 +632,7 @@ static void check_depth_read_queue(const ConsoleCommandList* self, D3D12_BARRIER
                    (int)self->type);
 }
 
-static bool add_transition(BarrierBatch* b, const D3D12_RESOURCE_TRANSITION_BARRIER& t) {
+static bool add_transition(BarrierBatch* b, Writebacks* w, const D3D12_RESOURCE_TRANSITION_BARRIER& t) {
     ConsoleResource* r = (ConsoleResource*)t.pResource;
     if (!r) {
         LOG_W_ONCE("d3d12", "ResourceBarrier: transition of a resource without desktop backing skipped");
@@ -668,7 +687,7 @@ static bool add_transition(BarrierBatch* b, const D3D12_RESOURCE_TRANSITION_BARR
     // A subresource index, or all of them (0xffffffff), as legacy barriers name them.
     o.Subresources = {t.Subresource, 0, 0, 0, 0, 0};
     o.Flags = D3D12_TEXTURE_BARRIER_FLAG_NONE;
-    bool snapshot = (r->readback || frame_dump_armed()) &&
+    bool snapshot = (r->readback || r->cpu_reads || frame_dump_armed()) &&
                     needs_snapshot(b->self, r, o.LayoutAfter, before, after, o.Subresources);
     if (o.LayoutBefore == o.LayoutAfter && o.LayoutBefore != D3D12_BARRIER_LAYOUT_UNDEFINED &&
         !r->loses_uav && !snapshot && console_barrier_is_read_only_texture(o.AccessBefore) &&
@@ -683,8 +702,12 @@ static bool add_transition(BarrierBatch* b, const D3D12_RESOURCE_TRANSITION_BARR
     }
     if (!snapshot)
         return false;
-    flush(b);
-    record_snapshot(b->self, {r, desktop, o.LayoutAfter, before, after});
+    if (frame_dump_armed()) {
+        flush(b);
+        record_snapshot(b->self, {r, desktop, o.LayoutAfter, before, after});
+    }
+    if (r->readback)
+        w->items[w->count++] = {r, desktop, o.LayoutAfter};
     return true;
 }
 
@@ -718,6 +741,8 @@ void console_record_resource_barriers(ConsoleCommandList* self, u32 count, const
     b.texture_count = 0;
     b.global = false;
     b.uav_global = false;
+    Writebacks w;
+    w.count = 0;
     bool snapped = false;
     for (u32 i = 0; i < count; i++) {
         const D3D12_RESOURCE_BARRIER& barrier = barriers[i];
@@ -726,7 +751,13 @@ void console_record_resource_barriers(ConsoleCommandList* self, u32 count, const
             continue;
         switch (barrier.Type) {
         case D3D12_RESOURCE_BARRIER_TYPE_TRANSITION:
-            snapped |= add_transition(&b, barrier.Transition);
+            // A texture going on to another layout is written back while it is in the noted one.
+            if (w.count == ARRAY_COUNT(w.items) ||
+                writes_back(w, (const ConsoleResource*)barrier.Transition.pResource)) {
+                flush(&b);
+                record_writebacks(self, &w);
+            }
+            snapped |= add_transition(&b, &w, barrier.Transition);
             break;
         case D3D12_RESOURCE_BARRIER_TYPE_ALIASING:
             b.global = true;
@@ -740,6 +771,7 @@ void console_record_resource_barriers(ConsoleCommandList* self, u32 count, const
         }
     }
     flush(&b);
+    record_writebacks(self, &w);
     if (snapped)
         reset_snapshot_reads(self);
 }
@@ -805,6 +837,8 @@ void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3
     EnhancedBarrierBatch eb;
     eb.gn = eb.bn = eb.tn = 0;
     eb.buf_reads_win_mask = 0;
+    Writebacks w;
+    w.count = 0;
     bool snapped = false;
     bool direct = self->type == D3D12_COMMAND_LIST_TYPE_DIRECT;
     bool dump_armed = frame_dump_armed();
@@ -917,6 +951,11 @@ void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3
                 D3D12_BARRIER_LAYOUT title_after = console_desktop_layout(b.LayoutAfter);
                 b.LayoutBefore = console_texture_layout(r, title_before);
                 b.LayoutAfter = console_texture_layout(r, title_after);
+                // As for legacy transitions: written back before it goes on to another layout.
+                if (w.count == ARRAY_COUNT(w.items) || writes_back(w, r)) {
+                    flush_enhanced_batch(self, &eb);
+                    record_writebacks(self, &w);
+                }
                 if (r->target)
                     target_tiles_touch(r);
                 if (!direct)
@@ -928,7 +967,7 @@ void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3
                 if (r->sync_tracks)
                     b.Flags &= ~D3D12_TEXTURE_BARRIER_FLAG_DISCARD; // their contents are kept
                 bool snapshot =
-                    (r->readback || dump_armed) &&
+                    (r->readback || r->cpu_reads || dump_armed) &&
                     needs_snapshot(self, r, b.LayoutAfter, title_before, title_after, b.Subresources);
                 if (b.SyncBefore != D3D12_BARRIER_SYNC_NONE && b.SyncAfter != D3D12_BARRIER_SYNC_NONE &&
                     b.LayoutBefore == b.LayoutAfter && b.LayoutBefore != D3D12_BARRIER_LAYOUT_UNDEFINED &&
@@ -964,8 +1003,12 @@ void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3
                     record_enhanced_twin(self, &eb, r, title_before, title_after, b);
                 }
                 if (snapshot) {
-                    flush_enhanced_batch(self, &eb);
-                    record_snapshot(self, {r, b.pResource, b.LayoutAfter, title_before, title_after});
+                    if (dump_armed) {
+                        flush_enhanced_batch(self, &eb);
+                        record_snapshot(self, {r, b.pResource, b.LayoutAfter, title_before, title_after});
+                    }
+                    if (r->readback)
+                        w.items[w.count++] = {r, b.pResource, b.LayoutAfter};
                     snapped = true;
                 }
             }
@@ -976,6 +1019,7 @@ void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3
         }
     }
     flush_enhanced_batch(self, &eb);
+    record_writebacks(self, &w);
     if (snapped)
         reset_snapshot_reads(self);
 }

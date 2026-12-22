@@ -39,6 +39,7 @@ static ConsoleResource* find_title_backing(u64 gpu_address, const D3D12_RESOURCE
 static bool written_texture(const ConsoleResource* r);
 static void add_written_texture(ConsoleResource* r);
 static void forget_written_texture(ConsoleResource* r);
+static void on_access(u64 base, u64 size, bool read);
 static void shadow_written_textures(u64 start, u64 end);
 static void count_texture(ConsoleResource* r, const D3D12_RESOURCE_DESC1& desktop_desc);
 static void uncount_texture(ConsoleResource* r);
@@ -1230,6 +1231,7 @@ void console_resource_init() {
                             k_resource_impl, ARRAY_COUNT(k_resource_impl));
     init_cast_lists();
     mem_add_mapping_listener(on_buf_mapping_changed);
+    mem_set_access_listener(on_access);
 }
 
 // Creates the object for a resource at `gpu_address`; the caller hands it to the title.
@@ -1479,6 +1481,29 @@ static void add_written_texture(ConsoleResource* r) {
     g_written.count++;
     update_written_reach(at);
     ReleaseSRWLockExclusive(&g_written.lock);
+    if (r->console_bytes && ((u32)r->desc.Layout & CONSOLE_LAYOUT_SWIZZLE_MASK) == CONSOLE_LAYOUT_SWIZZLE)
+        r->cpu_reads = CPU_READS_UNWATCHED;
+}
+
+// The CPU reached watched memory (mem_watch_accesses), whose host pages are watched no more: a written
+// texture it read is known to be read from now on, and the others there are watched again when next written.
+static void on_access(u64 base, u64 size, bool read) {
+    const u64 start = ALIGN_DOWN(base, 4096), end = ALIGN_UP(base + size, 4096);
+    AcquireSRWLockShared(&g_written.lock);
+    for (u32 i = written_bound(end, false); i > 0 && g_written.entries[i - 1].reach > start; i--) {
+        const WrittenTexture& e = g_written.entries[i - 1];
+        if (e.end <= start)
+            continue;
+        volatile long* reads = &e.resource->cpu_reads;
+        if (read && base >= e.start && base < e.end) {
+            // Unwatched ones too: another page of theirs was reached before.
+            if (InterlockedCompareExchange(reads, CPU_READS_SEEN, CPU_READS_WATCHED) == CPU_READS_UNWATCHED)
+                InterlockedCompareExchange(reads, CPU_READS_SEEN, CPU_READS_UNWATCHED);
+        } else {
+            InterlockedCompareExchange(reads, CPU_READS_UNWATCHED, CPU_READS_WATCHED);
+        }
+    }
+    ReleaseSRWLockShared(&g_written.lock);
 }
 
 static void forget_written_texture(ConsoleResource* r) {

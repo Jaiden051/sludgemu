@@ -629,6 +629,7 @@ struct ConsoleResource {
     u32 validation_flags;        // what the console debug layer checks for it: kept, nothing checks
     // A texture the GPU writes and the CPU reads: its write-backs (hle/d3d12/target_readback.h), or nullptr.
     struct TargetReadback* volatile readback;
+    volatile long cpu_reads; // CpuReads: whether the CPU reads it at its own address, without a Map
     // Mirrored texture_sync state for lock-free placed-texture fast path (texture_sync.cpp).
     u64 sync_size;
     volatile long sync_state;

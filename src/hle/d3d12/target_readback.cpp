@@ -3,6 +3,7 @@
 #include <stdlib.h>
 
 #include "common/log.h"
+#include "core/memory.h"
 #include "gpu/console_layout.h"
 #include "gpu/formats.h"
 #include "gpu/gpu.h"
@@ -193,6 +194,21 @@ void target_readback_forget(ConsoleResource* r) {
     free(rb);
 }
 
+bool target_readback_due(ConsoleResource* r) {
+    if (r->readback)
+        return true;
+    if (r->cpu_reads == CPU_READS_SEEN) {
+        target_readback_register(r);
+        r->cpu_reads = CPU_READS_UNTRACKED;
+        return r->readback != nullptr;
+    }
+    // Watched before the pages are: an access in between makes it unwatched again.
+    if (InterlockedCompareExchange(&r->cpu_reads, CPU_READS_WATCHED, CPU_READS_UNWATCHED) ==
+        CPU_READS_UNWATCHED)
+        mem_watch_accesses((const void*)r->gpu_address, r->console_bytes);
+    return false;
+}
+
 static bool shader_readable(D3D12_BARRIER_LAYOUT l) {
     switch (l) {
     case D3D12_BARRIER_LAYOUT_COMMON:
@@ -210,66 +226,80 @@ static bool shader_readable(D3D12_BARRIER_LAYOUT l) {
     }
 }
 
-static void texture_barrier(ID3D12GraphicsCommandList7* list, ID3D12Resource* texture, D3D12_BARRIER_SYNC sync_before,
-                            D3D12_BARRIER_ACCESS access_before, D3D12_BARRIER_LAYOUT layout_before,
-                            D3D12_BARRIER_SYNC sync_after, D3D12_BARRIER_ACCESS access_after,
-                            D3D12_BARRIER_LAYOUT layout_after) {
-    D3D12_TEXTURE_BARRIER b = {};
-    b.SyncBefore = sync_before;
-    b.SyncAfter = sync_after;
-    b.AccessBefore = access_before;
-    b.AccessAfter = access_after;
-    b.LayoutBefore = layout_before;
-    b.LayoutAfter = layout_after;
-    b.pResource = texture;
-    b.Subresources = {0, 1, 0, 1, 0, 1}; // mip 0, slice 0, plane 0
-    D3D12_BARRIER_GROUP g = {D3D12_BARRIER_TYPE_TEXTURE, 1};
-    g.pTextureBarriers = &b;
-    list->Barrier(1, &g);
-}
-
-bool target_readback_record(ConsoleCommandList* list, const ConsoleResource* r, ID3D12Resource* texture,
-                            D3D12_BARRIER_LAYOUT layout) {
-    const TargetReadback* rb = r->readback;
-    if (!rb || !list || !list->desktop || !texture || layout == D3D12_BARRIER_LAYOUT_UNDEFINED ||
-        layout == D3D12_BARRIER_LAYOUT_RENDER_TARGET || layout == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE)
+bool target_readback_record(ConsoleCommandList* list, const TargetWriteback* items, u32 count) {
+    if (!list || !list->desktop)
         return false;
-    GpuAddress to;
-    // Retile destination VA baked into the recording list: allocator owns any page-table pin,
-    // windows keep escaped disposition. The pass's writes are noted for eager units below.
-    bool translated;
-    {
-        PtTrackedWrites tracked_writes;
-        translated = list_translate_gpu(list, r->gpu_address, rb->extent_end, GPU_WRITE, &to, true, false);
-    }
-    if (!translated) {
-        LOG_W_ONCE("d3d12", "a texture write-back's title memory (0x%llx+0x%llx) isn't GPU memory",
-                   (unsigned long long)r->gpu_address, (unsigned long long)rb->extent_end);
-        return false;
-    }
-    ID3D12GraphicsCommandList7* desktop = list->desktop;
-    D3D12_GPU_DESCRIPTOR_HANDLE view = g_rb.heap->GetGPUDescriptorHandleForHeapStart();
-    view.ptr += (u64)rb->slot * g_rb.descriptor_size;
     // Into a layout shaders read (unless the texture is in one), the pass, and back: after the title's
-    // barrier, so whatever wrote the texture is done, and before whatever the title records next.
-    D3D12_BARRIER_LAYOUT read_layout = shader_readable(layout) ? layout : D3D12_BARRIER_LAYOUT_SHADER_RESOURCE;
-    texture_barrier(desktop, texture, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, layout,
-                    D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, read_layout);
+    // barriers, so whatever wrote the textures is done, and before whatever the title records next.
+    GpuAddress to[TARGET_WRITEBACKS_MAX];
+    const ConsoleResource* rs[TARGET_WRITEBACKS_MAX];
+    D3D12_TEXTURE_BARRIER in[TARGET_WRITEBACKS_MAX] = {}, back[TARGET_WRITEBACKS_MAX] = {};
+    u32 n = 0;
+    for (u32 i = 0; i < count && n < TARGET_WRITEBACKS_MAX; i++) {
+        const ConsoleResource* r = items[i].r;
+        const TargetReadback* rb = r->readback;
+        D3D12_BARRIER_LAYOUT layout = items[i].layout;
+        if (!rb || !items[i].texture || layout == D3D12_BARRIER_LAYOUT_UNDEFINED ||
+            layout == D3D12_BARRIER_LAYOUT_RENDER_TARGET ||
+            layout == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE)
+            continue;
+        // Retile destination VA baked into the recording list: allocator owns any page-table pin,
+        // windows keep escaped disposition. The pass's writes are noted for eager units below.
+        bool translated;
+        {
+            PtTrackedWrites tracked_writes;
+            translated =
+                list_translate_gpu(list, r->gpu_address, rb->extent_end, GPU_WRITE, &to[n], true, false);
+        }
+        if (!translated) {
+            LOG_W_ONCE("d3d12", "a texture write-back's title memory (0x%llx+0x%llx) isn't GPU memory",
+                       (unsigned long long)r->gpu_address, (unsigned long long)rb->extent_end);
+            continue;
+        }
+        D3D12_TEXTURE_BARRIER& b = in[n];
+        b.SyncBefore = D3D12_BARRIER_SYNC_ALL;
+        b.SyncAfter = D3D12_BARRIER_SYNC_COMPUTE_SHADING;
+        b.AccessBefore = D3D12_BARRIER_ACCESS_COMMON;
+        b.AccessAfter = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+        b.LayoutBefore = layout;
+        b.LayoutAfter = shader_readable(layout) ? layout : D3D12_BARRIER_LAYOUT_SHADER_RESOURCE;
+        b.pResource = items[i].texture;
+        b.Subresources = {0, 1, 0, 1, 0, 1}; // mip 0, slice 0, plane 0
+        back[n] = b;
+        back[n].SyncBefore = b.SyncAfter;
+        back[n].SyncAfter = b.SyncBefore;
+        back[n].AccessBefore = b.AccessAfter;
+        back[n].AccessAfter = b.AccessBefore;
+        back[n].LayoutBefore = b.LayoutAfter;
+        back[n].LayoutAfter = b.LayoutBefore;
+        rs[n++] = r;
+    }
+    if (!n)
+        return false;
+    ID3D12GraphicsCommandList7* desktop = list->desktop;
+    D3D12_BARRIER_GROUP groups[2] = {{D3D12_BARRIER_TYPE_TEXTURE, n}, {D3D12_BARRIER_TYPE_GLOBAL, 1}};
+    groups[0].pTextureBarriers = in;
+    desktop->Barrier(1, groups);
     ID3D12DescriptorHeap* heaps[1] = {g_rb.heap};
     desktop->SetDescriptorHeaps(1, heaps);
-    if (!gpu_retile(desktop, view, rb->format, rb->a, to.desktop_address))
-        LOG_W_ONCE("d3d12", "a texture write-back couldn't be recorded (the retiling pipeline is missing)");
-    texture_barrier(desktop, texture, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                    D3D12_BARRIER_ACCESS_SHADER_RESOURCE, read_layout, D3D12_BARRIER_SYNC_ALL,
-                    D3D12_BARRIER_ACCESS_COMMON, layout);
+    for (u32 i = 0; i < n; i++) {
+        const TargetReadback* rb = rs[i]->readback;
+        D3D12_GPU_DESCRIPTOR_HANDLE view = g_rb.heap->GetGPUDescriptorHandleForHeapStart();
+        view.ptr += (u64)rb->slot * g_rb.descriptor_size;
+        if (!gpu_retile(desktop, view, rb->format, rb->a, to[i].desktop_address))
+            LOG_W_ONCE("d3d12",
+                       "a texture write-back couldn't be recorded (the retiling pipeline is missing)");
+    }
     // Title work after it that reads the memory (or writes it) comes after the pass's stores.
     D3D12_GLOBAL_BARRIER g = {D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL,
                               D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_ACCESS_COMMON};
-    D3D12_BARRIER_GROUP group = {D3D12_BARRIER_TYPE_GLOBAL, 1};
-    group.pGlobalBarriers = &g;
-    desktop->Barrier(1, &group);
-    list_note_written_at(list, r->gpu_address, rb->extent_end);
-    if (!to.permanent && to.buffer)
-        to.buffer->Release(); // lease consumed; the escaped baseline keeps the window mapped
-    return true; // (the heaps were set either way)
+    groups[0].pTextureBarriers = back;
+    groups[1].pGlobalBarriers = &g;
+    desktop->Barrier(2, groups);
+    for (u32 i = 0; i < n; i++) {
+        list_note_written_at(list, rs[i]->gpu_address, rs[i]->readback->extent_end);
+        if (!to[i].permanent && to[i].buffer)
+            to[i].buffer->Release(); // lease consumed; the escaped baseline keeps the window mapped
+    }
+    return true;
 }

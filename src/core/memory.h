@@ -596,6 +596,15 @@ void mem_set_taken_listener(MemTakenListener listener);
 bool mem_take_pages(const void* base, u64 size);
 void mem_give_pages(const void* base, u64 size);
 
+// Access watches: no access to the host pages of [base, base + size) of tracked title memory, at any address
+// showing them, until the CPU next reaches each one: its watch ends, the listener hears of it, and the access
+// goes on (a read tells whoever armed it that the CPU reads the memory). Independent of write watches and
+// taken pages, which act on the access as always. Ended by kernel I/O into the pages too (see
+// mem_end_write_watches), as a write.
+typedef void (*MemAccessListener)(u64 base, u64 size, bool read); // no locks held, on the accessing thread
+void mem_set_access_listener(MemAccessListener listener);
+void mem_watch_accesses(const void* base, u64 size);
+
 // Batched watch + take over `count` ranges under one lock acquisition and at most two merged
 // protection passes (LEVEL_NONE for takes, LEVEL_READ for non-taken watches). When `taken_out` is
 // non-null, `taken_out[i]` is set to true iff `ops[i].take` is true and every page of that op was

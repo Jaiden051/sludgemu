@@ -1861,6 +1861,67 @@ static void test_taken_pages() {
     mem_set_taken_listener(nullptr);
 }
 
+static u32 g_access_reads, g_access_writes;
+static u64 g_access_base;
+
+static void on_access(u64 base, u64, bool read) {
+    (read ? g_access_reads : g_access_writes)++;
+    g_access_base = base;
+}
+
+// Access watches: the first access to each host page ends its watch and is told apart as a read or a write,
+// through any address showing the page, and pages taken or write-watched meanwhile work as without them.
+static void test_access_watches() {
+    mem_set_taken_listener(on_taken);
+    mem_set_access_listener(on_access);
+    mem_add_write_listener(on_write);
+    MemAddressLimits limits = {};
+    u8* a = (u8*)mem_reserve_placeholder(PAGE, limits, 0, PAGE_READWRITE, 0);
+    u8* b = (u8*)mem_reserve_placeholder(PAGE, limits, 0, PAGE_READWRITE, 0);
+    u64 frame;
+    CHECK(a && b && mem_physical_alloc(1, &frame));
+    if (!a || !b)
+        return;
+    CHECK(mem_map_physical(a, 1, &frame) && mem_map_physical(b, 1, &frame));
+    mem_prepare(a, PAGE);
+    mem_prepare(b, PAGE);
+    volatile u8* pa = a;
+    volatile u8* pb = b;
+    pa[5] = 7;
+    g_taken_calls = 0;
+    g_write_reports = 0;
+
+    mem_watch_accesses(a, PAGE);
+    CHECK(page_inaccessible(a) && page_inaccessible(b + 4096));
+    CHECK(pb[5] == 7 && g_access_reads == 1 && g_access_writes == 0 && g_access_base == (u64)b + 5);
+    CHECK(page_writable(a) && page_inaccessible(a + 4096)); // the page reached alone
+    pa[4096] = 1;
+    CHECK(g_access_reads == 1 && g_access_writes == 1 && page_writable(b + 4096));
+
+    // Taken with an access watch on it: this call takes the page, and its access gives it back.
+    CHECK(mem_take_pages(a + 8192, 4096));
+    g_taken_value = 9;
+    CHECK(pa[8192] == 9 && g_access_reads == 2 && g_taken_calls == 1);
+
+    // Write-watched too: a read leaves the write watch, a write ends both.
+    mem_give_pages(a, PAGE);
+    mem_watch_accesses(a, PAGE);
+    mem_watch_writes(a, PAGE);
+    CHECK(pa[0] == 9 && g_write_reports == 0 && !page_writable(a));
+    pa[12288] = 2;
+    CHECK(g_write_reports == 1 && g_access_writes == 2 && page_inaccessible(a + 16384));
+
+    // Kernel I/O ends them, as a write.
+    mem_end_write_watches(a + 16384, 4096);
+    CHECK(g_access_writes == 3 && page_writable(a + 16384) && page_inaccessible(a + 20480));
+
+    CHECK(mem_release(a) && mem_release(b));
+    mem_physical_free(1, &frame);
+    mem_remove_write_listener(on_write);
+    mem_set_access_listener(nullptr);
+    mem_set_taken_listener(nullptr);
+}
+
 static bool page_readonly(const void* p) {
     MEMORY_BASIC_INFORMATION mbi;
     return VirtualQuery(p, &mbi, sizeof(mbi)) && mbi.State == MEM_COMMIT &&
@@ -4526,6 +4587,7 @@ int main(int argc, char** argv) {
     test_watch_counts();
     test_store_traps();
     test_taken_pages();
+    test_access_watches();
     test_flush_taken_pages();
     test_watch_and_take_batch();
     test_mapped_copy_and_bound_ptr();
