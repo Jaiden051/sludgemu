@@ -165,8 +165,9 @@ bool warm_set_has(const WarmSet* set, u64 id);
 // create first (the long poles start early, the short ones fill in behind them). Entries no dispatch has
 // used are left out: titles create far more compute pipelines than they run, and the warm-up doesn't hold
 // the title's start for compiles it may never need (the title makes one at its first dispatch).
-// `out` holds as many as the book has dispatched entries. Returns the count.
-u32 book_warm_order(const PipelineBook* book, const WarmSet* done, u32* out);
+// `never_dispatched`: those left out instead, for a warm-up asked to make everything.
+// `out` holds as many as the book has such entries. Returns the count.
+u32 book_warm_order(const PipelineBook* book, const WarmSet* done, u32* out, bool never_dispatched = false);
 // The recipes of `book` to make, as indices in the order to make them: those with a vertex or mesh
 // program and a stored root signature that aren't in `done`, in recording order (the first drawn first:
 // what a title draws soon after it starts). `out` holds as many as the book has recipes.

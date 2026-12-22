@@ -49,8 +49,10 @@ struct WarmCounts {
     u32 finished, made, reused, bad, skipped, later, unflushed;
 };
 
-// Only pipelines seen in actual work delay launch: dispatched compute first, then drawn graphics.
+// Only pipelines seen in actual work delay launch: dispatched compute first, then drawn graphics. Asked to
+// make everything, the compute pipelines no run dispatched follow, and nothing is cut short.
 struct Warmup {
+    bool everything;
     bool graphics;         // the phase running
     BookPipeline* entries; // dispatched compute pipelines (list order)
     BookRecipe* recipes;   // graphics pipelines for the active sub-pass (list order)
@@ -288,7 +290,8 @@ static bool on_tick(void* context) {
     // dispatches wait for them (and large ones can exceed title GPU watchdogs). Graphics pipelines are cut
     // off WARM_TITLE_WAIT_MS after they began, whatever the first took (it would leave them no time on a cold
     // cache, and the title's first draws all compile in play), and continue next run.
-    if (w->graphics && !w->out_of_time && elapsed_ms(w) - w->cut_from_ms >= WARM_TITLE_WAIT_MS) {
+    if (w->graphics && !w->everything && !w->out_of_time &&
+        elapsed_ms(w) - w->cut_from_ms >= WARM_TITLE_WAIT_MS) {
         w->out_of_time = true;
         LOG_I("gpu", "pipeline warm-up: the title starts after %u s; the rest waits for the next run",
               elapsed_ms(w) / 1000);
@@ -1011,7 +1014,7 @@ static bool run_phase(Warmup* w, ID3D12Device* device, const wchar_t* exe_path, 
     return !w->closed;
 }
 
-void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
+void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, bool everything) {
     if (gpu_options().warp)
         return;                          // nothing to cache for the software rasterizer
     ID3D12Device* device = gpu_device(); // opens the shader cache and the pipeline book
@@ -1037,6 +1040,7 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
     warm_lists_remove_stale(shader_cache_folder());
 
     Warmup w = {};
+    w.everything = everything;
     w.display_name = display_name && display_name[0] ? display_name : L"sludgemu";
     const PipelineBook* book = pipeline_book_hold();
     u32 recorded = book->pipelines.count, recorded_recipes = book->recipes.count;
@@ -1065,10 +1069,24 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
         ordered_recipes = 0;
     for (u32 i = 0; i < ordered_recipes; i++)
         w.recipes[i] = book->recipes[order[i]];
+    // The compute pipelines no run dispatched, each of which holds a queue for up to seconds the first time
+    // the title does come to it (a time of day, an effect).
+    u32 ordered_rest = 0;
+    BookPipeline* rest = nullptr;
+    u32* rest_order = everything ? (u32*)malloc(((usize)recorded + 1) * sizeof(u32)) : nullptr;
+    if (rest_order)
+        ordered_rest = book_warm_order(book, &done, rest_order, true);
+    if (ordered_rest)
+        rest = (BookPipeline*)malloc((usize)ordered_rest * sizeof(BookPipeline));
+    if (!rest)
+        ordered_rest = 0;
+    for (u32 i = 0; i < ordered_rest; i++)
+        rest[i] = book->pipelines[rest_order[i]];
+    free(rest_order);
     pipeline_book_release();
     free(order);
     done.ids.release();
-    if (!ordered_compute && !ordered_recipes) {
+    if (!ordered_compute && !ordered_recipes && !ordered_rest) {
         if (recorded || recorded_recipes)
             LOG_I("gpu",
                   "pipeline warm-up: nothing eligible to warm (%u dispatched compute of %u recorded, "
@@ -1080,8 +1098,10 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
         shader_programs_shrink_dxil();
         return; // the warm log stays open: the title's process notes the pipelines it makes
     }
-    LOG_I("gpu", "pipeline warm-up: %u dispatched compute and %u drawn graphics pipelines to check/warm",
-          ordered_compute, ordered_recipes);
+    LOG_I("gpu",
+          "pipeline warm-up: %u dispatched compute, %u drawn graphics and %u never dispatched compute "
+          "pipelines to check/warm",
+          ordered_compute, ordered_recipes, ordered_rest);
 
     QueryPerformanceFrequency(&w.frequency);
     QueryPerformanceCounter(&w.start);
@@ -1100,13 +1120,30 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
         open = run_phase(&w, device, exe_path, ordered_recipes, recorded_recipes);
         graphics_pipeline_init(nullptr);
     }
+    WarmCounts c = w.counts[0];
+    u32 recipes_left_out = w.graphics ? 0 : ordered_recipes;
+    if (open && ordered_rest) {
+        w.graphics = false;
+        w.entries = rest;
+        w.counts[0] = {};
+        open = run_phase(&w, device, exe_path, ordered_rest, recorded - recorded_dispatched);
+        const WarmCounts& r = w.counts[0];
+        c.count += r.count;
+        c.finished += r.finished;
+        c.made += r.made;
+        c.reused += r.reused;
+        c.bad += r.bad;
+        c.skipped += r.skipped;
+        c.later += r.later;
+        c.unflushed += r.unflushed;
+    }
     if (w.window)
         DestroyWindow(w.window);
     g_warmup = nullptr;
     free(w.shaders);
     free(entries);
     free(w.recipes);
-    const WarmCounts& c = w.counts[0];
+    free(rest);
     const WarmCounts& g = w.counts[1];
     if (c.count || c.reused || c.skipped || g.count || g.reused || g.skipped)
         LOG_I("gpu",
@@ -1114,7 +1151,7 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path) {
               "left; graphics %u made (%u reused), %u failed, %u skipped, %u for next run, %u left (%u not "
               "started); %.1f s",
               c.made, c.reused, c.bad, c.skipped, c.later, c.count - c.finished, g.made, g.reused, g.bad,
-              g.skipped, g.later, g.count - g.finished, w.graphics ? 0 : ordered_recipes,
+              g.skipped, g.later, g.count - g.finished, recipes_left_out,
               (f64)elapsed_ms(&w) / 1000.0);
     if (c.unflushed || g.unflushed)
         LOG_I("gpu",

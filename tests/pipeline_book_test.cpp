@@ -124,6 +124,10 @@ static void test_warm_order() {
     u32 expected[] = {5, 2, 6};
     CHECK(n == ARRAY_COUNT(expected));
     CHECK(n == ARRAY_COUNT(expected) && memcmp(order, expected, sizeof(expected)) == 0);
+    // Asked for the others: only those, longest first.
+    u32 rest[] = {1, 0};
+    n = book_warm_order(&b, &done, order, true);
+    CHECK(n == ARRAY_COUNT(rest) && memcmp(order, rest, sizeof(rest)) == 0);
     done.ids.release();
     book_free(&b);
 }

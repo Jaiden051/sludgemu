@@ -31,6 +31,7 @@ otherwise (override with `--model=`).
 | `--gpu-warp` | Run on the WARP software rasterizer instead of the GPU |
 | `--upscaler=fsr` \| `--upscaler=dlss` | Override the saved upscaler; default DLSS Quality where supported (see [DLSS](#dlss)) |
 | `--no-warm-pipelines` | Start the title without preparing recorded pipelines first (see [Shader preparation](#shader-preparation)) |
+| `--warm-all-pipelines` | Prepare every recorded compute pipeline first, used so far or not (see [Shader preparation](#shader-preparation)) |
 | `--frame-dump` | Enable frame dumps; press `F9` in the title window to dump the next frame |
 | `--frame-dump=DIR` | Frame dumps to `DIR` (relative paths resolve against the launch directory); default is `frame_dumps` beside `sludgemu.exe` |
 | `--frame-dump-at=SECONDS` | Also dump the frame presented that many seconds after the title's first present; implies `--frame-dump` |
@@ -161,6 +162,14 @@ the driver's cache. If the driver rejects a recorded pipeline during preparation
 later launches with the same driver and shader generation leave it to the title
 to create on demand. Use `--no-warm-pipelines` to skip preparation at startup
 and compile on demand instead.
+
+A compute pipeline that no earlier run used is compiled when the title first
+needs it, which can freeze the picture for several seconds. To avoid that, launch
+once with `--warm-all-pipelines` after a session that reached gameplay: it prepares
+everything the title has created so far, without a time limit. That takes minutes
+(about eight for 1,200 pipelines on a laptop), once per driver and shader
+generation. Close the window to stop: what is done is kept, and a later launch
+with the option goes on with the rest.
 
 ## Output locations
 

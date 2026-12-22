@@ -485,13 +485,14 @@ static int compare_warm(const void* a, const void* b) {
     return i < k ? -1 : i > k; // the order they were first recorded in
 }
 
-u32 book_warm_order(const PipelineBook* book, const WarmSet* done, u32* out) {
+u32 book_warm_order(const PipelineBook* book, const WarmSet* done, u32* out, bool never_dispatched) {
     u32 count = 0;
     for (u32 i = 0; i < book->pipelines.count; i++) {
         const BookPipeline& p = book->pipelines[i];
-        // Only those a dispatch used: the rest would hold the title's start for compiles it may never need.
-        if ((p.flags & BOOK_DISPATCHED) && p.program && book_find_signature(book, p.signature) &&
-            !warm_set_has(done, book_entry_id(p)))
+        // Those a dispatch used, or the others, which would hold the title's start for compiles it may never
+        // need: they are made only when asked for.
+        if (((p.flags & BOOK_DISPATCHED) == 0) == never_dispatched && p.program &&
+            book_find_signature(book, p.signature) && !warm_set_has(done, book_entry_id(p)))
             out[count++] = i;
     }
     // Only ever sorted by the thread warming before the title starts.
