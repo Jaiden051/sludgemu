@@ -204,12 +204,38 @@ static void image_descriptor(const D3D12_RESOURCE_DESC1& r, u64 address, const I
 
     u32 width = (u32)r.Width - 1;
     u32 height = r.Height ? r.Height - 1 : 0;
+    u32 selects = (u32)select[0] | (u32)select[1] << 3 | (u32)select[2] << 6 | (u32)select[3] << 9;
+    if (console_tile_modes()) {
+        // Xbox One's: formats in two parts, the pitch, both ends of the slices, and the address of the image
+        // plane, which metadata may precede. The bank arrangement of tile modes (dword 4, bits 27-31) is left
+        // out: it only matters to the GPU.
+        ConsoleTextureLayout planes;
+        u32 pitch = 1;
+        if (console_texture_layout(layout, &planes)) {
+            u32 image = planes.planes[0].usage == CONSOLE_PLANE_HTILE ? 1 : 0;
+            address += planes.planes[image].base_offset;
+            pitch = planes.planes[image].mips[0].pitch_pixels;
+        }
+        bool target =
+            (r.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) !=
+            0;
+        u32 hardware_format = image_format ? image_format : format_image_xbox_one(f.format);
+        out[0] = (u32)(address >> 8);
+        out[1] =
+            ((u32)(address >> 40) & 0xFFu) | fixed_4_8(v.min_lod) << 8 | (hardware_format & 0x3FFu) << 20;
+        out[2] = (width & 0x3FFFu) | (height & 0x3FFFu) << 14 | (target ? 0u : 4u) << 28;
+        out[3] = selects | (base_level & 15u) << 12 | (last_level & 15u) << 16 |
+                 (console_swizzle_mode(layout) & 0x1Fu) << 20 | (texture_levels > 1 ? 1u : 0u) << 25 |
+                 1u << 27 | v.type << 28;
+        out[4] = (depth & 0x1FFFu) | ((pitch - 1) & 0x3FFFu) << 13;
+        out[5] = whole_volume ? 0 : (first_slice & 0x1FFFu) | (last_slice & 0x1FFFu) << 13;
+        return;
+    }
     out[0] = (u32)(address >> 8);
     out[1] = ((u32)(address >> 40) & 0xFFu) | fixed_4_8(v.min_lod) << 8 | (f.format & 0x1FFu) << 20 |
              (width & 3u) << 30;
     out[2] = ((width >> 2) & 0x3FFFu) | (height & 0xFFFFu) << 14 | 1u << 31;
-    out[3] = (u32)select[0] | (u32)select[1] << 3 | (u32)select[2] << 6 | (u32)select[3] << 9 |
-             (base_level & 15u) << 12 | (last_level & 15u) << 16 |
+    out[3] = selects | (base_level & 15u) << 12 | (last_level & 15u) << 16 |
              (console_swizzle_mode(layout) & 0x1Fu) << 20 | border_swizzle(select) << 25 | v.type << 28;
     out[4] = (depth & 0xFFFFu) | (first_slice & 0xFFFFu) << 16;
     out[5] = (v.slice_range ? 1u : 0u) | (max_mip & 15u) << 4;

@@ -20,18 +20,18 @@
 
 #if defined(RETILE_UINT) || defined(RETILE_FLOAT)
 #define RETILE
-#define ROOT_SIGNATURE "RootConstants(num32BitConstants=36, b0), DescriptorTable(SRV(t0)), UAV(u0)"
+#define ROOT_SIGNATURE "RootConstants(num32BitConstants=37, b0), DescriptorTable(SRV(t0)), UAV(u0)"
 #elif defined(UNTILE_MIXED)
 // A group read from several runs at once: four source buffers (t0..t3), cut at three run boundaries.
 // Runs meet only at aligned boundaries (64 KiB allocations, so no element read straddles a cut).
 #define ROOT_SIGNATURE                                                                                       \
-    "RootConstants(num32BitConstants=39, b0), " \
+    "RootConstants(num32BitConstants=40, b0), " \
     "SRV(t0, flags=DATA_STATIC_WHILE_SET_AT_EXECUTE), SRV(t1, flags=DATA_STATIC_WHILE_SET_AT_EXECUTE), "     \
     "SRV(t2, flags=DATA_STATIC_WHILE_SET_AT_EXECUTE), SRV(t3, flags=DATA_STATIC_WHILE_SET_AT_EXECUTE), "     \
     "UAV(u0)"
 #else
 #define ROOT_SIGNATURE                                                                                       \
-    "RootConstants(num32BitConstants=36, b0), SRV(t0, flags=DATA_STATIC_WHILE_SET_AT_EXECUTE), UAV(u0)"
+    "RootConstants(num32BitConstants=37, b0), SRV(t0, flags=DATA_STATIC_WHILE_SET_AT_EXECUTE), UAV(u0)"
 #endif
 
 struct Params {
@@ -51,7 +51,8 @@ struct Params {
     uint block_xor;
     uint tail;            // x | y << 10 | z << 20
     uint units;           // per destination row: elements, or dwords for small elements (cs_retile: encoding)
-    uint4 bits[5];        // 16-bit patterns: x bits 0-13, y bits 14-27, z bits 28-39
+    uint4 bits[5];        // 16-bit patterns, in elements: x bits 0-13, y bits 14-27, z bits 28-39
+    uint slice_rotation;  // bytes from a volume slice to the next | the address bits they stay in << 16
 #if defined(UNTILE_MIXED)
     uint3 run_end; // the three cuts between the four runs (end of run i, from the group start); 0xffffffff when unused
 #endif
@@ -120,7 +121,8 @@ uint element_address(uint x, uint y, uint z) {
     uint block = (y >> sy) * p.row_blocks + (x >> sx);
     uint in_block = pattern_bits(0, 14, x + tx) ^ pattern_bits(14, 14, y + ty) ^ pattern_bits(28, 12, z + tz) ^
                     p.block_xor;
-    return p.base + (z >> sz) * p.slice_stride + (block << sb) + in_block;
+    uint rotation = ((z >> sz) * (p.slice_rotation & 0xffff)) & (p.slice_rotation >> 16);
+    return p.base + (z >> sz) * p.slice_stride + (block << sb) + ((in_block << p.element_shift) ^ rotation);
 }
 
 #ifdef RETILE

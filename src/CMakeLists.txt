@@ -275,6 +275,8 @@ set(SLUDGE_RUNTIME_SOURCES
     gpu/image_formats.cpp
     gpu/console_layout.h
     gpu/console_layout.cpp
+    gpu/tile_mode_layout.h
+    gpu/tile_mode_layout.cpp
     hle/xg/xg_xs.cpp
     hle/xfrontpaneldisplay/xfrontpaneldisplay.cpp
     hle/xgameruntime/runtime_api.h

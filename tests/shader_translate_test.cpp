@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "gpu/console_layout.h"
 #include "hle/d3d12/descriptor_shadow.h"
 #include "shader/rdna.h"
 #include "shader/translate.h"
@@ -1995,6 +1996,34 @@ static void test_image_descriptors() {
         CHECK(f.base_level == 0 && f.last_level == 2 && f.max_mip == 2);
         CHECK(f.swizzle_mode == 27); // 64 KiB render target, XOR
         CHECK(f.select[3] == 1);     // no alpha: one
+    }
+    {
+        // Xbox One's image descriptors: the console library's own for whole textures, but for the bank
+        // arrangement (dword 4, bits 27-31).
+        CHECK(console_layout_init(CONSOLE_ONE_X));
+        D3D12_RESOURCE_DESC1 r =
+            texture_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 300, 200, 6, 0, DXGI_FORMAT_BC7_UNORM);
+        D3D12_SHADER_RESOURCE_VIEW_DESC v = {};
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        v.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        v.Texture2DArray.MipLevels = v.Texture2DArray.ArraySize = (UINT)-1;
+        const u32 array[8] = {0, 0x02900000, 0x4031c12b, 0xdad80fac, 0x003fe005, 0x0000a000};
+        shadow_texture_srv(r, 0, v, 0, d);
+        CHECK(memcmp(d, array, sizeof(d)) == 0);
+        r = texture_desc(D3D12_RESOURCE_DIMENSION_TEXTURE3D, 100, 60, 33, 3, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+        v.Texture3D = {0, (UINT)-1, 0.0f};
+        const u32 volume[8] = {0, 0x1cc00000, 0x400ec063, 0xaad20fac, 0x000fe020};
+        shadow_texture_srv(r, 0, v, 0, d);
+        CHECK(memcmp(d, volume, sizeof(d)) == 0);
+        // Depth starts after its metadata.
+        r = texture_desc(D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1920, 1080, 1, 1, DXGI_FORMAT_D32_FLOAT);
+        r.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        v.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        v.Texture2D = {0, 1, 0, 0.0f};
+        shadow_texture_srv(r, 0, v, 0, d);
+        CHECK(d[0] == 0x280 && d[1] == 0x1c400000 && d[2] == 0x010dc77f && (d[4] & 0x07ffffff) == 0x00ffe000);
+        CHECK(console_layout_init(CONSOLE_SERIES_X));
     }
 }
 

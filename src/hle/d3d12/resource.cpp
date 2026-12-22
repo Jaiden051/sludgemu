@@ -1481,7 +1481,7 @@ static void add_written_texture(ConsoleResource* r) {
     g_written.count++;
     update_written_reach(at);
     ReleaseSRWLockExclusive(&g_written.lock);
-    if (r->console_bytes && ((u32)r->desc.Layout & CONSOLE_LAYOUT_SWIZZLE_MASK) == CONSOLE_LAYOUT_SWIZZLE)
+    if (r->console_bytes && console_layout_linear((u32)r->desc.Layout))
         r->cpu_reads = CPU_READS_UNWATCHED;
 }
 

@@ -74,6 +74,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/core/store_patch.cpp
     ${PROJECT_SOURCE_DIR}/src/core/x86_length.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/console_layout.cpp
+    ${PROJECT_SOURCE_DIR}/src/gpu/tile_mode_layout.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/formats.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/image_formats.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/shader_cache.cpp

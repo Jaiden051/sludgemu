@@ -254,3 +254,40 @@ ImageFormat format_image(DXGI_FORMAT f) {
         return image(0, 4);
     }
 }
+
+u32 format_image_xbox_one(u32 format) {
+    enum : u32 { UNORM = 0, SNORM = 1, FLOAT = 7, SRGB = 9 };
+    static const struct {
+        u32 format, data, number;
+    } singles[] = {
+        {IMG_8_8_8_8_SRGB, 10, SRGB},   {IMG_5_9_9_9_FLOAT, 34, FLOAT}, {IMG_5_6_5_UNORM, 16, UNORM},
+        {IMG_1_5_5_5_UNORM, 17, UNORM}, {IMG_4_4_4_4_UNORM, 19, UNORM}, {IMG_4_4_UNORM, 57, UNORM},
+        {IMG_BC1_UNORM, 35, UNORM},     {IMG_BC1_SRGB, 35, SRGB},       {IMG_BC2_UNORM, 36, UNORM},
+        {IMG_BC2_SRGB, 36, SRGB},       {IMG_BC3_UNORM, 37, UNORM},     {IMG_BC3_SRGB, 37, SRGB},
+        {IMG_BC4_UNORM, 38, UNORM},     {IMG_BC4_SNORM, 38, SNORM},     {IMG_BC5_UNORM, 39, UNORM},
+        {IMG_BC5_SNORM, 39, SNORM},     {IMG_BC6_UFLOAT, 40, UNORM},    {IMG_BC6_SFLOAT, 40, SNORM},
+        {IMG_BC7_UNORM, 41, UNORM},     {IMG_BC7_SRGB, 41, SRGB},
+    };
+    for (const auto& s : singles)
+        if (s.format == format)
+            return s.data | s.number << 6;
+    // The others are runs of one data format, their number formats in Xbox One's order (from 0: UNORM, SNORM,
+    // USCALED, SSCALED, UINT, SINT, then FLOAT, which is 7 there), some without the first ones.
+    static const struct {
+        u32 last, unorm, data; // the run's last format, and where its UNORM is or would be
+    } runs[] = {
+        {IMG_8_SINT, 1, 1},           {IMG_16_FLOAT, 7, 2},
+        {IMG_8_8_SINT, 14, 3},        {IMG_32_FLOAT, 16, 4},
+        {IMG_16_16_FLOAT, 23, 5},     {IMG_10_11_11_FLOAT, 30, 6},
+        {IMG_2_10_10_10_UINT, 50, 9}, {IMG_8_8_8_8_SINT, 56, 10},
+        {IMG_32_32_FLOAT, 58, 11},    {IMG_16_16_16_16_FLOAT, 65, 12},
+        {IMG_32_32_32_FLOAT, 68, 13}, {IMG_32_32_32_32_FLOAT, 71, 14},
+    };
+    for (const auto& r : runs) {
+        if (format && format <= r.last) {
+            u32 number = format - r.unorm;
+            return r.data | (number == 6 ? FLOAT : number) << 6;
+        }
+    }
+    return 0;
+}
