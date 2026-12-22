@@ -2951,8 +2951,8 @@ static void note_graphics_pipeline(const ConsolePipelineState* pso, const Pipeli
         free(job);
 }
 
-// Programs of less DXIL than this compile in well under a second: not worth a recipe of their own.
-#define UNDRAWN_DXIL_MIN (30u << 10)
+// Programs of less DXIL than this compile in a tenth of a second or two: not worth a recipe of their own.
+#define UNDRAWN_DXIL_MIN (12u << 10)
 
 struct UndrawnJob {
     ConsolePipelineState* pso; // referenced for the job
