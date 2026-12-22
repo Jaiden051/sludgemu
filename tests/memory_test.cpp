@@ -1434,6 +1434,46 @@ static void test_lazy_commit() {
     CHECK(range_is_free(base, size));
 }
 
+static const u8* s_released_base;
+static const u8* s_released_host;
+static u32 s_released_state;
+static bool s_released_known;
+
+static void on_range_released(const u8* base, u64) {
+    if (base != s_released_base)
+        return;
+    void* alloc;
+    u64 region;
+    query_allocation(s_released_host, &alloc, &region, &s_released_state);
+    MemRange r;
+    s_released_known = mem_query_range(base, &r);
+}
+
+// Uploads on other threads read a range through our view until the listeners let go of it: they are told
+// once the range is no longer known, and before its memory goes.
+static void test_release_after_listeners() {
+    MemAddressLimits limits = {};
+    u8* base = (u8*)mem_alloc_virtual(nullptr, MiB(4), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, limits,
+                                      MEM_RANGE_GPU, 0);
+    CHECK(base != nullptr);
+    if (!base)
+        return;
+    base[5] = 42;
+    s_released_host = mem_backing_host_ptr(base, PAGE, true);
+    CHECK(s_released_host && s_released_host != base);
+    s_released_base = base;
+    mem_add_mapping_listener(on_range_released);
+    CHECK(mem_release(base));
+    CHECK(s_released_state == MEM_COMMIT && !s_released_known);
+    void* alloc;
+    u64 region;
+    u32 state;
+    query_allocation(s_released_host, &alloc, &region, &state);
+    CHECK(state == MEM_FREE);
+    CHECK(range_is_free(base, MiB(4)));
+    s_released_base = nullptr;
+}
+
 // GPU-visible ranges are sections: the title's view commits as it is touched, the backing block is our
 // own view of the same memory, and the title's pages can be protected (nothing locks them).
 static void test_gpu_section_ranges() {
@@ -4685,6 +4725,7 @@ int main(int argc, char** argv) {
     test_pending_pages();
     test_lazy_commit();
     test_gpu_section_ranges();
+    test_release_after_listeners();
     test_gpu_protection();
     test_write_watches();
     test_watch_counts();
