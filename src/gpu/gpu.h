@@ -128,7 +128,7 @@ void gpu_queue_wait(u32 slot, u64 number);
 ID3D12Fence* gpu_queue_fence(u32 slot);
 
 // Reserved resources (textures whose tiles follow title memory, see gpu/tile_pool.h) change their tile
-// mappings on one queue of ours, the tile queue, which waits for nothing: made on first use, nullptr
+// mappings on one queue of ours, the tile queue, which waits for no title work: made on first use, nullptr
 // (logged) if it can't be. UpdateTileMappings is ordered only on the queue that calls it, so work on other
 // queues must wait for it: count each batch of mapping changes with gpu_queue_execute on the tile queue's
 // slot, and every submission with lists on a queue marked with gpu_queue_follow_tiles first waits for the
@@ -136,10 +136,17 @@ ID3D12Fence* gpu_queue_fence(u32 slot);
 // exact: work is either counted before a tile queue submission (and so in every retire point taken after
 // it), or waits for it. A tile freed after the submission unmapping it (gpu_tiles_free) is then reused only
 // once the work counted before finished, and work counted later can't reach it through the old mapping.
-// The tile queue is a direct queue (render target and depth textures' discards run there too).
+// The tile queue is a compute queue: on NVIDIA those run in the GPU context of the title's graphics, a direct
+// queue in one of its own, which the GPU stops the title's work to switch to.
 ID3D12CommandQueue* gpu_tile_queue();
 u32 gpu_tile_queue_slot();
 void gpu_queue_follow_tiles(u32 slot);
+
+// A direct queue for the rare work of ours only a direct queue takes (discards of render target and depth
+// textures). It follows the tile queue and waits for nothing else: the tile queue may wait for it. Made on
+// first use, nullptr (logged) if it can't be.
+ID3D12CommandQueue* gpu_setup_queue();
+u32 gpu_setup_queue_slot();
 
 // Fence waits and signals on a queue, in order with its submissions.
 void gpu_queue_wait_on(ID3D12CommandQueue* queue, ID3D12Fence* fence, u64 value);

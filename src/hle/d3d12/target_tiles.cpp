@@ -82,8 +82,10 @@ static struct {
     // (gpu_queue_follow_tiles).
     ID3D12CommandQueue* queue;
     u32 slot;
-    // Discards of new textures' fresh regions, and zeros for their fresh tiles, run on the queue after
-    // the mappings.
+    // The setup queue (gpu_setup_queue), where discards of new textures' fresh regions, and zeros for
+    // their fresh tiles, run after the mappings.
+    ID3D12CommandQueue* setup_queue;
+    u32 setup_slot;
     GpuListPool init_lists;
     ID3D12GraphicsCommandList8* init_list; // recording, or nullptr
     u32 init_entry;
@@ -279,8 +281,8 @@ static u32 s_discard_count;
 // list that cannot be begun stops the process. Lock held.
 static ID3D12GraphicsCommandList8* begin_init_list() {
     if (!g_targets.init_list)
-        g_targets.init_list = gpu_list_pool_begin(&g_targets.init_lists, gpu_queue_completed(g_targets.slot),
-                                                  &g_targets.init_entry);
+        g_targets.init_list = gpu_list_pool_begin(
+            &g_targets.init_lists, gpu_queue_completed(g_targets.setup_slot), &g_targets.init_entry);
     if (!g_targets.init_list)
         FATAL("cannot begin the render target initialization list");
     return g_targets.init_list;
@@ -326,7 +328,7 @@ static void add_discard(const TargetTexture* t, const TargetRegion& r) {
 // Fresh tiles hold what textures that had them before left there (a discard keeps that). On console the
 // memory under a new texture holds what was last written to it, which is zeros for memory never written:
 // titles may read new targets before writing them all (accumulations, histories). So the fresh tiles of a
-// new texture get zeros, copied in on the tile queue after its discards, before any title work.
+// new texture get zeros, copied in on the setup queue after its discards, before any title work.
 #define ZERO_TILES 64u // 4 MiB of zeros; longer runs take several copies
 
 // Notes tile `n` of region `region` as fresh, extending the last run if it continues it. Lock held.
@@ -932,11 +934,17 @@ void target_tiles_submit() {
                 }
                 lists[count++] = g_targets.init_list;
             }
-            // After the mappings (queue operations run in order). Title submissions counted from now on
-            // wait for it (gpu_queue_follow_tiles).
-            u64 number = gpu_queue_execute(g_targets.queue, g_targets.slot, count, lists);
-            if (count)
+            if (count) {
+                // On the setup queue, which follows the tile queue: counting the mappings first makes the
+                // list wait for them. The tile queue then waits for the list, so what waits for the
+                // tile queue's next submission has the contents too.
+                gpu_queue_execute(g_targets.queue, g_targets.slot, 0, nullptr);
+                u64 number = gpu_queue_execute(g_targets.setup_queue, g_targets.setup_slot, count, lists);
                 gpu_list_pool_submitted(&g_targets.init_lists, g_targets.init_entry, number);
+                gpu_queue_wait_on(g_targets.queue, gpu_queue_fence(g_targets.setup_slot), number);
+            }
+            // Title submissions counted from now on wait for this one (gpu_queue_follow_tiles).
+            gpu_queue_execute(g_targets.queue, g_targets.slot, 0, nullptr);
             g_targets.init_list = nullptr;
             // Only now: a submission on another queue seeing no stale textures must come after the
             // submission mapping them.
@@ -998,13 +1006,15 @@ void target_tiles_init() {
         return;
     g_targets.tier2_zero_reads = o.TiledResourcesTier >= D3D12_TILED_RESOURCES_TIER_2;
     // Mappings change on the tile queue, shared with the other reserved textures, so title work waits
-    // for one queue; it is a direct queue, which discards of render target and depth textures need.
-    g_targets.queue = gpu_tile_queue();
+    // for one queue; discards of render target and depth textures need a direct queue, the setup queue.
+    g_targets.setup_queue = gpu_setup_queue();
+    g_targets.queue = g_targets.setup_queue ? gpu_tile_queue() : nullptr;
     if (!g_targets.queue) {
-        LOG_E("d3d12", "no tile queue; render target textures are whole");
+        LOG_E("d3d12", "no tile queue or setup queue; render target textures are whole");
         return;
     }
     g_targets.slot = gpu_tile_queue_slot();
+    g_targets.setup_slot = gpu_setup_queue_slot();
     g_targets.init_lists.type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     g_targets.init_lists.name = "render target discards";
     // Committed buffers start zeroed.

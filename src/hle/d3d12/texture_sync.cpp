@@ -1812,7 +1812,7 @@ void texture_sync_init() {
     }
     g_sync.tile_queue = gpu_tile_queue(); // (logged if there is none: textures are whole then)
     g_sync.tile_slot = gpu_tile_queue_slot();
-    g_sync.compact_lists.type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    g_sync.compact_lists.type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
     g_sync.compact_lists.name = "texture tile compaction";
     InterlockedExchange(&g_sync.map_epoch, 1);
     mem_add_mapping_listener(on_mapping_changed);

@@ -1093,8 +1093,13 @@ static u32 g_tile_slot = GPU_NO_QUEUE;
 static u64 g_tile_last = 0;
 static INIT_ONCE g_tile_once = INIT_ONCE_STATIC_INIT;
 
+// The setup queue (see gpu_setup_queue), written once.
+static ID3D12CommandQueue* g_setup_queue = nullptr;
+static u32 g_setup_slot = GPU_NO_QUEUE;
+static INIT_ONCE g_setup_once = INIT_ONCE_STATIC_INIT;
+
 // Before a follower runs lists: waits for the tile mapping changes counted so far (once per change: a
-// queue's later work is behind its earlier waits). The tile queue waits for nothing, so the wait ends
+// queue's later work is behind its earlier waits). The tile queue waits for no title work, so the wait ends
 // without the CPU (see gpu_fence_wait_covered); its number is counted only once signaled, so the wait
 // never comes before its signal. The slot's exec_lock held, not g_submit_lock.
 static void follow_tiles(GpuQueueSlot& q) {
@@ -1446,7 +1451,7 @@ ID3D12Fence* gpu_queue_fence(u32 slot) {
 
 static BOOL CALLBACK create_tile_queue(PINIT_ONCE, void*, void**) {
     ID3D12Device13* device = gpu_device();
-    D3D12_COMMAND_QUEUE_DESC desc = {D3D12_COMMAND_LIST_TYPE_DIRECT};
+    D3D12_COMMAND_QUEUE_DESC desc = {D3D12_COMMAND_LIST_TYPE_COMPUTE};
     ID3D12CommandQueue* queue = nullptr;
     if (!device || FAILED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue)))) {
         LOG_E("gpu", "cannot create the tile queue; textures can't have tiles of their own");
@@ -1475,6 +1480,37 @@ ID3D12CommandQueue* gpu_tile_queue() {
 u32 gpu_tile_queue_slot() {
     InitOnceExecuteOnce(&g_tile_once, create_tile_queue, nullptr, nullptr);
     return g_tile_slot;
+}
+
+static BOOL CALLBACK create_setup_queue(PINIT_ONCE, void*, void**) {
+    ID3D12Device13* device = gpu_device();
+    D3D12_COMMAND_QUEUE_DESC desc = {D3D12_COMMAND_LIST_TYPE_DIRECT};
+    ID3D12CommandQueue* queue = nullptr;
+    if (!device || FAILED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue)))) {
+        LOG_E("gpu", "cannot create the setup queue");
+        return TRUE;
+    }
+    gpu_set_name(queue, "setup");
+    u32 slot = gpu_queue_register(queue);
+    if (slot == GPU_NO_QUEUE) {
+        LOG_E("gpu", "no queue slot for the setup queue");
+        queue->Release();
+        return TRUE;
+    }
+    gpu_queue_follow_tiles(slot);
+    g_setup_queue = queue;
+    g_setup_slot = slot;
+    return TRUE;
+}
+
+ID3D12CommandQueue* gpu_setup_queue() {
+    InitOnceExecuteOnce(&g_setup_once, create_setup_queue, nullptr, nullptr);
+    return g_setup_queue;
+}
+
+u32 gpu_setup_queue_slot() {
+    InitOnceExecuteOnce(&g_setup_once, create_setup_queue, nullptr, nullptr);
+    return g_setup_slot;
 }
 
 void gpu_queue_follow_tiles(u32 slot) {

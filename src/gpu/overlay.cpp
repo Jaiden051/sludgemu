@@ -35,9 +35,9 @@
 // backend is therefore not compiled in, and its per-frame polling (cursor/key state) never runs.
 //
 // Queues: the D3D12 backend executes its one-time font-atlas upload on the queue given at Init
-// and CPU-waits for its own fence. That queue is the runtime's tile queue (gpu_tile_queue, whose
-// header contract is the proof): a direct queue that waits for nothing, made at device creation
-// (texture_sync_init) long before the first present, owned by the gpu module and never released
+// and CPU-waits for its own fence. That queue is the runtime's setup queue (gpu_setup_queue, whose
+// header contract is the proof): a direct queue that waits for no title work, made at device creation
+// (target_tiles_init) long before the first present, owned by the gpu module and never released
 // by us. Reusing it instead of a private queue avoids a second queue's driver allocation at
 // activation (measured ~20 MiB private on the reference driver). Safety for the backend's direct
 // ExecuteCommandLists/Signal on it, bypassing gpu_queue_execute's slot accounting:
@@ -45,10 +45,10 @@
 //   texture, its command list/allocator), all retained for the process life and reused only
 //   after the backend's own fence wait, so no retire point needs to cover it and no tile/title
 //   resource is ever referenced by it.
-// - Ordering against tile work is queue order either way: tile mapping changes and counted
-//   submissions queued before the copy do not touch the atlas, and the only waits that can sit
-//   ahead of the copy in the tile stream target tile/pt fence values signaled by work submitted
-//   before those waits were queued - never by the present thread after this present. So the
+// - Ordering against setup work is queue order either way: submissions queued before the copy do
+//   not touch the atlas, and the only waits that can sit ahead of the copy target tile queue
+//   submissions counted before those waits were queued - never work of the present thread after
+//   this present. So the
 //   backend's fence wait cannot deadlock on work submitted later, exactly as on a private queue.
 //   (On the title/presenter queue it could: queued title work may wait for submissions the title
 //   has not made yet, and the presenter never waits for the GPU.)
@@ -56,7 +56,7 @@
 //   waits its fence on this thread inside RenderDrawData, before returning, and the presenter
 //   list is submitted afterwards.
 // After that one upload the backend submits nothing anywhere: steady-state draws are recorded
-// into the presenter's list on the presenter's queue. Only if the tile queue is unavailable
+// into the presenter's list on the presenter's queue. Only if the setup queue is unavailable
 // (its creation already failed and was logged by the gpu module) does init fall back to a
 // dedicated queue retained for the process life, as before.
 //
@@ -123,7 +123,7 @@ struct OverlayState {
     bool prewarmed;            // present thread only: first-draw glyph prebake done
 
     ID3D12CommandQueue* presenter_queue; // AddRef'ed; the only queue overlay draws execute on
-    ID3D12CommandQueue* upload_queue;    // backend-only queue (the tile queue, or our fallback below)
+    ID3D12CommandQueue* upload_queue;    // backend-only queue (the setup queue, or our fallback below)
     bool upload_queue_owned;             // true only for the fallback queue we created ourselves
     ID3D12DescriptorHeap* srv_heap;
     u32 srv_stride;
@@ -311,27 +311,27 @@ static bool overlay_init(ID3D12CommandQueue* queue, DXGI_FORMAT rtv_format) {
         return false;
     }
     g->srv_stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    // The backend's queue for its one-time atlas upload (see the file header): the tile queue,
+    // The backend's queue for its one-time atlas upload (see the file header): the setup queue,
     // owned by the gpu module (never released by us). Its creation at device init has normally
     // happened long before the first present; the InitOnce inside makes a first call here safe
     // in any case (registration takes the submission lock briefly, which no path holding it
-    // ever waits on the presenter lock for). Only when the tile queue is unavailable do we fall
+    // ever waits on the presenter lock for). Only when the setup queue is unavailable do we fall
     // back to a dedicated queue of our own, retained for the process life like every other
     // overlay resource.
-    g->upload_queue = gpu_tile_queue();
+    g->upload_queue = gpu_setup_queue();
     g->upload_queue_owned = false;
     if (!g->upload_queue) {
         D3D12_COMMAND_QUEUE_DESC queue_desc = {};
         queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
         queue_desc.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
         if (FAILED(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&g->upload_queue)))) {
-            LOG_E("overlay", "cannot create the backend upload queue (no tile queue either)");
+            LOG_E("overlay", "cannot create the backend upload queue (no setup queue either)");
             gpu_retire(g->srv_heap);
             g->srv_heap = nullptr;
             return false;
         }
         g->upload_queue_owned = true;
-        LOG_W("overlay", "no tile queue; backend atlas upload uses a dedicated queue");
+        LOG_W("overlay", "no setup queue; backend atlas upload uses a dedicated queue");
     }
 
     IMGUI_CHECKVERSION();
@@ -382,7 +382,7 @@ static bool overlay_init(ID3D12CommandQueue* queue, DXGI_FORMAT rtv_format) {
 
     ImGui_ImplDX12_InitInfo init_info = {};
     init_info.Device = device;
-    init_info.CommandQueue = g->upload_queue; // tile queue (never the title/presenter queue; see header)
+    init_info.CommandQueue = g->upload_queue; // setup queue (never the title/presenter queue; see header)
     init_info.NumFramesInFlight = presenter_frame_count();
     init_info.RTVFormat = rtv_format;
     init_info.DSVFormat = DXGI_FORMAT_UNKNOWN;
