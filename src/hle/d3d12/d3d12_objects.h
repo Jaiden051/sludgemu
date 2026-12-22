@@ -65,6 +65,9 @@ struct ConsoleCommandQueue {
     GpuRing scratch; // detiled texture data on its way into textures
     GpuRing staging; // an upload ring
     QueueBacklog backlog;
+    // Priority of the thread that last submitted lists to the queue. Titles submit from a thread that goes
+    // before most others; held-back work runs at it, as that thread may be waiting for the lock.
+    volatile int submit_priority;
     // The page tables' coverage epoch (gpu_page_tables_epoch) of the ExecuteCommandLists call holding the
     // lock, 0 outside one: its submissions skip the full page-table flush once a flush begun after the call
     // began is submitted, and work it holds back carries it.

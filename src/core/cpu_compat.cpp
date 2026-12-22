@@ -446,3 +446,23 @@ void cpu_steer_render_thread() {
               (unsigned long)GetCurrentThreadId(), g_pcore_count, rem);
     }
 }
+
+int cpu_begin_work_for(int priority) {
+    HANDLE self = GetCurrentThread();
+    int own = GetThreadPriority(self);
+    if (own == THREAD_PRIORITY_ERROR_RETURN)
+        own = THREAD_PRIORITY_NORMAL;
+    if (priority > own && !SetThreadPriority(self, priority))
+        LOG_W_ONCE("cpu", "cannot raise the priority of a thread others wait for (%lu)", GetLastError());
+    if (g_pcore_count)
+        SetThreadSelectedCpuSets(self, g_pcore_ids, g_pcore_count);
+    return own;
+}
+
+void cpu_end_work_for(int own_priority) {
+    HANDLE self = GetCurrentThread();
+    if (g_pcore_count)
+        SetThreadSelectedCpuSets(self, nullptr, 0);
+    if (!SetThreadPriority(self, own_priority))
+        LOG_W_ONCE("cpu", "cannot restore the priority of a thread others waited for (%lu)", GetLastError());
+}

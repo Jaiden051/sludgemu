@@ -633,6 +633,7 @@ static bool backlog_needs_uploads_shared(ConsoleCommandQueue* self) {
 // The run the first held-back op waits for finished (or an older one the event followed).
 static void CALLBACK backlog_wakeup(void* context, BOOLEAN) {
     ConsoleCommandQueue* self = (ConsoleCommandQueue*)context;
+    int own_priority = cpu_begin_work_for(self->submit_priority);
     bool ran = false;
     if (backlog_needs_uploads_shared(self) && texture_sync_pending())
         run_uploads_on_tile_queue(true, &ran, nullptr, true);
@@ -640,6 +641,7 @@ static void CALLBACK backlog_wakeup(void* context, BOOLEAN) {
     disarm_if_fired(self->backlog);
     backlog_run(self, ran);
     ReleaseSRWLockExclusive(&self->lock);
+    cpu_end_work_for(own_priority);
 }
 
 // Hands all held-back work to the desktop queue, waiting for what it waits for: only when the queue
@@ -1030,6 +1032,9 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
         AcquireSRWLockExclusive(&self->lock);
     }
     self->pt_epoch = pt_epoch;
+    int priority = GetThreadPriority(GetCurrentThread());
+    if (priority != THREAD_PRIORITY_ERROR_RETURN)
+        self->submit_priority = priority;
     backlog_run(self, tile_uploads_done && tile_uploads_drained); // what can go now goes first
     if (!tile_uploads_done)
         upload_textures(self);
