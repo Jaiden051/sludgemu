@@ -91,7 +91,7 @@ static void root_signature_destroy(void* object) {
 }
 
 static HRESULT create_desktop_signature(ConsoleRootSignature* rs, const SamplerSet* sets, u32 set_count,
-                                        bool quad_mask, ID3D12RootSignature** out, ID3DBlob** serialized);
+                                        ID3D12RootSignature** out, ID3DBlob** serialized);
 
 // The sets as one byte string (each set's visibility, count and samplers), which identifies a variant.
 static u32 flatten_sets(const SamplerSet* sets, u32 set_count, u8* out) {
@@ -107,7 +107,7 @@ static u32 flatten_sets(const SamplerSet* sets, u32 set_count, u8* out) {
 }
 
 // Under the variant lock.
-static bool add_variant(ConsoleRootSignature* rs, u64 key, const u8* sets, u32 size, bool quad_mask,
+static bool add_variant(ConsoleRootSignature* rs, u64 key, const u8* sets, u32 size,
                         ID3D12RootSignature* desktop, ID3DBlob* blob) {
     if (rs->variant_count == rs->variant_capacity) {
         u32 capacity = rs->variant_capacity ? rs->variant_capacity * 2 : 8;
@@ -121,7 +121,7 @@ static bool add_variant(ConsoleRootSignature* rs, u64 key, const u8* sets, u32 s
     if (!copy)
         return false;
     memcpy(copy, sets, size);
-    rs->variants[rs->variant_count++] = {key, copy, size, quad_mask, desktop, blob};
+    rs->variants[rs->variant_count++] = {key, copy, size, desktop, blob};
     // Each variant means root signature switches between draws: worth knowing when there are many.
     u32 n = rs->variant_count;
     if (n >= 16 && (n & (n - 1)) == 0)
@@ -130,11 +130,11 @@ static bool add_variant(ConsoleRootSignature* rs, u64 key, const u8* sets, u32 s
 }
 
 ID3D12RootSignature* console_root_signature_desktop(ConsoleRootSignature* rs, const SamplerSet* sets,
-                                                    u32 set_count, bool quad_mask, ID3DBlob** serialized) {
+                                                    u32 set_count, ID3DBlob** serialized) {
     u32 samplers = 0;
     for (u32 i = 0; i < set_count; i++)
         samplers += sets[i].count;
-    if (!samplers && !quad_mask) {
+    if (!samplers) {
         if (serialized)
             *serialized = rs->desktop_blob;
         return rs->desktop;
@@ -154,20 +154,19 @@ ID3D12RootSignature* console_root_signature_desktop(ConsoleRootSignature* rs, co
     u64 key = 0xcbf29ce484222325ull; // FNV-1a
     for (u32 b = 0; b < size; b++)
         key = (key ^ flat[b]) * 0x100000001b3ull;
-    key = (key ^ (u64)quad_mask) * 0x100000001b3ull;
 
     AcquireSRWLockExclusive(&rs->variant_lock);
     ID3D12RootSignature* desktop = nullptr;
     ID3DBlob* blob = nullptr;
     for (u32 i = 0; i < rs->variant_count && !desktop; i++) {
         const ConsoleRootSignature::SignatureVariant& v = rs->variants[i];
-        if (v.key == key && v.quad_mask == quad_mask && v.sets_size == size && memcmp(v.sets, flat, size) == 0) {
+        if (v.key == key && v.sets_size == size && memcmp(v.sets, flat, size) == 0) {
             desktop = v.desktop;
             blob = v.blob;
         }
     }
-    if (!desktop && SUCCEEDED(create_desktop_signature(rs, sets, set_count, quad_mask, &desktop, &blob)) &&
-        !add_variant(rs, key, flat, size, quad_mask, desktop, blob)) {
+    if (!desktop && SUCCEEDED(create_desktop_signature(rs, sets, set_count, &desktop, &blob)) &&
+        !add_variant(rs, key, flat, size, desktop, blob)) {
         LOG_E("d3d12", "out of memory for a root signature variant");
         gpu_retire(desktop);
         blob->Release();
@@ -260,7 +259,7 @@ static void console_layout(const D3D12_ROOT_SIGNATURE_DESC1& desc, ConsoleRootLa
 // The desktop signature translated shaders use: user data as root constants, then the root
 // descriptors, the console's static samplers, programs' inline samplers, and directly indexed heaps.
 static HRESULT create_desktop_signature(ConsoleRootSignature* rs, const SamplerSet* sets, u32 set_count,
-                                        bool quad_mask, ID3D12RootSignature** out, ID3DBlob** serialized) {
+                                        ID3D12RootSignature** out, ID3DBlob** serialized) {
     const D3D12_ROOT_SIGNATURE_DESC1& desc = *rs->desc;
     // The user data image starts at s0; compute shaders put root parameters lower than graphics ones,
     // so the image covers the graphics layout, the longer one.
@@ -337,25 +336,6 @@ static HRESULT create_desktop_signature(ConsoleRootSignature* rs, const SamplerS
             rs->misses_parameter = (s8)count++;
         else
             rs->directory_parameter = (s8)count++;
-        dwords += 2;
-    }
-    // Variants for pixel shaders under a per-pixel quad sample mask add its two dwords last, so every
-    // other parameter keeps its place (ShaderInfo::ps_quad_mask). Same place in each: after the rest,
-    // which every variant lays out alike.
-    if (quad_mask) {
-        if (dwords + 2 > 64) {
-            LOG_W_ONCE("d3d12", "root signature: no room for a quad sample mask (%u dwords); draws under "
-                                "per-pixel sample masks keep every pixel",
-                       dwords);
-            return E_INVALIDARG;
-        }
-        D3D12_ROOT_PARAMETER1& p = params[count];
-        p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        p.Constants.Num32BitValues = 2;
-        p.Constants.ShaderRegister = 0;
-        p.Constants.RegisterSpace = SHADER_QUAD_MASK_SPACE;
-        p.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        rs->quad_parameter = (s8)count++;
         dwords += 2;
     }
     if (directory && rs->directory_parameter < 0)
@@ -478,8 +458,7 @@ HRESULT console_create_root_signature(ConsoleDevice* device, const void* blob, u
     rs->layout = layout;
     // Without a desktop signature the title still gets its object; draws using it are skipped.
     InitializeSRWLock(&rs->variant_lock);
-    rs->quad_parameter = -1;
-    if (SUCCEEDED(create_desktop_signature(rs, nullptr, 0, false, &rs->desktop, &rs->desktop_blob)))
+    if (SUCCEEDED(create_desktop_signature(rs, nullptr, 0, &rs->desktop, &rs->desktop_blob)))
         console_private(rs)->desktop = rs->desktop; // the object owns it from here
     u32 constants = 0;
     for (u32 i = 0; i < rs->desc->NumParameters && i < ROOT_MAX_PARAMETERS; i++) {

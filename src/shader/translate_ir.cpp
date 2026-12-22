@@ -704,17 +704,10 @@ static DxilResource user_data_resource(const Translator& t) {
     r.kind = DXIL_KIND_CBUFFER;
     r.space = 100;
     r.count = 1;
-    r.size = (t.info->user_sgprs + 3) / 4 * 16;
-    return r;
-}
-
-static DxilResource quad_mask_resource() {
-    DxilResource r = {};
-    r.resource_class = DXIL_CLASS_CBV;
-    r.kind = DXIL_KIND_CBUFFER;
-    r.space = SHADER_QUAD_MASK_SPACE;
-    r.count = 1;
-    r.size = 16;
+    u32 dwords = t.info->user_sgprs;
+    if (t.info->ps_quad_mask && dwords < SHADER_QUAD_MASK_SLOT + 2)
+        dwords = SHADER_QUAD_MASK_SLOT + 2;
+    r.size = (dwords + 3) / 4 * 16;
     return r;
 }
 
@@ -768,11 +761,10 @@ IrVal ti_user_data(IrTranslator& x, u32 slot) {
 }
 
 IrVal ti_quad_sample_mask(IrTranslator& x, IrVal px, IrVal py) {
-    x.uses_quad_mask = true;
-    IrVal handle = binding_handle(x, quad_mask_resource());
-    IrVal row = x.dx(DXOP_CBufferLoadLegacy, IR_I32, handle, x.k(0));
     // Pixels (0,0) and (1,0) of the quad are the first dword's halves, (0,1) and (1,1) the second's.
-    IrVal pair = x.sel(x.nonzero(x.band(py, x.k(1))), ir_extract(x.m, row, 1), ir_extract(x.m, row, 0));
+    IrVal upper = ti_user_data(x, SHADER_QUAD_MASK_SLOT);
+    IrVal lower = ti_user_data(x, SHADER_QUAD_MASK_SLOT + 1);
+    IrVal pair = x.sel(x.nonzero(x.band(py, x.k(1))), lower, upper);
     return x.sel(x.nonzero(x.band(px, x.k(1))), x.lshri(pair, 16u), x.band(pair, x.k(0xFFFFu)));
 }
 
@@ -2912,13 +2904,11 @@ static bool describe(IrTranslator& x) {
     u64 flags = 0;
     if (!module_flags(x.m, raw, &flags, &reads_user_data))
         return false;
-    if (reads_user_data && t.info->user_sgprs)
+    if (reads_user_data && (t.info->user_sgprs || t.info->ps_quad_mask))
         d.resources[n++] = user_data_resource(t);
     if (x.uses_shadow) {
         d.resources[n++] = shadow_resource();
     }
-    if (x.uses_quad_mask)
-        d.resources[n++] = quad_mask_resource();
     if (t.out->uses_address_directory)
         d.resources[n++] = directory_resource(false);
     if (t.out->uses_miss_record)

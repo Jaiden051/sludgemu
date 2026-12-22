@@ -2172,7 +2172,7 @@ static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool ur
     u32 set_count = program_samplers(pso, v->outputs.quad_mask ? pso->quad_program : pso->programs[1], sets);
     ID3DBlob* serialized = nullptr;
     ID3D12RootSignature* signature =
-        console_root_signature_desktop(pso->root_signature, sets, set_count, v->outputs.quad_mask != 0, &serialized);
+        console_root_signature_desktop(pso->root_signature, sets, set_count, &serialized);
     if (signature && serialized && pso->compute)
         note_compute_pipeline(pso, serialized, 0);
     if (!signature) {
@@ -2836,7 +2836,7 @@ static void note_compute_pipeline_now(ConsolePipelineState* pso, u32 flags) {
     if (p && p->binary.sampler_count)
         sets[set_count++] = {p->binary.samplers, p->binary.sampler_count, D3D12_SHADER_VISIBILITY_ALL};
     ID3DBlob* serialized = nullptr;
-    console_root_signature_desktop(pso->root_signature, sets, set_count, false, &serialized);
+    console_root_signature_desktop(pso->root_signature, sets, set_count, &serialized);
     if (serialized)
         note_compute_pipeline(pso, serialized, 0, flags);
 }
@@ -2971,7 +2971,7 @@ static void record_undrawn_job(void* context) {
         SamplerSet sets[PIPELINE_PROGRAMS];
         u32 set_count = program_samplers(pso, pso->programs[1], sets);
         ID3DBlob* serialized = nullptr;
-        console_root_signature_desktop(pso->root_signature, sets, set_count, false, &serialized);
+        console_root_signature_desktop(pso->root_signature, sets, set_count, &serialized);
         u64 signature =
             serialized ? book_hash(serialized->GetBufferPointer(), serialized->GetBufferSize()) : 0;
         bool wanted = false;
@@ -3070,7 +3070,7 @@ static void prepare_job(void* context) {
         SamplerSet sets[PIPELINE_PROGRAMS];
         u32 set_count = program_samplers(pso, pixel, sets);
         ID3DBlob* serialized = nullptr;
-        console_root_signature_desktop(pso->root_signature, sets, set_count, quad, &serialized);
+        console_root_signature_desktop(pso->root_signature, sets, set_count, &serialized);
         u32 worker = gpu_job_worker();
         for (u32 i = 0; i < job->count; i++) {
             u64 key = store_key(pso, job->outputs[i], serialized);

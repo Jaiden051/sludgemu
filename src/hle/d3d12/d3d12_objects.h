@@ -317,7 +317,7 @@ struct ListState {
     bool has_sample_mask_x;
     u16 sample_mask_x;
     u64 quad_sample_mask_x;  // as OMSetSampleMaskX gave it: 16 bits per pixel of a 2x2 quad
-    bool resolved_quad_mask; // the resolved graphics pipeline reads quad_sample_mask_x (root constants)
+    bool resolved_quad_mask; // the resolved graphics pipeline reads quad_sample_mask_x (user data)
     // Variable rate shading: the base rate and combiners (1x1, passthrough when never set), the
     // shading rate image (borrowed: the title keeps it alive while lists use it).
     bool has_shading_rate;
@@ -1049,7 +1049,6 @@ struct ConsoleRootSignature {
     s8 shadow_parameter;                       // the descriptor shadow's root SRV, or -1 (no room)
     s8 directory_parameter;                    // the address directory's root SRV, or -1
     s8 misses_parameter;                       // the directory's miss record's root UAV, or -1
-    s8 quad_parameter; // quad sample mask variants: the mask's root constants (ShaderInfo::ps_quad_mask), or -1
 
     // Desktop signatures that also carry pipelines' inline samplers: one per distinct set of sampler
     // sets, found by hash and told apart by the sets themselves (kept flattened, see
@@ -1061,7 +1060,6 @@ struct ConsoleRootSignature {
         u64 key;
         u8* sets;
         u32 sets_size;
-        bool quad_mask; // with the quad sample mask's root constants
         ID3D12RootSignature* desktop;
         ID3DBlob* blob; // serialized
     }* variants;
@@ -1074,13 +1072,11 @@ struct SamplerSet {
     D3D12_SHADER_VISIBILITY visibility;
 };
 
-// The desktop signature for pipelines whose programs have these inline samplers, and with `quad_mask` the
-// root constants of a per-pixel quad sample mask (ShaderInfo::ps_quad_mask, at rs->quad_parameter): the
-// translated signature itself without either. Nullptr (logged) if it can't be made. `serialized`, if
-// given, gets its serialized form (owned by `rs`).
+// The desktop signature for pipelines whose programs have these inline samplers: the translated signature
+// itself without any. Nullptr (logged) if it can't be made. `serialized`, if given, gets its serialized form
+// (owned by `rs`).
 ID3D12RootSignature* console_root_signature_desktop(ConsoleRootSignature* rs, const SamplerSet* sets,
-                                                    u32 set_count, bool quad_mask,
-                                                    ID3DBlob** serialized = nullptr);
+                                                    u32 set_count, ID3DBlob** serialized = nullptr);
 
 void console_root_signature_init();
 

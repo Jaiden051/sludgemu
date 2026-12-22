@@ -109,10 +109,13 @@ static bool bind_pipeline(ConsoleCommandList* self, bool graphics, ID3D12Pipelin
         s.bound = desktop;
     }
     list_flush_user_data(self, graphics);
-    // Quad sample mask variants read the draw's quad mask (two dwords) after the rest of the root arguments.
-    if (graphics && s.resolved_quad_mask) {
-        u32 quad[2] = {(u32)s.quad_sample_mask_x, (u32)(s.quad_sample_mask_x >> 32)};
-        self->desktop->SetGraphicsRoot32BitConstants((UINT)s.pipeline->root_signature->quad_parameter, 2, quad, 0);
+    // Quad sample mask variants read the draw's quad mask, in user data no root parameter takes.
+    if (graphics && s.resolved_quad_mask && s.emitted_user_data[0].valid) {
+        u32* emitted = &s.emitted_user_data[0].image[SHADER_QUAD_MASK_SLOT];
+        if (memcmp(emitted, &s.quad_sample_mask_x, 8) != 0) {
+            memcpy(emitted, &s.quad_sample_mask_x, 8);
+            self->desktop->SetGraphicsRoot32BitConstants(0, 2, emitted, SHADER_QUAD_MASK_SLOT);
+        }
     }
     if (!self->table_unplaced)
         return true;

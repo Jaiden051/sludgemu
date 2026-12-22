@@ -211,9 +211,9 @@ struct ShaderInfo {
     u8 vgpr_blocks; // encoded packet VGPRS + 1; translated using the program's wave size
     // Pixel shaders of pipelines drawn under a per-pixel sample mask (OMSetSampleMaskX gives each pixel of a
     // 2x2 quad a mask of its own, which desktop sample masks can't): 1 to read the draw's quad mask from
-    // root constants (b0 space SHADER_QUAD_MASK_SPACE: the masks of pixels (0,0), (1,0), (0,1), (1,1), 16
-    // bits each, in two dwords) and drop the pixels it leaves no sample of. 0 elsewhere. It sits where the
-    // struct had padding, so programs translated without it keep their keys and stored entries.
+    // the user data's SHADER_QUAD_MASK_SLOT (the masks of pixels (0,0), (1,0), (0,1), (1,1), 16 bits each, in
+    // two dwords) and drop the pixels it leaves no sample of. 0 elsewhere. It sits where the struct had
+    // padding, so programs translated without it keep their keys and stored entries.
     u8 ps_quad_mask;
     // Pixel shaders: the number type of each render target the pipeline is made for, 2 bits per target (0
     // float, unorm or snorm; 1 unsigned integer; 2 signed integer). 32-bit exports carry an integer target's
@@ -254,6 +254,11 @@ struct ShaderInfo {
 // group_id.x + group_id.y * SHADER_MESH_GROUP_ROW + user data slot 0 (a base for dispatches split into
 // several, else 0): console dispatches launch more groups along X than desktop ones take.
 #define SHADER_MESH_GROUP_ROW 65535
+
+// User data dwords (two) of a draw's per-pixel quad sample mask (ShaderInfo::ps_quad_mask). Root parameters
+// of graphics programs start past them and programs get 0 for the registers there. In root constants of
+// their own they would need another root signature, for which drivers compile the other stage again.
+#define SHADER_QUAD_MASK_SLOT 4
 
 // A sampler built into the program: console code can sample with a sampler descriptor made from
 // constants (static samplers are compiled that way). Decoded to D3D12 terms (filter, address modes,
@@ -414,7 +419,6 @@ enum ShadowElement : u32 {
 #define SHADER_RT_LEAF_ORDER          1u
 #define SHADER_DIRECTORY_DESCRIPTORS     0xFFFFu
 #define SHADER_DIRECTORY_SPACE           104
-#define SHADER_QUAD_MASK_SPACE           105 // b0: a draw's per-pixel quad sample mask (ShaderInfo::ps_quad_mask)
 #define SHADER_DIRECTORY_PAGE_SHIFT      16
 #define SHADER_DIRECTORY_GRANULE_SHIFT   31
 #define SHADER_DIRECTORY_GRANULES        512 // title GPU addresses below 1 TiB

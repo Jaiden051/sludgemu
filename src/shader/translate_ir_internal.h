@@ -56,7 +56,7 @@ struct TiConversion {
     IrVal value;
 };
 
-#define TI_MAX_HOISTED    16 // masks one vector instruction reads as data
+#define TI_MAX_HOISTED          16 // masks one vector instruction reads as data
 #define TI_MAX_WAVE_CACHE       16
 #define TI_MAX_KIND_CACHE       16 // descriptors whose view kind one program block tests
 #define TI_MAX_WRITE_MISS_CACHE 16 // (descriptor, active) pairs already checked in one program block
@@ -156,11 +156,11 @@ struct IrTranslator {
     IrVar capped_info;       // loop_cap_info of its cap
     IrVar capped_compare[3]; // the way out's compare: its operands, one more than its code offset (or 0s)
     IrVar capped_hit;        // multi-wave groups with s_barrier: wave hit a cap and breaks enclosing loops
-    bool break_at_cap;       // multi-wave groups with s_barrier: break out of capped loops instead of returning
-    IrVar float_mode; // MODE bits 7:0; scalar writes follow the shader's control flow
-    u8 float_mode_init;      // initial MODE bits 7:0
-    bool float_mode_const;   // no instruction in the program modifies MODE bits 7:0
-    bool capped_compares;    // some latch has one (the capped block notes them)
+    bool break_at_cap;     // multi-wave groups with s_barrier: break out of capped loops instead of returning
+    IrVar float_mode;      // MODE bits 7:0; scalar writes follow the shader's control flow
+    u8 float_mode_init;    // initial MODE bits 7:0
+    bool float_mode_const; // no instruction in the program modifies MODE bits 7:0
+    bool capped_compares;  // some latch has one (the capped block notes them)
     // The program's ends jump to the exit block rather than return where they are: graphics stages that
     // store their outputs there, and mesh shaders with a capped loop (see emit_capped).
     bool ends_at_exit;
@@ -177,9 +177,9 @@ struct IrTranslator {
     IrVal raw_lane;     // raw WaveGetLaneIndex (0..63 on Wave64); equals `lane` unless mesh_subwave
     IrVal subwave_base; // raw_lane & 32u (0 or 32) when mesh_subwave, else IR_NONE
     IrVal thread[2];    // the console flat thread index of each half's lane
-    IrArray lds;     // groupshared memory, program_lds_bytes / 4 dwords; ~0u without LDS
-    u32 lds_dwords;  // its size, which LDS accesses are bounded to (see translate_ir_memory.cpp)
-    bool lds_wraps;  // accesses past the end start over (see ti_geometry_lds)
+    IrArray lds;        // groupshared memory, program_lds_bytes / 4 dwords; ~0u without LDS
+    u32 lds_dwords;     // its size, which LDS accesses are bounded to (see translate_ir_memory.cpp)
+    bool lds_wraps;     // accesses past the end start over (see ti_geometry_lds)
 
     // How the program orders memory between waves (plan_memory_ordering, before building): the DXIL
     // barrier bits that fence unordered access memory where the program syncs or invalidates caches (0 when
@@ -265,7 +265,6 @@ struct IrTranslator {
     // Root-bound resources the program uses (root descriptors are t.root_used; user data is declared where
     // a read of it survives ir_optimize).
     bool uses_shadow;
-    bool uses_quad_mask; // reads the draw's quad sample mask (ShaderInfo::ps_quad_mask)
     u32 inline_samplers_used; // by index
 
     // Mesh shaders (translate_ir_mesh.cpp): each vertex output's element in desc->outputs (0xFF where the
@@ -411,13 +410,13 @@ void ti_rt_emit(IrTranslator& x, u32 query);
 void ti_rt_cap_feeds(IrTranslator& x);
 bool ti_rt_fed_intersection(IrTranslator& x, const RdnaInst& in);
 
-// `f` as a 16-bit float in the low bits, rounded on the bits toward zero (`rtz`) or to nearest even. The host's
-// own conversion (LegacyF32ToF16) may round as it likes, and drivers round toward zero; the console rounds 16-bit
-// results as MODE says. f32 denormals read as zero, an overflow is infinity to nearest (the largest half toward
-// zero), a NaN keeps the top of its payload, quieted.
+// `f` as a 16-bit float in the low bits, rounded on the bits toward zero (`rtz`) or to nearest even. The
+// host's own conversion (LegacyF32ToF16) may round as it likes, and drivers round toward zero; the console
+// rounds 16-bit results as MODE says. f32 denormals read as zero, an overflow is infinity to nearest (the
+// largest half toward zero), a NaN keeps the top of its payload, quieted.
 IrVal ti_f16_bits(IrTranslator& x, IrVal f, bool rtz);
-// A 16-bit float result from f32 `f` (the exact result of halves, or a value narrowed), rounded as MODE says at
-// this point of the program (round16).
+// A 16-bit float result from f32 `f` (the exact result of halves, or a value narrowed), rounded as MODE says
+// at this point of the program (round16).
 IrVal ti_f16_narrow(IrTranslator& x, IrVal f);
 // Float to integer as the console converts: NaN 0, saturating, rounding toward zero (translate_ir_alu.cpp).
 IrVal ti_f32_to_u32(IrTranslator& x, IrVal v);
@@ -466,9 +465,10 @@ IrVal ti_exec_cond(IrTranslator& x);
 
 IrVal ti_mask_bits(IrTranslator& x, IrVal mask, u32 part = 0); // a broadcast mask as 32 bits (.x or .y)
 IrVal ti_wave_any(IrTranslator& x, IrVal cond);                // WaveAnyTrue of an i1
-IrVal ti_ballot_for(IrTranslator& x, IrVal cond);              // active-lane ballot bits of an i1, part-selected
-IrVal ti_first_in_ballot(IrTranslator& x, IrVal bits);         // this lane holds the ballot's first set bit
-IrVal ti_first_active_lane(IrTranslator& x, IrVal cond);       // first active lane of a per-lane predicate (one per wave)
+IrVal ti_ballot_for(IrTranslator& x, IrVal cond);      // active-lane ballot bits of an i1, part-selected
+IrVal ti_first_in_ballot(IrTranslator& x, IrVal bits); // this lane holds the ballot's first set bit
+IrVal ti_first_active_lane(IrTranslator& x,
+                           IrVal cond); // first active lane of a per-lane predicate (one per wave)
 // WaveReadLaneAt(value, lane) (i32): reused for the same value and lane in a block, and a constant read
 // from any lane is itself. Lane reads run in every lane of the desktop wave: a lane may only be read while
 // it takes part (keep them out of guards).
