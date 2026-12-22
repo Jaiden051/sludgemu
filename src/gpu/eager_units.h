@@ -23,7 +23,9 @@
 // lazy, see gpu_page_tables_tracked_writes).
 
 // Eager units at most at a time: gpu_eager_add hands out slots 1..GPU_EAGER_SLOTS.
-#define GPU_EAGER_SLOTS 1024u
+#define GPU_EAGER_SLOTS 1536u
+// Slots kept free by making idle pages lazy again, so that a page to be made eager finds one at once.
+#define GPU_EAGER_SPARE 32u
 
 // Makes the slot table and the passes; once, after gpu_directory_init. Logged and left without on failure
 // (no unit is ever made eager then).
@@ -56,8 +58,9 @@ void gpu_eager_remove(u32 slot);
 // The CPU wrote the 4 KiB parts `parts` of the unit in `slot` since the last flush of the page tables (or
 // they joined its reach): they are synced with the next gpu_eager_record (instead of an upload).
 void gpu_eager_merge(u32 slot, u16 parts = 0xFFFFu);
-// Where every slot is taken: the page of the slot whose last merge (or its taking) is the longest ago, at
-// least `idle_ms`, for the caller to make lazy again. 0 where a slot is free or none is idle that long.
+// Where fewer than GPU_EAGER_SPARE slots are free: the page of the slot whose last merge (or its taking) is
+// the longest ago, at least `idle_ms`, for the caller to make lazy again. 0 where enough slots are free or
+// none is idle that long.
 u64 gpu_eager_idle_page(u32 idle_ms);
 
 // For the page tables' flush: whether gpu_eager_record has anything to record.
