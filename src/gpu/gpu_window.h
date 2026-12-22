@@ -103,8 +103,9 @@ bool gpu_window_translate(u64 address, u64 size, GpuAddress* out);
 // otherwise they are in no block, and a range holding one fails.
 bool gpu_translate_contiguous(u64 address, u64 size, bool bind, GpuAddress* out);
 
-// The same, but physical memory is reached only through a chunk window already open: for callers that
-// can read title memory themselves rather than pin a whole chunk for the GPU.
+// The same, but physical memory is reached only through a chunk window already open, one for uploads alone
+// included, and the title's view of it isn't backed: for callers that read the memory once, and can do that
+// themselves rather than pin a whole chunk for the GPU.
 bool gpu_translate_open(u64 address, u64 size, GpuAddress* out);
 
 // Maximum number of 256 MiB physical chunk windows that fl=0x3 alias routing may open (guards WDDM
