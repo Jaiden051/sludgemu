@@ -12,7 +12,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unknwn.h>
 
+#include "common/array.h"
 #include "common/log.h"
 #include "common/str.h"
 #include "platform/window.h"
@@ -31,6 +33,8 @@ static const u32 GI_KIND_VIRTUAL_PAD = GI_KIND_GAMEPAD | GI_KIND_UI_NAVIGATION;
 static const u32 GI_STATUS_NO_STATUS = 0x00000000u;
 static const u32 GI_STATUS_CONNECTED = 0x00000001u;
 static const u32 GI_STATUS_INPUT_ENABLED = 0x00000002u;
+
+static const u32 GI_BLOCKING_ENUMERATION = 2;
 
 // GI_BTN_* button masks are defined in gameinput.h, shared with the pad-script parser.
 
@@ -875,6 +879,132 @@ static u64 register_token(bool has_host, u64 host_token) {
     return tok;
 }
 
+static void set_host_token(u64 token, u64 host_token) {
+    AcquireSRWLockExclusive(&g_gi_lock);
+    for (CallbackSlot& s : g_tokens)
+        if (s.in_use && s.token == token) {
+            s.has_host = true;
+            s.host_token = host_token;
+        }
+    ReleaseSRWLockExclusive(&g_gi_lock);
+}
+
+// --- Device callbacks ----------------------------------------------------------------------------
+//
+// The host calls device callbacks on a thread of its own with its lock held, which registering one takes too.
+// Titles share a lock of theirs between a callback and code that registers another: called straight from the
+// host, the two wait for each other. So what the host reports is queued, and delivered with no lock held.
+// shortcut: reading, guide button and keyboard layout callbacks still come straight from the host; queue them
+// too when a title locks in one.
+
+struct DeviceCallback {
+    u64 token; // 0: free
+    GiDeviceCallback cb;
+    void* context;
+    bool registering; // its events wait for the registration, which delivers them
+};
+
+struct DeviceEvent {
+    u64 token;
+    void* device; // referenced
+    u64 timestamp;
+    u32 current;
+    u32 previous;
+};
+
+// Guards what follows. The host's lock may be held around it, so nothing calls the host inside it.
+static SRWLOCK g_device_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE g_device_delivered = CONDITION_VARIABLE_INIT;
+static DeviceCallback g_device_callbacks[TOKEN_SLOTS];
+static Array<DeviceEvent> g_device_events;
+static u64 g_device_delivering; // the token whose callback the pool runs, or 0
+static DWORD g_device_delivery_thread;
+
+static DeviceCallback* find_device_callback_locked(u64 token) {
+    for (DeviceCallback& c : g_device_callbacks)
+        if (c.token == token)
+            return &c;
+    return nullptr;
+}
+
+// Takes the oldest event of `token`'s, or of any registered callback with 0. Drops those of callbacks gone.
+static bool take_device_event_locked(u64 token, DeviceEvent* event, DeviceCallback* callback) {
+    for (u32 i = 0; i < g_device_events.count; i++) {
+        const DeviceCallback* c = find_device_callback_locked(g_device_events[i].token);
+        if (c && (token ? c->token != token : c->registering))
+            continue;
+        *event = g_device_events[i];
+        *callback = c ? *c : DeviceCallback{};
+        g_device_events.count--;
+        memmove(&g_device_events[i], &g_device_events[i] + 1,
+                (g_device_events.count - i) * sizeof(DeviceEvent));
+        return true;
+    }
+    return false;
+}
+
+static void call_device_callback(const DeviceEvent& e, const DeviceCallback& c) {
+    if (c.cb)
+        c.cb(e.token, c.context, e.device, e.timestamp, e.current, e.previous);
+    ((IUnknown*)e.device)->Release();
+}
+
+// One pool thread at a time delivers, in order.
+static void CALLBACK deliver_device_events(PTP_CALLBACK_INSTANCE, void*) {
+    AcquireSRWLockExclusive(&g_device_lock);
+    DeviceEvent event;
+    DeviceCallback callback;
+    while (!g_device_delivering && take_device_event_locked(0, &event, &callback)) {
+        g_device_delivering = event.token;
+        g_device_delivery_thread = GetCurrentThreadId();
+        ReleaseSRWLockExclusive(&g_device_lock);
+        call_device_callback(event, callback);
+        AcquireSRWLockExclusive(&g_device_lock);
+        g_device_delivering = 0;
+        WakeAllConditionVariable(&g_device_delivered);
+    }
+    ReleaseSRWLockExclusive(&g_device_lock);
+}
+
+static void schedule_device_events() {
+    if (!TrySubmitThreadpoolCallback(deliver_device_events, nullptr, nullptr))
+        LOG_E("input", "cannot deliver device callbacks (%lu)", GetLastError());
+}
+
+static void CALLBACK host_device_changed(u64, void* token, void* device, u64 timestamp, u32 current,
+                                         u32 previous) {
+    ((IUnknown*)device)->AddRef();
+    AcquireSRWLockExclusive(&g_device_lock);
+    g_device_events.push({(u64)token, device, timestamp, current, previous});
+    ReleaseSRWLockExclusive(&g_device_lock);
+    schedule_device_events();
+}
+
+// No call of the callback starts after this.
+static void remove_device_callback(u64 token) {
+    AcquireSRWLockExclusive(&g_device_lock);
+    if (DeviceCallback* c = find_device_callback_locked(token))
+        *c = {};
+    ReleaseSRWLockExclusive(&g_device_lock);
+}
+
+// Waits for a call of the callback under way, unless this is it. False if it took longer.
+static bool wait_device_callback(u64 token, u64 timeout_us) {
+    u64 start = GetTickCount64(), timeout = timeout_us / 1000;
+    AcquireSRWLockExclusive(&g_device_lock);
+    bool done;
+    while (!(done = g_device_delivering != token || g_device_delivery_thread == GetCurrentThreadId())) {
+        u64 waited = GetTickCount64() - start;
+        if (waited >= timeout)
+            break;
+        u64 left = timeout - waited;
+        SleepConditionVariableSRW(&g_device_delivered, &g_device_lock,
+                                  left < INFINITE ? (DWORD)left : INFINITE, 0);
+    }
+    ReleaseSRWLockExclusive(&g_device_lock);
+    return done;
+}
+
 static HRESULT WINAPI gi_RegisterReadingCallback(WrapperGameInput*, void* device, u32 input_kind,
                                                  f32 threshold, void* context, void* cb, u64* out_token) {
     if (g_host_gi && device != &g_virtual_gamepad) {
@@ -900,18 +1030,35 @@ static HRESULT WINAPI gi_RegisterDeviceCallback(WrapperGameInput*, void* device,
     if (!cb)
         return E_INVALIDARG;
 
-    bool has_host = false;
-    u64 host_tok = 0;
-    if (g_host_gi && device != &g_virtual_gamepad) {
-        HRESULT hr = g_host_gi->vtbl->RegisterDeviceCallback(g_host_gi, device, input_kind, status_filter,
-                                                             enum_kind, context, cb, &host_tok);
-        if (SUCCEEDED(hr))
-            has_host = true;
-    }
-
-    u64 tok = register_token(has_host, host_tok);
+    u64 tok = register_token(false, 0);
     if (out_token)
         *out_token = tok;
+    if (g_host_gi && device != &g_virtual_gamepad) {
+        AcquireSRWLockExclusive(&g_device_lock);
+        DeviceCallback* c = find_device_callback_locked(0);
+        if (c)
+            *c = {tok, cb, context, true};
+        ReleaseSRWLockExclusive(&g_device_lock);
+        u64 host_tok = 0;
+        if (c && SUCCEEDED(g_host_gi->vtbl->RegisterDeviceCallback(g_host_gi, device, input_kind,
+                                                                   status_filter, enum_kind, (void*)tok,
+                                                                   host_device_changed, &host_tok)))
+            set_host_token(tok, host_tok);
+        // A blocking enumeration's callbacks have run when the registration returns.
+        AcquireSRWLockExclusive(&g_device_lock);
+        DeviceEvent event;
+        DeviceCallback callback;
+        while (enum_kind == GI_BLOCKING_ENUMERATION && take_device_event_locked(tok, &event, &callback)) {
+            ReleaseSRWLockExclusive(&g_device_lock);
+            call_device_callback(event, callback);
+            AcquireSRWLockExclusive(&g_device_lock);
+        }
+        c = find_device_callback_locked(tok);
+        if (c)
+            c->registering = false;
+        ReleaseSRWLockExclusive(&g_device_lock);
+        schedule_device_events();
+    }
 
     if ((device == nullptr || device == &g_virtual_gamepad) && (input_kind & GI_KIND_VIRTUAL_PAD) &&
         (status_filter & GI_STATUS_CONNECTED) && enum_kind != 0) {
@@ -961,6 +1108,7 @@ static HRESULT WINAPI gi_RegisterKeyboardLayoutCallback(WrapperGameInput*, void*
 }
 
 static void WINAPI gi_StopCallback(WrapperGameInput*, u64 token) {
+    remove_device_callback(token);
     bool has_host = false;
     u64 host_tok = 0;
     AcquireSRWLockShared(&g_gi_lock);
@@ -977,6 +1125,7 @@ static void WINAPI gi_StopCallback(WrapperGameInput*, u64 token) {
 }
 
 static bool WINAPI gi_UnregisterCallback(WrapperGameInput*, u64 token, u64 timeout_us) {
+    remove_device_callback(token);
     bool has_host = false;
     u64 host_tok = 0;
     AcquireSRWLockExclusive(&g_gi_lock);
@@ -990,7 +1139,8 @@ static bool WINAPI gi_UnregisterCallback(WrapperGameInput*, u64 token, u64 timeo
     }
     ReleaseSRWLockExclusive(&g_gi_lock);
     if (has_host && g_host_gi)
-        return g_host_gi->vtbl->UnregisterCallback(g_host_gi, host_tok, timeout_us);
+        return g_host_gi->vtbl->UnregisterCallback(g_host_gi, host_tok, timeout_us) &&
+               wait_device_callback(token, timeout_us);
     return true;
 }
 
@@ -1154,8 +1304,9 @@ static void CALLBACK pad_changed(u64, void*, void* device, u64, u32 current, u32
 static void watch_gamepads() {
     // Process-lifetime host GameInput object. Enumerate already connected devices before returning.
     u64 token;
-    HRESULT hr = g_host_gi->vtbl->RegisterDeviceCallback(g_host_gi, nullptr, GI_KIND_GAMEPAD,
-        GI_STATUS_CONNECTED, 2 /* GameInputBlockingEnumeration */, nullptr, pad_changed, &token);
+    HRESULT hr =
+        g_host_gi->vtbl->RegisterDeviceCallback(g_host_gi, nullptr, GI_KIND_GAMEPAD, GI_STATUS_CONNECTED,
+                                                GI_BLOCKING_ENUMERATION, nullptr, pad_changed, &token);
     if (FAILED(hr))
         LOG_W("input", "GameInput association registration failed (0x%08lx)", (unsigned long)hr);
 }
