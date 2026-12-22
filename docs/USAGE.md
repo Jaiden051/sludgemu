@@ -168,10 +168,11 @@ which can freeze the picture for several seconds. To avoid that, launch once wit
 `--warm-all-pipelines` after a session that reached gameplay. Without a time limit,
 it prepares the compute pipelines the title has created so far, and one graphics
 pipeline for each large shader: drivers keep compiled shaders, and make other
-pipelines of the same ones in milliseconds. For 3,300 graphics pipelines that took
-19 minutes on a laptop and 3.5 GB in the driver's shader cache, once per driver and
-shader generation. Close the window to stop: what is done is kept, and a later
-launch with the option goes on with the rest.
+pipelines of the same ones in milliseconds. For 5,500 graphics pipelines that took
+17 minutes on a laptop and 3 GB in the driver's shader cache, once per driver and
+shader generation. Launching with the option again checks that the driver still has
+them all, in under a minute, and makes what it lost. Close the window to stop: what
+is done is kept, and a later launch with the option goes on with the rest.
 
 ## Output locations
 

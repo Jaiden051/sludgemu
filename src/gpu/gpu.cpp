@@ -786,11 +786,11 @@ IDXGIFactory6* gpu_factory() {
     return g_factory;
 }
 
-bool gpu_reopen_device() {
+bool gpu_close_device() {
     if (!g_device || !g_adapter || g_options.device_only)
         return false;
     if (streamline_active()) {
-        LOG_E("gpu", "cannot make the device again under Streamline (its proxies hold the device)");
+        LOG_E("gpu", "cannot release the device under Streamline (its proxies hold the device)");
         return false;
     }
     if (g_removal_wait) {
@@ -825,8 +825,14 @@ bool gpu_reopen_device() {
     ULONG rem = g_device->Release();
     g_device = nullptr;
     if (rem != 0)
-        LOG_W("gpu", "reopening D3D12 device after pipeline warm-up: %lu references remained on the previous device",
+        LOG_W("gpu", "%lu references remained on the D3D12 device released for the pipeline warm-up",
               (unsigned long)rem);
+    return true;
+}
+
+bool gpu_reopen_device() {
+    if (!g_adapter || g_options.device_only || (g_device && !gpu_close_device()))
+        return false;
     ID3D12Device13* fresh = nullptr;
     HRESULT hr = D3D12CreateDevice(g_adapter, D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(&fresh));
     if (FAILED(hr) || !fresh) {
@@ -838,7 +844,7 @@ bool gpu_reopen_device() {
         route_debug_messages(g_device);
     watch_for_removal(g_device);
     static_samplers_rebind(g_device);
-    LOG_I("gpu", "reopened D3D12 device after pipeline warm-up (old refs left: %lu)", (unsigned long)rem);
+    LOG_I("gpu", "reopened D3D12 device after pipeline warm-up");
     return true;
 }
 

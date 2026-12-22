@@ -25,8 +25,12 @@ const GpuOptions& gpu_options();
 // adapter exists.
 ID3D12Device13* gpu_device();
 IDXGIFactory6* gpu_factory();
-// Releases and recreates the desktop D3D12 device after pipeline warm-up (before any queues or title
-// D3D12 objects exist) so the driver's disk pipeline cache picks up entries written by warm-up helpers.
+// Releases the desktop D3D12 device while the pipeline warm-up's helpers work (before any queue or title
+// D3D12 object exists): a driver may give each process with a device a disk cache file of its own, and
+// this one's must be free for a helper to fill. gpu_device() is nullptr until gpu_reopen_device.
+bool gpu_close_device();
+// Creates the device again (releasing it first if it is open), so that the driver's disk cache picks up
+// what the helpers wrote.
 bool gpu_reopen_device();
 // Releases the D3D12 device and DXGI objects created with GpuOptions::device_only so user-mode drivers
 // flush their shader disk cache cleanly before a warm-up helper process exits.
