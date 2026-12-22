@@ -4,6 +4,7 @@
 
 #include <stdarg.h>
 
+#include "shader/console_pipeline.h"
 #include "shader/rdna.h"
 #include "shader/translate.h"
 
@@ -34,6 +35,7 @@ enum TagKind : u16 {
     TAG_PC,        // code-relative constant data offset (s_getpc_b64 + offset)
     TAG_CUBE_FACE, // a v_cubeid face (VGPR); payload 1 once a cube index is folded in (index * 8 + face)
     TAG_BVH,       // computed from resource descriptors (ray tracing programs); payload: see below
+    TAG_USER_DATA, // the address of root data past the user SGPRs (see ShaderInfo::gfx7)
 };
 
 // TAG_HEAP payload bits:
@@ -205,6 +207,17 @@ inline bool sgpr_constant(const TagState& s, u32 reg, u32* value) {
 // One past the last user SGPR.
 inline u32 mesh_user_end(const ShaderInfo& info) {
     return info.user_sgpr_first + info.user_sgprs;
+}
+
+// The dwords of the user data constant buffer. GFX7 root data can go on past the user SGPRs, and end before
+// them (see ShaderInfo::gfx7).
+inline u32 user_data_dwords(const ShaderInfo& info) {
+    if (!info.gfx7)
+        return info.user_sgprs;
+    if (!info.parameter_count)
+        return 0;
+    const UserDataParameter& last = info.parameters[info.parameter_count - 1];
+    return (u32)last.sgpr + last.dwords;
 }
 
 // A pixel shader attribute read: which components, and how it is interpolated.

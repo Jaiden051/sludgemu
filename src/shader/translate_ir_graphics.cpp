@@ -747,8 +747,9 @@ void ti_graphics_prologue(IrTranslator& x) {
     bool pixel = info.stage == SHADER_PIXEL;
     // User SGPRs from the root constants; the console system values in s0..s7 have no desktop counterpart
     // and are 0 (as the rest).
+    u32 first_user = info.gfx7 ? CONSOLE_GFX7_FIRST_ROOT_SGPR : CONSOLE_FIRST_ROOT_SGPR_GRAPHICS;
     for (u32 r = 0; r < 128; r++) {
-        bool user = r >= CONSOLE_FIRST_ROOT_SGPR_GRAPHICS && r < mesh_user_end(info);
+        bool user = r >= first_user && r < mesh_user_end(info);
         ir_var_write(x.m, x.sgpr_var[r], user ? ti_user_data(x, r) : x.k(0));
     }
     // EXEC starts with the lanes that run; in pixel shaders, helper lanes are off until WQM.

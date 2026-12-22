@@ -130,6 +130,14 @@ struct VertexElement {
     u32 format; // DXGI_FORMAT
 };
 
+// An entry of ShaderInfo::gfx7_images: the descriptor's place (root parameter, index in the table) and its
+// RdnaImageDim.
+struct Gfx7Image {
+    u8 parameter;
+    u8 dim;
+    u16 index;
+};
+
 // Everything about the program that is not in its code.
 struct ShaderInfo {
     ShaderStage stage;
@@ -196,6 +204,12 @@ struct ShaderInfo {
     // compiler can't take its branches (the pipeline warm-up finds which). It sits where the struct had
     // padding, so programs translated without it keep their keys and stored entries.
     u8 cs_flat;
+    // Xbox One programs: 1 for GFX7 code. Root parameters start at s3 in every stage; those past s15 are in
+    // memory at the address in s0, s16's first. The code ends with gfx7_images Gfx7Images naming its
+    // image descriptors' dimensions, which its instructions don't hold. Both sit where the struct had
+    // padding, as above.
+    u8 gfx7;
+    u8 gfx7_images;
     // Pixel shaders: DB_SHADER_CONTROL. Bit 12 (DEPTH_BEFORE_SHADER, HLSL's [earlydepthstencil]) runs the
     // depth and stencil tests before the program, unless it exports depth, stencil or a coverage mask
     // (bits 0-2, 8): pixels the tests reject don't run it, so its unordered access stores are skipped too.

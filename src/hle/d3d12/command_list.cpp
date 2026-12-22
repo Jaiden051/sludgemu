@@ -808,6 +808,26 @@ static void emit_root_view(ID3D12GraphicsCommandList8* l, bool graphics, u8 para
         l->SetComputeRootShaderResourceView(parameter, address);
 }
 
+// Copies the image to upload memory for a root signature that takes it from there. Without memory, the user
+// data isn't valid (logged).
+static void place_user_image(ConsoleCommandList* self, const ConsoleRootSignature* rs, UserData* u) {
+    u->image_address = 0;
+    if (!rs->user_memory)
+        return;
+    u8* cpu;
+    ID3D12Resource* buffer;
+    u64 offset;
+    u32 bytes = u->image_dwords * 4u;
+    if (!console_allocator_upload(self->allocator, bytes, D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT,
+                                  &cpu, &buffer, &offset)) {
+        LOG_E("d3d12", "no upload memory for a root signature's user data");
+        u->valid = false;
+        return;
+    }
+    memcpy(cpu, u->image, bytes);
+    u->image_address = buffer->GetGPUVirtualAddress() + offset;
+}
+
 void list_build_user_data(ConsoleCommandList* self, bool graphics, UserData* out) {
     const RootArgs& args = graphics ? self->state.graphics : self->state.compute;
     const ConsoleRootSignature* rs = args.signature;
@@ -822,7 +842,7 @@ void list_build_user_data(ConsoleCommandList* self, bool graphics, UserData* out
     if (dwords)
         memset(out->image, 0, (usize)dwords * sizeof(u32));
     // Compute shaders find root parameters lower than graphics ones.
-    u32 shift = graphics ? 0 : CONSOLE_FIRST_ROOT_SGPR_GRAPHICS - CONSOLE_FIRST_ROOT_SGPR_COMPUTE;
+    u32 shift = graphics ? 0 : rs->compute_shift;
     const D3D12_ROOT_SIGNATURE_DESC1* desc = rs->desc;
     for (u32 i = 0; i < desc->NumParameters && i < ROOT_MAX_PARAMETERS; i++) {
         u32 sgpr = rs->user_sgpr[i] - shift;
@@ -851,6 +871,7 @@ void list_build_user_data(ConsoleCommandList* self, bool graphics, UserData* out
             break;
         }
     }
+    place_user_image(self, rs, out);
     // The shadow of the bound resource heap, which translated programs index like the heap.
     ConsoleDescriptorHeap* resources = self->state.heaps[0];
     if (resources && resources->shadow)
@@ -868,7 +889,10 @@ void list_emit_user_data(ID3D12GraphicsCommandList8* l, bool graphics, const Use
         const UserData::View& v = u.views[i];
         emit_root_view(l, graphics, v.parameter, v.unordered, v.address);
     }
-    if (u.image_dwords)
+    if (u.image_address)
+        graphics ? l->SetGraphicsRootConstantBufferView(0, u.image_address)
+                 : l->SetComputeRootConstantBufferView(0, u.image_address);
+    else if (u.image_dwords)
         graphics ? l->SetGraphicsRoot32BitConstants(0, u.image_dwords, u.image, 0)
                  : l->SetComputeRoot32BitConstants(0, u.image_dwords, u.image, 0);
 }
@@ -908,7 +932,7 @@ void list_flush_user_data(ConsoleCommandList* self, bool graphics) {
         const D3D12_ROOT_SIGNATURE_DESC1* desc = rs->desc;
         u32 num_params =
             desc->NumParameters < ROOT_MAX_PARAMETERS ? desc->NumParameters : ROOT_MAX_PARAMETERS;
-        u32 shift = graphics ? 0 : CONSOLE_FIRST_ROOT_SGPR_GRAPHICS - CONSOLE_FIRST_ROOT_SGPR_COMPUTE;
+        u32 shift = graphics ? 0 : rs->compute_shift;
         u32 min_dirty = emitted.image_dwords, max_dirty = 0;
         while (dirty) {
             u32 i = ctz64(dirty);
@@ -975,7 +999,12 @@ void list_flush_user_data(ConsoleCommandList* self, bool graphics) {
             }
             }
         }
-        if (min_dirty < emitted.image_dwords) {
+        if (min_dirty < emitted.image_dwords && rs->user_memory) {
+            place_user_image(self, rs, &emitted);
+            if (emitted.valid)
+                graphics ? self->desktop->SetGraphicsRootConstantBufferView(0, emitted.image_address)
+                         : self->desktop->SetComputeRootConstantBufferView(0, emitted.image_address);
+        } else if (min_dirty < emitted.image_dwords) {
             u32 count = max_dirty - min_dirty + 1;
             graphics
                 ? self->desktop->SetGraphicsRoot32BitConstants(0, count, &emitted.image[min_dirty], min_dirty)

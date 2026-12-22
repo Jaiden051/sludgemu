@@ -258,7 +258,8 @@ struct UserData {
     bool valid; // the root signature has a desktop one; nothing is set otherwise
     u8 image_dwords;
     u8 view_count;
-    u32 image[64];
+    u32 image[68];     // the most root data, after the system's SGPRs
+    u64 image_address; // the image in the allocator's upload memory (ConsoleRootSignature::user_memory), or 0
     struct View {
         u8 parameter; // desktop root parameter
         bool unordered;
@@ -1042,7 +1043,9 @@ struct ConsoleRootSignature {
 
     ConsoleRootLayout layout;                  // for shader translation
     u8 user_dwords;                            // user data dwords in the desktop root constants
-    u8 user_sgpr[ROOT_MAX_PARAMETERS];         // each parameter's first user SGPR
+    bool user_memory;                          // they are in memory instead, bound as a root CBV
+    u8 user_sgpr[ROOT_MAX_PARAMETERS];         // each parameter's first user SGPR, for graphics
+    u8 compute_shift;                          // how many SGPRs lower it is for compute
     s8 desktop_parameter[ROOT_MAX_PARAMETERS]; // root descriptors: their desktop root parameter
     u32 table_extent[ROOT_MAX_PARAMETERS];     // declared descriptor count for each table parameter
     u64 table_param_mask;                      // bit i set if parameter i is a descriptor table

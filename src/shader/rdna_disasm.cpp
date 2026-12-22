@@ -371,7 +371,7 @@ usize rdna_disassemble(const RdnaInst& in, char* out, usize size) {
         if (in.mem.idxen)
             t.put(" idxen");
         if (in.mem.offen)
-            t.put(" offen");
+            t.put(in.mem.addr64 ? " addr64" : " offen");
         if (in.mem.offset)
             t.put(" offset:%d", in.mem.offset);
         if (in.mem.glc)

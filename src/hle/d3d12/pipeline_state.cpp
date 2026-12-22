@@ -744,6 +744,17 @@ static u16 integer_targets(const D3D12_RT_FORMAT_ARRAY& targets) {
     return mask;
 }
 
+// What a container says of its program's user data: a root parameter's first user SGPR is `first_sgpr`, but
+// in Xbox One programs.
+static void container_user_data(const ConsolePipelineState* pso, const ConsoleContainerShader& shader,
+                                u32 first_sgpr, ShaderInfo* info) {
+    info->gfx7 = shader.gfx7;
+    info->gfx7_images = shader.gfx7_images;
+    console_user_data_layout(pso->root_signature->layout,
+                             shader.gfx7 ? CONSOLE_GFX7_FIRST_ROOT_SGPR : first_sgpr, info);
+    info->user_sgprs = shader.user_sgprs;
+}
+
 // The pixel program of a stream pipeline, its inputs linked to the outputs of `exporter` (the vertex or mesh
 // shader's container). Mesh pipelines (`mesh_link` not nullptr) get their ShaderInfo::mesh_param_link there.
 static bool request_stream_pixel(ConsolePipelineState* pso, const StreamPipeline& sp,
@@ -766,8 +777,7 @@ static bool request_stream_pixel(ConsolePipelineState* pso, const StreamPipeline
     info.vgpr_count = ps.vgpr_count;
     info.initial_float_mode = ps.float_mode;
     info.has_initial_float_mode = true;
-    console_user_data_layout(pso->root_signature->layout, CONSOLE_FIRST_ROOT_SGPR_GRAPHICS, &info);
-    info.user_sgprs = ps.user_sgprs;
+    container_user_data(pso, ps, CONSOLE_FIRST_ROOT_SGPR_GRAPHICS, &info);
     info.ps_input_addr = ps.ps_input_addr;
     info.ps_color_format = ps.ps_color_format;
     info.ps_db_shader_control = pixel_depth_control(ps.db_shader_control, sp.fixed.blend);
@@ -851,8 +861,7 @@ static bool request_stream_programs(ConsolePipelineState* pso, const StreamPipel
         info.wave_size = vs.wave32 ? 32 : 64;
         info.es_item_dwords = vs.es_item_dwords;
     } else {
-        console_user_data_layout(pso->root_signature->layout, CONSOLE_FIRST_ROOT_SGPR_GRAPHICS, &info);
-        info.user_sgprs = vs.user_sgprs;
+        container_user_data(pso, vs, CONSOLE_FIRST_ROOT_SGPR_GRAPHICS, &info);
     }
     info.vs_out_cntl = vs.vs_out_cntl;
     info.element_count = fixed.element_count;
@@ -922,9 +931,8 @@ static bool request_compute_program(ConsolePipelineState* pso, const D3D12_SHADE
     info.vgpr_count = c.vgpr_count;
     info.initial_float_mode = c.float_mode;
     info.has_initial_float_mode = true;
-    console_user_data_layout(pso->root_signature->layout, CONSOLE_FIRST_ROOT_SGPR_COMPUTE, &info);
+    container_user_data(pso, c, CONSOLE_FIRST_ROOT_SGPR_COMPUTE, &info);
     u32 rsrc2 = c.compute_rsrc2;
-    info.user_sgprs = c.user_sgprs;
     for (u32 i = 0; i < 3; i++)
         info.threads[i] = c.threads[i];
     info.group_id_mask = (u8)((rsrc2 >> 7) & 7) | (u8)(((rsrc2 >> 10) & 1) << 3); // TGID_X/Y/Z_EN, TG_SIZE_EN

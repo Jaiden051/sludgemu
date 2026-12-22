@@ -12,6 +12,7 @@
 #include "gpu/shader_programs.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "shader/console_container.h"
+#include "shader/rdna.h"
 #include "test.h"
 
 // shader_programs.cpp queries the device for this; the shrink/reload paths under test never branch
@@ -196,7 +197,7 @@ static u8* make_container(usize decompressed, u32 seed, bool corrupt, usize* out
         free(packed);
         return nullptr;
     }
-    const usize dxil_size = 24 + packed_size;
+    const usize dxil_size = 36 + 24 + packed_size;
     const usize total = 36 + 8 + dxil_size;
     u8* container = (u8*)calloc(1, total);
     if (!container) {
@@ -208,7 +209,8 @@ static u8* make_container(usize decompressed, u32 seed, bool corrupt, usize* out
     put_u32(container + 32, 36); // the one part's offset
     put_u32(container + 36, 0x4C495844u); // "DXIL"
     put_u32(container + 40, (u32)dxil_size);
-    u8* dxil = container + 44;
+    put_u32(container + 44 + 24, 0x54414458u); // "XDAT", a header Xbox One containers have too
+    u8* dxil = container + 44 + 36;
     put_u32(dxil, 0x48434258u); // "XBCH"
     put_u32(dxil + 4, 1);
     put_u32(dxil + 8, (u32)packed_size);
@@ -325,7 +327,80 @@ static void test_container_pool() {
     free(bad);
 }
 
+// An Xbox One container: a compute program's object (4 bytes of code at 0x268, its resource list there after)
+// that reads a 3D texture t2 through slot 5 of root parameter 1's table.
+static void test_xbox_one_container() {
+    enum : u32 { CODE = 0x268, USES = 0x26C, OBJECT = 0x290 };
+    u8 object[OBJECT] = {};
+    put_u32(object + 0x20, 6); // the compute stage
+    put_u32(object + 0x28, CODE - 0x28);
+    put_u32(object + 0x1DC, 4);
+    put_u32(object + 0x200, 1);
+    put_u32(object + 0x208, USES - 0x28);
+    put_u32(object + 0x210, 5);
+    put_u32(object + 0x250, 16 << 1);
+    for (u32 i = 0; i < 3; i++)
+        put_u32(object + 0x258 + i * 4, 8 >> i);
+    put_u32(object + CODE, 0xbf810000);
+    put_u32(object + USES, 2 << 8);
+    put_u32(object + USES + 4, 8 << 8 | 1);
+    put_u32(object + USES + 8, 5 * 8);
+
+    u8 box[1024] = {};
+    put_u32(box, 0x43425844u); // "DXBC"
+    put_u32(box + 24, sizeof(box));
+    put_u32(box + 28, 2);
+    put_u32(box + 32, 40);
+    put_u32(box + 36, 104);
+    put_u32(box + 40, 0x30565350u); // "PSV0", with the texture's kind
+    put_u32(box + 44, 56);
+    u8* psv = box + 48;
+    put_u32(psv, 24);
+    put_u32(psv + 28, 1);
+    put_u32(psv + 32, 20);
+    put_u32(psv + 36, 3); // a typed SRV: space 0, t2, a 3D texture
+    put_u32(psv + 44, 2);
+    put_u32(psv + 48, 2);
+    put_u32(psv + 52, 4);
+    put_u32(box + 104, 0x4C495844u); // "DXIL"
+    u8* dxil = box + 112;
+    put_u32(box + 108, sizeof(box) - 112);
+    put_u32(dxil + 24, 0x54414458u); // "XDAT": one section
+    put_u32(dxil + 28, 1);
+    put_u32(dxil + 32, 36);
+    put_u32(dxil + 40, 48);
+    put_u32(dxil + 52, OBJECT << 8);
+    // A zlib stream of one stored block.
+    u8* packed = dxil + 56;
+    u32 adler_a = 1, adler_b = 0;
+    for (u8 byte : object) {
+        adler_a = (adler_a + byte) % 65521;
+        adler_b = (adler_b + adler_a) % 65521;
+    }
+    put_u32(packed, 0x00010178 | OBJECT << 24);
+    put_u32(packed + 3, OBJECT | ~OBJECT << 16);
+    memcpy(packed + 7, object, OBJECT);
+    put_u32(packed + 7 + OBJECT, _byteswap_ulong(adler_b << 16 | adler_a));
+    put_u32(dxil + 44, 8 + 7 + OBJECT + 4);
+
+    ConsoleContainerShader shader;
+    const char* error = nullptr;
+    CHECK(console_container_open(box, sizeof(box), SHADER_COMPUTE, &shader, &error));
+    CHECK(shader.gfx7 && shader.user_sgprs == 16 && shader.vgpr_count == 8);
+    CHECK(shader.threads[0] == 8 && shader.threads[1] == 4 && shader.threads[2] == 2);
+    CHECK(shader.gfx7_images == 1 && shader.code_size == 4 + sizeof(Gfx7Image));
+    Gfx7Image image;
+    memcpy(&image, shader.code + 4, sizeof(image));
+    CHECK(image.parameter == 1 && image.dim == DIM_3D && image.index == 5);
+    console_container_close(&shader);
+    // It has no pixel program, and an image without a known kind can't be translated.
+    CHECK(!console_container_open(box, sizeof(box), SHADER_PIXEL, &shader, &error));
+    put_u32(psv + 44, 3);
+    CHECK(!console_container_open(box, sizeof(box), SHADER_COMPUTE, &shader, &error));
+}
+
 void test_shader_dxil_shrink() {
+    test_xbox_one_container();
     // Regression guards: cold ShaderInfo / PipelineFixedState / PipelineVariant storage must stay
     // outlined so tens of thousands of live programs and pipelines do not pin hundreds of MiB.
     CHECK(sizeof(ShaderProgram) <= 2048);

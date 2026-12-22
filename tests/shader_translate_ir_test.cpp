@@ -497,6 +497,32 @@ static const u32 k_mul_zero[] = {
     END,
 };
 
+// GFX7 programs. Root data past s15 is in memory at s[0:1]: here a constant (root dword 16, at 0) and a root
+// UAV.
+static const u32 k_gfx7_spill[] = {
+    0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+    0xc0040100,             // s_load_dword s8, s[0:1], 0x0
+    0xc0420101,             // s_load_dwordx2 s[4:5], s[0:1], 0x1
+    0x4a080008,             // v_add_i32_e32 v4, vcc, s8, v0
+    0xe0701000, 0x80010402, // buffer_store_dword v4, v2, s[4:7], 0 offen
+    END,
+};
+static const u32 k_gfx7_past_spill[] = {
+    0xc0040113, // s_load_dword s8, s[0:1], 0x13
+    END,
+};
+// An image read, whose dimension only the list behind the code tells: s3 a resource table, s[6:7] a root UAV.
+static const u32 k_gfx7_image[] = {
+    0xbe840303,             // s_mov_b32 s4, s3
+    0xbe850380,             // s_mov_b32 s5, 0
+    0xc0c40500,             // s_load_dwordx8 s[8:15], s[4:5], 0x0
+    0xbe900306,             // s_mov_b32 s16, s6
+    0xbe910307,             // s_mov_b32 s17, s7
+    0xf0000f00, 0x00020400, // image_load v[4:7], v[0:3], s[8:15] dmask:0xf
+    0xe0701000, 0x80040400, // buffer_store_dword v4, v0, s[16:19], 0 offen
+    END,
+};
+
 static bool translate_with(IrModule* ir, const u32* code, u32 size, const ShaderInfo& info, bool stub_memory,
                            IrShaderDesc* desc, TranslatedShader* out, Text* dump, bool precise = false,
                            ShaderTarget target = {32, 32}) {
@@ -558,6 +584,46 @@ static bool declares(const IrShaderDesc& desc, DxilResourceClass resource_class,
         if (desc.desc.resources[i].resource_class == resource_class && desc.desc.resources[i].space == space)
             return true;
     return false;
+}
+
+static void test_gfx7(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out, Text& dump) {
+    ShaderInfo info = wave64_info();
+    info.gfx7 = 1;
+    info.user_sgprs = 16;
+    info.parameter_count = 2;
+    info.parameters[0].kind = USER_DATA_CONSTANTS;
+    info.parameters[0].sgpr = 3;
+    info.parameters[0].dwords = 14;
+    info.parameters[1].kind = USER_DATA_ROOT_UAV;
+    info.parameters[1].sgpr = 17;
+    info.parameters[1].dwords = 2;
+    CHECK(translate_with(ir, k_gfx7_spill, sizeof(k_gfx7_spill), info, false, &desc, &out, &dump));
+    CHECK(count(dump, "cbufferLoadLegacy") == 1 && count(dump, "rawBufferStore") == 2);
+    // What is behind the root data is the driver's.
+    CHECK(!translate_with(ir, k_gfx7_past_spill, sizeof(k_gfx7_past_spill), info, false, &desc, &out, &dump));
+
+    info.parameters[0].kind = USER_DATA_RESOURCE_TABLE;
+    info.parameters[0].dwords = 1;
+    info.parameters[0].range_count = 1;
+    info.parameters[0].ranges[0] = {RANGE_SRV, 0, ~0u};
+    info.parameters[1].sgpr = 6;
+    info.gfx7_images = 1;
+    struct {
+        u32 code[ARRAY_COUNT(k_gfx7_image)];
+        Gfx7Image image;
+    } program;
+    memcpy(program.code, k_gfx7_image, sizeof(k_gfx7_image));
+    program.image = {0, DIM_2D, 0};
+    CHECK(translate_with(ir, program.code, sizeof(program), info, false, &desc, &out, &dump));
+    CHECK(count(dump, "ResourceProperties { i32 2, ") >= 1 &&
+          count(dump, "ResourceProperties { i32 4, ") == 0);
+    program.image.dim = DIM_3D;
+    CHECK(translate_with(ir, program.code, sizeof(program), info, false, &desc, &out, &dump));
+    CHECK(count(dump, "ResourceProperties { i32 4, ") >= 1 &&
+          count(dump, "ResourceProperties { i32 2, ") == 0);
+    // An image the list doesn't have.
+    program.image.index = 1;
+    CHECK(!translate_with(ir, program.code, sizeof(program), info, false, &desc, &out, &dump));
 }
 
 static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out, Text& dump) {
@@ -1749,6 +1815,7 @@ void test_shader_translate_ir() {
     CHECK(nop.op == OP_DS_NOP && nop.dwords == 2 && nop.num_src == 0 && nop.dst[0].kind == OPND_NONE);
     CHECK(translate(ir, with_ds_nop, sizeof(with_ds_nop), false, &desc, &out, &dump));
     CHECK(count(dump, "rawBufferStore") == 2 && count(dump, "@lds") == 0);
+    test_gfx7(ir, desc, out, dump);
     test_memory(ir, desc, out, dump);
     test_heap_buffer_atomics(ir, desc, out, dump);
     test_write_miss_hoist_and_dedup(ir, desc, out, dump);

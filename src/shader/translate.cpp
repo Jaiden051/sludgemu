@@ -131,7 +131,7 @@ static s32 find_instruction(const Program& p, u32 offset) {
 
 // `returns`: the program ends by jumping back to what called it, at an s_setpc_b64 that is no long branch
 // (a vertex shader that feeds a geometry shader: the geometry stage goes on with that one).
-static bool decode_program(const void* code, u32 size, bool returns, Program& p, char* error,
+static bool decode_program(const void* code, u32 size, bool gfx7, bool returns, Program& p, char* error,
                            usize error_size) {
     const u32* words = (const u32*)code;
     u32 dwords = size / 4;
@@ -146,7 +146,7 @@ static bool decode_program(const void* code, u32 size, bool returns, Program& p,
     u32 furthest_target = 0;
     while (offset / 4 < dwords) {
         RdnaInst& in = p.insts[p.count];
-        if (!rdna_decode(words, dwords, offset, &in)) {
+        if (!rdna_decode(words, dwords, offset, &in, gfx7)) {
             snprintf(error, error_size, "undecodable instruction at 0x%x: %08x", offset, words[offset / 4]);
             return false;
         }
@@ -1293,6 +1293,29 @@ void tags_transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 ins
     }
 }
 
+// The tag of a root parameter's user data dword.
+static Tag parameter_tag(const UserDataParameter& p, u32 parameter, u32 part) {
+    switch (p.kind) {
+    case USER_DATA_RESOURCE_TABLE:
+        return part == 0 ? make_tag(TAG_HEAP, HEAP_RESOURCES | (parameter << 1)) : TAG_NONE;
+    case USER_DATA_SAMPLER_TABLE:
+        return part == 0 ? make_tag(TAG_HEAP, HEAP_SAMPLERS | (parameter << 1)) : TAG_NONE;
+    case USER_DATA_ROOT_CBV:
+    case USER_DATA_ROOT_SRV:
+    case USER_DATA_ROOT_UAV:
+        return part == 1 ? make_tag(TAG_ROOT_HI, parameter) : TAG_NONE;
+    default:
+        return TAG_NONE;
+    }
+}
+
+static Tag user_data_tag(const ShaderInfo& info, u32 dword) {
+    for (u32 i = 0; i < info.parameter_count; i++)
+        if (dword - info.parameters[i].sgpr < info.parameters[i].dwords)
+            return parameter_tag(info.parameters[i], i, dword - info.parameters[i].sgpr);
+    return TAG_NONE;
+}
+
 static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 inst_idx) {
     u32 value;
     if (inst_idx != ~0u && t.xor_swap_role) {
@@ -1455,6 +1478,8 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
         }
         set_constant(s, in.dst[0], 0, in.offset + 4);
         set_constant(s, in.dst[0], 1, 0u);
+        if (t.info->gfx7) // it comes back with the address of the root data in memory there
+            set_tag(s, in.dst[0], 0, make_tag(TAG_USER_DATA, 0));
         for (u32 i = 0; i < t.info->element_count; i++)
             for (u32 c = 0; c < t.info->fetch_components[i]; c++) {
                 u32 r = (t.info->fetch_vgpr[i] + c) & 255;
@@ -1678,6 +1703,14 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
             u32 at = descriptor_of(s, in.src[0]);
             if (at != NO_DESCRIPTOR && null_soffset && in.mem.offset >= 0)
                 first = at * slot + (u32)in.mem.offset;
+        }
+        if (tag_kind(base) == TAG_USER_DATA && null_soffset && in.mem.offset >= 0) {
+            for (u32 i = 0; i < in.dst[0].count; i++) {
+                Tag tag = user_data_tag(*t.info, CONSOLE_GFX7_USER_SGPRS + (u32)in.mem.offset / 4 + i);
+                set_tag(s, in.dst[0], i, tag);
+                set_descriptor(s, in.dst[0], i, tag_kind(tag) == TAG_HEAP ? 0 : NO_DESCRIPTOR);
+            }
+            return;
         }
         // Vertex buffer descriptors are 16 bytes: a load can cover several (s_load_dwordx8 at 0x20 =
         // slots 2 and 3), so each dword is tagged with the slot it belongs to.
@@ -1937,22 +1970,13 @@ static void tags_entry(const Translator& t, const ShaderInfo& info, TagState& s)
     s.exec_full = true;
     for (u32 i = 0; i < info.parameter_count; i++) {
         const UserDataParameter& p = info.parameters[i];
-        switch (p.kind) {
-        case USER_DATA_RESOURCE_TABLE:
-            s.sgpr[p.sgpr] = make_tag(TAG_HEAP, HEAP_RESOURCES | (i << 1));
-            s.descriptor[p.sgpr] = 0;
-            break;
-        case USER_DATA_SAMPLER_TABLE:
-            s.sgpr[p.sgpr] = make_tag(TAG_HEAP, HEAP_SAMPLERS | (i << 1));
-            s.descriptor[p.sgpr] = 0;
-            break;
-        case USER_DATA_ROOT_CBV:
-        case USER_DATA_ROOT_SRV:
-        case USER_DATA_ROOT_UAV:
-            s.sgpr[p.sgpr + 1] = make_tag(TAG_ROOT_HI, i);
-            break;
-        default:
-            break;
+        for (u32 part = 0; part < 2; part++) {
+            Tag tag = parameter_tag(p, i, part);
+            if (tag == TAG_NONE || (info.gfx7 && p.sgpr + part >= CONSOLE_GFX7_USER_SGPRS))
+                continue;
+            s.sgpr[p.sgpr + part] = tag;
+            if (tag_kind(tag) == TAG_HEAP)
+                s.descriptor[p.sgpr + part] = 0;
         }
     }
     // Heap bases: no table (the place in the heap is unknown).
@@ -1964,6 +1988,8 @@ static void tags_entry(const Translator& t, const ShaderInfo& info, TagState& s)
         // Geometry pipelines: the driver's own table, which says where the wave's ring starts (0 here).
         s.sgpr[8] = make_tag(TAG_VB_TABLE, 0);
         s.sgpr[9] = make_tag(TAG_VB_TABLE, 1);
+    } else if (info.gfx7) {
+        s.sgpr[0] = make_tag(TAG_USER_DATA, 0);
     } else if (info.stage == SHADER_VERTEX) {
         s.sgpr[0] = make_tag(TAG_VB_TABLE, 0);
         s.sgpr[1] = make_tag(TAG_VB_TABLE, 1);
@@ -3248,6 +3274,42 @@ static bool modified_read(const Translator& t) {
     return false;
 }
 
+// GFX7 image instructions don't say what dimension their descriptor has: it comes from the container's list
+// (ShaderInfo::gfx7_images).
+static bool name_image_dimensions(Translator& t) {
+    if (!t.info->gfx7)
+        return true;
+    Program& p = t.program;
+    const Gfx7Image* images = (const Gfx7Image*)(t.code + t.code_size);
+    for (u32 b = 0; b < p.block_count; b++) {
+        if (!t.block_reached[b])
+            continue;
+        TagState s = t.block_entry[b];
+        for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++) {
+            RdnaInst& in = p.insts[i];
+            if (in.enc == ENC_MIMG) {
+                Tag tag = tag_of(s, in.src[1]);
+                u32 index = descriptor_of(s, in.src[1]), dims = 0;
+                for (u32 k = 0; heap_loaded(tag) && k < t.info->gfx7_images; k++)
+                    if (images[k].parameter == heap_parameter(tag) &&
+                        (index == NO_DESCRIPTOR || images[k].index == index))
+                        dims |= 1u << images[k].dim;
+                // shortcut: one of several descriptors, picked at run time, needs all of its table's images
+                // to have one dimension; follow the loads that reach the instruction when a program mixes
+                // them.
+                if (!dims || (dims & (dims - 1))) {
+                    translator_fail(t, "%s at 0x%x through a descriptor of unknown dimension",
+                                    rdna_op_name(in.op), in.offset);
+                    return false;
+                }
+                in.mem.dim = (u8)__builtin_ctz(dims);
+            }
+            tags_transfer(t, s, in, i);
+        }
+    }
+    return true;
+}
+
 static bool analyze_tags(Translator& t) {
     Program& p = t.program;
     find_spill_vgprs(t);
@@ -3275,7 +3337,7 @@ static bool analyze_tags(Translator& t) {
             continue;
     free(late);
     free(passed);
-    return analyze_liveness(t) && analyze_lane_writes(t);
+    return name_image_dimensions(t) && analyze_liveness(t) && analyze_lane_writes(t);
 }
 
 // --- failure details ---------------------------------------------------------------------------------
@@ -3494,11 +3556,12 @@ bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderIn
     t.target = &target;
     t.out = out;
     t.code = (const u8*)code;
-    t.code_size = size;
     t.code_tag = shader_code_tag(code, size);
+    size -= info.gfx7_images * (u32)sizeof(Gfx7Image);
+    t.code_size = size;
     t.keep_exec_guards = keep_exec_guards;
-    bool ok = decode_program(code, size, info.stage == SHADER_VERTEX && info.es_item_dwords, t.program,
-                             out->error, sizeof(out->error)) &&
+    bool ok = decode_program(code, size, info.gfx7 != 0, info.stage == SHADER_VERTEX && info.es_item_dwords,
+                             t.program, out->error, sizeof(out->error)) &&
               build_blocks(t.program, out->error, sizeof(out->error)) &&
               end_endless_paths(t.program, info.stage == SHADER_COMPUTE, out->error, sizeof(out->error));
     // Ray tracing programs walk the acceleration structure's console memory themselves (see TAG_BVH), which
@@ -3563,9 +3626,10 @@ bool shader_translate(const void* code, u32 size, const ShaderInfo& info, const 
     // program would read root data the desktop signature doesn't have. The linked parameters of mesh
     // pipelines are narrower than a row, each on a row of its own (ShaderInfo::mesh_param_link), which DXC
     // doesn't keep when it packs HLSL declarations: the IR front end declares them.
-    // Quad sample masks (ShaderInfo::ps_quad_mask) and geometry pipelines are the IR front end's only.
+    // Quad sample masks (ShaderInfo::ps_quad_mask), geometry pipelines and GFX7 code are the IR front end's
+    // only.
     bool unknown_root = info.stage == SHADER_MESH && info.mesh_root_end != mesh_user_end(info);
-    if (unknown_root || mesh_params_linked(info) || info.ps_quad_mask || info.es_item_dwords) {
+    if (unknown_root || mesh_params_linked(info) || info.ps_quad_mask || info.es_item_dwords || info.gfx7) {
         Text keep = out->hlsl;
         memset(out, 0, sizeof(*out));
         out->hlsl = keep;
@@ -3576,6 +3640,8 @@ bool shader_translate(const void* code, u32 size, const ShaderInfo& info, const 
                      mesh_user_end(info));
         else if (info.es_item_dwords)
             snprintf(out->error, sizeof(out->error), "a vertex or geometry shader of a geometry pipeline");
+        else if (info.gfx7)
+            snprintf(out->error, sizeof(out->error), "GFX7 code");
         else if (info.ps_quad_mask)
             snprintf(out->error, sizeof(out->error), "a pixel shader under a per-pixel quad sample mask");
         else

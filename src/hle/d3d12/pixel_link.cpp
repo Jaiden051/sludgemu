@@ -44,7 +44,7 @@ static u32 register_rank(const ContainerInput* list, u32 count, u8 reg, bool inp
     return rank;
 }
 
-static u32 scan_exported_params(const u8* code, u32 code_size, u8 vs_mask[32]) {
+static u32 scan_exported_params(const u8* code, u32 code_size, bool gfx7, u8 vs_mask[32]) {
     memset(vs_mask, 0, 32);
     if (!code || code_size < 4)
         return 0;
@@ -54,7 +54,7 @@ static u32 scan_exported_params(const u8* code, u32 code_size, u8 vs_mask[32]) {
     u32 exported = 0;
     for (u32 off = 0; off + 4 <= limit;) {
         RdnaInst in;
-        if (!rdna_decode(words, dwords, off, &in) || !in.dwords) {
+        if (!rdna_decode(words, dwords, off, &in, gfx7) || !in.dwords) {
             off += 4;
             continue;
         }
@@ -68,7 +68,8 @@ static u32 scan_exported_params(const u8* code, u32 code_size, u8 vs_mask[32]) {
     return exported;
 }
 
-static u32 scan_pixel_attrs(const u8* code, u32 code_size, u8 ps_mask[32], bool* ps_f16, bool* ps_f16_high) {
+static u32 scan_pixel_attrs(const u8* code, u32 code_size, bool gfx7, u8 ps_mask[32], bool* ps_f16,
+                            bool* ps_f16_high) {
     memset(ps_mask, 0, 32);
     *ps_f16 = false;
     *ps_f16_high = false;
@@ -80,7 +81,7 @@ static u32 scan_pixel_attrs(const u8* code, u32 code_size, u8 ps_mask[32], bool*
     u32 read_attrs = 0;
     for (u32 off = 0; off + 4 <= limit;) {
         RdnaInst in;
-        if (!rdna_decode(words, dwords, off, &in) || !in.dwords) {
+        if (!rdna_decode(words, dwords, off, &in, gfx7) || !in.dwords) {
             off += 4;
             continue;
         }
@@ -107,7 +108,7 @@ void console_link_mesh_params(const u8* ps_code, u32 ps_code_size, const u8 ps_i
     memset(link, 1, 32);
     u8 ps_mask[32];
     bool ps_f16, ps_f16_high;
-    u32 read_attrs = scan_pixel_attrs(ps_code, ps_code_size, ps_mask, &ps_f16, &ps_f16_high);
+    u32 read_attrs = scan_pixel_attrs(ps_code, ps_code_size, false, ps_mask, &ps_f16, &ps_f16_high);
     for (u32 a = 0; a < 32; a++) {
         if (!((read_attrs >> a) & 1u))
             continue;
@@ -229,13 +230,13 @@ void console_link_pixel_inputs(const ConsoleContainerShader& exporter, const Con
     u8 ps_mask[32];
     bool ps_f16 = false;
     bool ps_f16_high = false;
-    u32 exported = scan_exported_params(exporter.code, exporter.code_size, vs_mask);
+    u32 exported = scan_exported_params(exporter.code, exporter.code_size, exporter.gfx7, vs_mask);
     // Geometry shaders export nothing themselves: the vertices they emit do, whole registers.
     for (u32 k = 0; exporter.gs_vertex_dwords && k < exporter.slot_count; k++) {
         exported |= 1u << exporter.slots[k].slot;
         vs_mask[exporter.slots[k].slot] = 0xF;
     }
-    u32 read_attrs = scan_pixel_attrs(ps.code, ps.code_size, ps_mask, &ps_f16, &ps_f16_high);
+    u32 read_attrs = scan_pixel_attrs(ps.code, ps.code_size, ps.gfx7, ps_mask, &ps_f16, &ps_f16_high);
     if (!read_attrs || !exported)
         return;
 
