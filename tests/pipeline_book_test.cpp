@@ -341,13 +341,30 @@ static void test_files() {
     CHECK(warm_log_append(500, WARM_OUTCOME_MADE));
     CHECK(warm_log_append(501, WARM_OUTCOME_BAD));
     warm_log_close();
-    // Only failures are read back: what is made is what the pipeline store holds.
+    // A failure keeps the title from making it, and the warm-up tries it once more.
     CHECK(warm_log_open(folder, 0xD1, &done));
-    CHECK(done.ids.count == 1 && !warm_set_has(&done, 500) && warm_set_has(&done, 501));
+    CHECK(done.ids.count == 0 && !warm_log_is_bad(500) && warm_log_is_bad(501));
+    CHECK(warm_log_append(501, WARM_OUTCOME_BAD));
     CHECK(warm_log_append(502, WARM_OUTCOME_BAD));
+    CHECK(warm_log_append(503, WARM_OUTCOME_BAD));
+    warm_log_close();
+    // Failed again: never again. Made the second time: as if it had never failed.
+    CHECK(warm_log_open(folder, 0xD1, &done));
+    CHECK(done.ids.count == 1 && warm_set_has(&done, 501));
+    CHECK(warm_log_is_bad(501) && warm_log_is_bad(502) && warm_log_is_bad(503));
+    CHECK(warm_log_append(502, WARM_OUTCOME_MADE));
+    CHECK(warm_log_is_bad(501) && !warm_log_is_bad(502) && warm_log_is_bad(503));
     warm_log_close();
     CHECK(warm_log_open(folder, 0xD1, &done));
-    CHECK(done.ids.count == 2 && warm_set_has(&done, 502));
+    CHECK(done.ids.count == 1 && warm_set_has(&done, 501));
+    CHECK(warm_log_is_bad(501) && !warm_log_is_bad(502) && warm_log_is_bad(503));
+    CHECK(warm_log_append(502, WARM_OUTCOME_BAD)); // counted anew
+    warm_log_close();
+    CHECK(warm_log_open(folder, 0xD1, &done));
+    CHECK(!warm_set_has(&done, 502) && warm_log_is_bad(502));
+    warm_log_close();
+    warm_log_load_bad(folder, 0xD1); // the same for runs without a warm-up
+    CHECK(warm_log_is_bad(501) && warm_log_is_bad(502) && warm_log_is_bad(503) && !warm_log_is_bad(500));
     warm_log_close();
     done.ids.release();
     // Another process holding it (warming, or running a title with this cache): refused.
@@ -929,10 +946,11 @@ static void test_warm_log_refused() {
     CHECK(!warm_log_is_flat(flat_program));
     done.ids.release();
 
-    // Reopened: both outcomes keep the entry out of this run's warm-up, only the failure is bad.
+    // Reopened: the refusals are kept out of this run's warm-up, the failure (its first) only out of the
+    // title's process.
     CHECK(warm_log_open(folder, fp, &done));
     CHECK(warm_set_has(&done, refused_id));
-    CHECK(warm_set_has(&done, failed_id));
+    CHECK(!warm_set_has(&done, failed_id));
     CHECK(warm_set_has(&done, both_id));
     CHECK(!warm_set_has(&done, other_id));
     CHECK(!warm_set_has(&done, flat_program));

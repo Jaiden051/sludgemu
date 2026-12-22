@@ -471,6 +471,16 @@ static void end_helper(Pool* pool, Helper* h) {
     h->made_cap = 0;
 }
 
+// Whether a helper whose pipe broke by itself crashed. Ended from outside (its process tree in the task
+// manager, a log-off), its exit code is no exception's, and the pipeline it was making is not to blame.
+static bool helper_crashed(const Helper* h) {
+    DWORD code = 0;
+    WaitForSingleObject(h->process, 2000);
+    if (!GetExitCodeProcess(h->process, &code) || code == STILL_ACTIVE || code == FATAL_EXIT_CODE)
+        return true;
+    return code >> 30 == 3 && code != (DWORD)STATUS_CONTROL_C_EXIT;
+}
+
 // The helper's pipe broke: it ended, crashed or was stopped.
 static void helper_gone(Pool* pool, Helper* h) {
     if (!h->ready && !pool->broken && !pool->stopping) {
@@ -489,10 +499,12 @@ static void helper_gone(Pool* pool, Helper* h) {
     if (h->inflight_count > 0 && !pool->stopping) {
         // When a single entry was in flight, blame it accurately; when multiple entries shared a
         // multi-threaded small-PSO helper, report WARM_LATER so innocent shaders are never blacklisted.
-        WarmStatus st = h->inflight_count == 1 ? (h->mem_stopped ? WARM_TOO_MUCH_MEMORY
-                                                  : h->stopped   ? WARM_HUNG
-                                                                 : WARM_LOST)
-                                               : WARM_LATER;
+        WarmStatus st = WARM_LATER;
+        if (h->inflight_count == 1)
+            st = h->mem_stopped ? WARM_TOO_MUCH_MEMORY
+                 : h->stopped   ? WARM_HUNG
+                 : helper_crashed(h) ? WARM_LOST
+                                     : WARM_LATER;
         for (u32 k = 0; k < h->inflight_count; k++)
             pool->desc->done(pool->desc->context, h->inflight[k], st, 0);
     }

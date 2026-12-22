@@ -178,6 +178,14 @@ static const char* status_name(WarmStatus status) {
     }
 }
 
+// A pipeline that failed in an earlier run and is made now is the title's again.
+static void forget_failure(u64 id) {
+    if (!warm_log_is_bad(id))
+        return;
+    warm_log_append(id, WARM_OUTCOME_MADE);
+    LOG_I("gpu", "pipeline warm-up: %016llx failed in an earlier run and is made now", (unsigned long long)id);
+}
+
 static void on_done(void* context, u32 index, WarmStatus status, u32 ms) {
     Warmup* w = (Warmup*)context;
     WarmCounts& c = phase(w);
@@ -200,6 +208,7 @@ static void on_done(void* context, u32 index, WarmStatus status, u32 ms) {
     if (status == WARM_MADE) {
         c.made++; // kept in the pipeline store by the helper
         pipeline_store_note(id);
+        forget_failure(id);
         // The time of a cold compile, which the book keeps the longest of (slow pipelines are scheduled
         // apart in the title's process).
         if (w->graphics) {
@@ -213,12 +222,12 @@ static void on_done(void* context, u32 index, WarmStatus status, u32 ms) {
             pipeline_book_note(entry, nullptr, 0);
         }
     } else if (status == WARM_LATER) {
-        // The helper's device was lost or out of memory: nothing known about the pipeline, tried again
-        // next run (a new helper goes on with the rest).
+        // The helper's device was lost or out of memory, or the helper was ended from outside: nothing
+        // known about the pipeline, tried again next run (a new helper goes on with the rest).
         if (c.later++ == 0)
             LOG_W("gpu",
-                  "pipeline warm-up: a helper process lost its device or ran out of memory on %016llx "
-                  "(program %016llx); its pipeline is tried again next run",
+                  "pipeline warm-up: a helper process lost its device, ran out of memory or was ended on "
+                  "%016llx (program %016llx); its pipeline is tried again next run",
                   (unsigned long long)id, (unsigned long long)program);
     } else if (status == WARM_NO_PROGRAM) {
         // Not in the shader cache (deleted, or never stored): the title translates it again, and later
@@ -245,12 +254,13 @@ static void on_done(void* context, u32 index, WarmStatus status, u32 ms) {
     } else {
         // Crashes, hangs and runaway compiles are what the helpers keep away from the title's process.
         c.bad++;
+        bool again = warm_log_is_bad(id);
         warm_log_append(id, WARM_OUTCOME_BAD);
-        LOG_W("gpu",
-              "pipeline warm-up: %s pipeline of programs %016llx %016llx not made (%s); not tried again for "
-              "this driver",
+        LOG_W("gpu", "pipeline warm-up: %s pipeline of programs %016llx %016llx not made (%s); %s",
               w->graphics ? "graphics" : "compute", (unsigned long long)program, (unsigned long long)pixel,
-              status_name(status));
+              status_name(status),
+              again ? "not tried again for this driver"
+                    : "left out of this run, tried once more by the next");
     }
 }
 
@@ -885,10 +895,11 @@ static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorde
     }
     for (u32 i = 0; i < count; i++) {
         HeavySortItem item = heavy_items[i];
-        if (item.index == ~0u)
+        if (item.index == ~0u) {
             reused++;
-        else if (!w->graphics &&
-                 (item.dxil_bytes >= WARM_HEAVY_DXIL_BYTES || item.driver_ms >= WARM_HEAVY_DRIVER_MS))
+            forget_failure(w->graphics ? book_recipe_id(w->recipes[i]) : book_entry_id(w->entries[i]));
+        } else if (!w->graphics &&
+                   (item.dxil_bytes >= WARM_HEAVY_DXIL_BYTES || item.driver_ms >= WARM_HEAVY_DRIVER_MS))
             heavy_items[heavy_count++] = item;
         else
             light_idx[light_count++] = i;

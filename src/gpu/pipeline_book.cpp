@@ -669,7 +669,23 @@ void warm_log_encode(u64 id, WarmOutcome outcome, u64 fingerprint, u8* out) {
     memcpy(out, &r, sizeof(r));
 }
 
-// Only dangerous failures block runtime creation. Startup also excludes ordinary driver refusals.
+static bool holds_id(const Array<u64>& ids, u64 id) {
+    for (u32 i = 0; i < ids.count; i++)
+        if (ids[i] == id)
+            return true;
+    return false;
+}
+
+static void remove_id(Array<u64>* ids, u64 id) { // the others keep their order
+    u32 kept = 0;
+    for (u32 i = 0; i < ids->count; i++)
+        if ((*ids)[i] != id)
+            (*ids)[kept++] = (*ids)[i];
+    ids->count = kept;
+}
+
+// `bad`: what failed and wasn't made since, which the title's process leaves alone. `done`: what the warm-up
+// leaves out, having failed twice or been refused. Failures are a handful at most.
 static usize warm_log_read(const u8* data, usize size, u64 fingerprint, WarmSet* bad, WarmSet* done,
                            Array<u64>* flat = nullptr) {
     u8 header[WARM_LOG_HEADER_BYTES];
@@ -683,11 +699,16 @@ static usize warm_log_read(const u8* data, usize size, u64 fingerprint, WarmSet*
         if (r.check != fnv(&r, 16, FNV_BASIS ^ fingerprint) ||
             (r.outcome != WARM_OUTCOME_MADE && r.outcome != WARM_OUTCOME_BAD))
             break;
-        // What is made is what the pipeline store holds: records of made pipelines (written before the
-        // store, when the driver's cache was relied on) say nothing any more.
-        if (r.outcome == WARM_OUTCOME_BAD)
+        // What is made is what the pipeline store holds: a record of a made pipeline only ends its failures.
+        if (r.outcome == WARM_OUTCOME_MADE && !r.detail) {
+            remove_id(&bad->ids, r.id);
+            if (done)
+                remove_id(&done->ids, r.id);
+        }
+        bool failed_before = r.outcome == WARM_OUTCOME_BAD && holds_id(bad->ids, r.id);
+        if (r.outcome == WARM_OUTCOME_BAD && !failed_before)
             bad->ids.push(r.id);
-        if (done && (r.outcome == WARM_OUTCOME_BAD || r.detail == WARM_OUTCOME_REFUSED))
+        if (done && (failed_before || r.detail == WARM_OUTCOME_REFUSED))
             done->ids.push(r.id);
         if (flat && r.detail == WARM_OUTCOME_FLAT)
             flat->push(r.id);
@@ -712,7 +733,7 @@ static struct {
     SRWLOCK file_lock;
     HANDLE warm; // the warm log, or INVALID_HANDLE_VALUE
     u64 warm_fingerprint;
-    WarmSet warm_done;     // what it held when opened (sorted)
+    WarmSet warm_done;     // the failures it held when opened (sorted)
     Array<u64> warm_added; // what this process added since
     Array<u64> warm_flat;  // programs built flat (WARM_OUTCOME_FLAT): a handful at most
 } g_book = {false, 0, {}, SRWLOCK_INIT, INVALID_HANDLE_VALUE, SRWLOCK_INIT, INVALID_HANDLE_VALUE, 0, {}, {}};
@@ -1199,20 +1220,14 @@ bool warm_log_open(const wchar_t* folder, u64 fingerprint, WarmSet* done) {
 }
 
 static bool warm_flat_has(u64 key) {
-    for (u32 i = 0; i < g_book.warm_flat.count; i++)
-        if (g_book.warm_flat[i] == key)
-            return true;
-    return false;
+    return holds_id(g_book.warm_flat, key);
 }
 
 static bool warm_known(u64 id) {
     if (warm_set_has(&g_book.warm_done, id))
         return true;
     // What this process adds: about as many as the title has compute pipelines, each looked up once.
-    for (u32 i = 0; i < g_book.warm_added.count; i++)
-        if (g_book.warm_added[i] == id)
-            return true;
-    return false;
+    return holds_id(g_book.warm_added, id);
 }
 
 bool warm_log_append(u64 id, WarmOutcome outcome) {
@@ -1224,6 +1239,10 @@ bool warm_log_append(u64 id, WarmOutcome outcome) {
         g_book.warm_added.push(id);
     if (open && outcome == WARM_OUTCOME_FLAT && !warm_flat_has(id))
         g_book.warm_flat.push(id);
+    if (open && outcome == WARM_OUTCOME_MADE) {
+        remove_id(&g_book.warm_done.ids, id);
+        remove_id(&g_book.warm_added, id);
+    }
     u8 record[WARM_LOG_RECORD_BYTES];
     warm_log_encode(id, outcome, g_book.warm_fingerprint, record);
     ReleaseSRWLockExclusive(&g_book.lock);
