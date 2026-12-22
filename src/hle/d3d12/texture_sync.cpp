@@ -5011,6 +5011,16 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                 continue;
             }
             mapped_subresources = e.tiles->mapped;
+        } else if (e.resource->run_count && e.loaded && !mapped && bm_ptr && e.extents && subresources <= 64) {
+            // What the title unmapped keeps its texels: it is on its way out, and mapping it again marks it.
+            for (u32 k = 0; k < subresources; k++) {
+                if (e.extents[k].start >= e.extents[k].end)
+                    continue;
+                u64 lo = ((e.start + e.extents[k].start) >> MEM_PAGE_SHIFT) - bm_base;
+                u64 hi = ((e.start + e.extents[k].end - 1) >> MEM_PAGE_SHIFT) - bm_base + 1;
+                if (hi <= bm_pages && !bitmap_all_set(bm_ptr, lo, hi))
+                    entry_dirty_subs &= ~(1ull << k);
+            }
         }
         u32 count = 0;
         u64 offset = total;

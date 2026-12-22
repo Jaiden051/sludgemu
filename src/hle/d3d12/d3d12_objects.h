@@ -596,6 +596,8 @@ struct ConsoleResource {
     // textures over the same title memory (hle/d3d12/target_tiles.h).
     struct TargetTexture* target;
     GpuSlots slots; // the desktop texture is small, placed in these slots of the tile pool
+    u32 run_first;  // the desktop texture is placed in run_count tiles of the tile pool from this one on
+    u32 run_count;  // (0: it isn't)
     // Depth textures with UAV access: the colour twin their UAV views and clears use (see
     // hle/d3d12/depth_twins.h), made on first need and published once made; retired with the resource.
     // depth_twin_failed: the texture gets none (its format or sample count, or creation failed). A

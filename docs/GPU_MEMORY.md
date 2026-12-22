@@ -121,6 +121,10 @@ nothing); a texture a title copy wrote or an upload marked since selection abort
 Render target, depth and UAV textures never take part: the textures that compact are read-only ones,
 whose only writers are those uploads and copies.
 
+Views of placed memory that is all mapped when their texture is made get one placed in a run of tiles
+instead (up to 8 MiB), while video memory has 512 MiB to spare: creating it costs the driver far less than
+mapping and unmapping a reserved texture's tiles. It keeps its tiles until the title drops the views.
+
 Render target, depth and UAV textures (`hle/d3d12/target_tiles.h`) are reserved textures too, and
 their tiles belong to the title memory under them (`gpu/shared_tiles.h`): tile *i* of such a texture
 is the tile of the frame (or, outside physical memory, the page) *i* × 64 KiB into its memory. Titles

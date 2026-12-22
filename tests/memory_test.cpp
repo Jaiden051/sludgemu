@@ -2933,6 +2933,45 @@ static void test_rt_structures_reclaim() {
     CHECK(rt_block_should_reclaim(true, true, &spares16, RT_EMPTY_BLOCK_SPARES) && spares16 == 1);
 }
 
+// Runs of clear bits: the first one long enough, across words, never past the end.
+static void test_tile_find_run() {
+    u64 taken[4] = {};
+    CHECK(gpu_tile_find_run(taken, 256, 1) == 0 && gpu_tile_find_run(taken, 256, 128) == 0);
+    CHECK(gpu_tile_find_run(taken, 256, 256) == 0 && gpu_tile_find_run(taken, 256, 257) == 256);
+    taken[0] = 1; // tile 0
+    CHECK(gpu_tile_find_run(taken, 256, 1) == 1 && gpu_tile_find_run(taken, 256, 128) == 1);
+    taken[0] = 1ull | 1ull << 5 | 1ull << 63;
+    CHECK(gpu_tile_find_run(taken, 256, 4) == 1);
+    CHECK(gpu_tile_find_run(taken, 256, 5) == 6);
+    CHECK(gpu_tile_find_run(taken, 256, 57) == 6);
+    CHECK(gpu_tile_find_run(taken, 256, 58) == 64);
+    taken[1] = 1ull << 40; // free: 64-103, 105-255
+    CHECK(gpu_tile_find_run(taken, 256, 58) == 105);
+    taken[0] = ~0ull;
+    taken[1] = ~0ull >> 4; // free: 124-255
+    CHECK(gpu_tile_find_run(taken, 256, 1) == 124 && gpu_tile_find_run(taken, 256, 128) == 124);
+    CHECK(gpu_tile_find_run(taken, 256, 132) == 124 && gpu_tile_find_run(taken, 256, 133) == 256);
+    taken[3] = 1ull << 63;
+    CHECK(gpu_tile_find_run(taken, 256, 131) == 124 && gpu_tile_find_run(taken, 256, 132) == 256);
+    // Against a plain search, for scattered patterns.
+    u64 x = 88172645463325252ull;
+    for (u32 round = 0; round < 2000; round++) {
+        for (u32 w = 0; w < 4; w++) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            taken[w] = round & 1 ? x & (x >> 9) & (x << 5) : x;
+        }
+        u32 count = 1 + (u32)(x % 24), run = 0, expect = 256;
+        for (u32 i = 0; i < 256 && expect == 256; i++) {
+            run = (taken[i / 64] >> (i % 64)) & 1 ? 0 : run + 1;
+            if (run == count)
+                expect = i + 1 - count;
+        }
+        CHECK(gpu_tile_find_run(taken, 256, count) == expect);
+    }
+}
+
 static void test_tile_pool_compaction() {
     const u32 H = GPU_TILE_HEAP_TILES;
     const u32 MAX_U = GPU_TEX_COMPACT_MAX_USED;
@@ -4662,6 +4701,7 @@ int main(int argc, char** argv) {
     test_gpu_window_merge_grow();
     test_rt_structures_reclaim();
     test_tile_pool_compaction();
+    test_tile_find_run();
     test_nonmonotonic_frame_watch();
     test_backing_host_ptr();
     test_frame_aliases_many();

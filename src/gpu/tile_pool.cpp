@@ -464,6 +464,40 @@ bool gpu_tiles_alloc(GpuTileDomain domain, u32 count, u32* tiles) {
     return alloc_tiles(domain, gpu_tile_domain_class(domain), false, count, tiles);
 }
 
+bool gpu_tiles_alloc_run(u32 count, u32* first) {
+    if (!count || count > GPU_TILE_RUN_MAX)
+        return false;
+    bool found = false;
+    AcquireSRWLockExclusive(&g_pool.lock);
+    seal_locked();
+    reclaim_locked();
+    for (u32 i = MAX_TILE_HEAPS; i-- > 0 && !found;) {
+        TileHeap& h = g_pool.heaps[i];
+        if (!h.heap || h.retiring || h.draining || h.kind != GPU_TILE_TEXTURE || h.free < count)
+            continue;
+        u32 at = gpu_tile_find_run(h.taken, GPU_TILE_HEAP_TILES, count);
+        if (at == GPU_TILE_HEAP_TILES)
+            continue;
+        for (u32 k = at; k < at + count; k++)
+            h.taken[k / 64] |= 1ull << (k % 64);
+        h.free -= count;
+        g_pool.taken += count;
+        g_pool.live[GPU_TILE_DOMAIN_TEXTURE] += count;
+        g_pool.tex_taken += count;
+        *first = i * GPU_TILE_HEAP_TILES + at;
+        found = true;
+    }
+    ReleaseSRWLockExclusive(&g_pool.lock);
+    return found;
+}
+
+void gpu_tiles_free_run(u32 count, u32 first) {
+    u32 tiles[GPU_TILE_RUN_MAX];
+    for (u32 i = 0; i < count; i++)
+        tiles[i] = first + i;
+    gpu_tiles_free(GPU_TILE_DOMAIN_TEXTURE, count, tiles);
+}
+
 bool gpu_tiles_alloc_frame_read(u32* tile) {
     return alloc_tiles(GPU_TILE_DOMAIN_PT, GPU_TILE_PINNED, true, 1, tile);
 }
