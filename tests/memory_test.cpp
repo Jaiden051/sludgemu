@@ -4329,6 +4329,71 @@ static void test_served_stores() {
     mem_remove_write_listener(on_write_served);
 }
 
+// A store whose fault is stepped over: its thread is held in the handler of the step, about to go on at the
+// instruction after the store.
+static struct {
+    u8* page;
+    HANDLE stepped, go_on;
+    u64 (*store)(void* at, u64 value);
+    u64 result;
+} g_step_test;
+
+static LONG CALLBACK step_test_handler(EXCEPTION_POINTERS* ep) {
+    const EXCEPTION_RECORD& r = *ep->ExceptionRecord;
+    u64 store = (u64)(void*)g_step_test.store;
+    if (r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+        r.ExceptionInformation[1] - (u64)g_step_test.page < 4096) {
+        DWORD old;
+        VirtualProtect(g_step_test.page, 4096, PAGE_READWRITE, &old);
+        ep->ContextRecord->EFlags |= 0x100; // step over the store
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (r.ExceptionCode == EXCEPTION_SINGLE_STEP && ep->ContextRecord->Rip - store < 16) {
+        SetEvent(g_step_test.stepped);
+        WaitForSingleObject(g_step_test.go_on, INFINITE);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static DWORD WINAPI step_test_thread(void*) {
+    g_step_test.result = g_step_test.store(g_step_test.page, 41);
+    return 0;
+}
+
+static void test_patch_while_stepping() {
+    // mov [rcx], edx ; lea rax, [rdx+1] ; ret
+    static const u8 code[] = {0x89, 0x11, 0x48, 0x8D, 0x42, 0x01, 0xC3, 0xCC};
+    u8* m = (u8*)VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    g_step_test.page = (u8*)VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
+    CHECK(m && g_step_test.page);
+    memcpy(m, code, sizeof(code));
+    g_step_test.store = (u64(*)(void*, u64))(void*)m;
+    g_step_test.stepped = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_step_test.go_on = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    void* handler = AddVectoredExceptionHandler(1, step_test_handler);
+    HANDLE thread = CreateThread(nullptr, 0, step_test_thread, nullptr, 0, nullptr);
+    CHECK(thread && WaitForSingleObject(g_step_test.stepped, 10000) == WAIT_OBJECT_0);
+    // The jump would replace the instruction the thread goes on at.
+    bool refused = !store_patch_test_site(m, m, sizeof(code), true);
+    CHECK(refused);
+    CHECK(memcmp(m, code, sizeof(code)) == 0);
+    SetEvent(g_step_test.go_on);
+    if (!refused)
+        return; // it runs into the middle of the jump
+    CHECK(WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0);
+    CHECK(g_step_test.result == 42 && *(u32*)g_step_test.page == 41);
+    // With the thread gone the site can be patched.
+    CHECK(store_patch_test_site(m, m, sizeof(code), true));
+    CHECK(m[0] == 0xE9);
+    CHECK(g_step_test.store(g_step_test.page, 6) == 7 && *(u32*)g_step_test.page == 6);
+    RemoveVectoredExceptionHandler(handler);
+    CloseHandle(thread);
+    CloseHandle(g_step_test.stepped);
+    CloseHandle(g_step_test.go_on);
+    VirtualFree(g_step_test.page, 0, MEM_RELEASE);
+}
+
 static void test_tracking_race_fastpath() {
     const u32 kClientA = 0x52414331u;
     const u32 kClientB = 0x52414332u;
@@ -4610,6 +4675,7 @@ int main(int argc, char** argv) {
     test_tracking_coalesce_and_index();
     test_tracking_race_fastpath();
     test_served_stores();
+    test_patch_while_stepping();
     test_device_writes();
     test_shared_tiles();
     test_tile_classes();
