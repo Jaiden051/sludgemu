@@ -1281,6 +1281,18 @@ bool gpu_window_physical_page(void* host, u64 fallback_va, bool aliased, GpuAddr
 }
 
 bool gpu_translate_open(u64 address, u64 size, GpuAddress* out) {
+    // Physical memory is read through its frames: backing the title's view of them would only serve the CPU.
+    if (gpu_translate_bound_physical(address, size, false, out))
+        return true;
+    MemBlock block;
+    if (mem_bound_physical_block((const void*)address, size, &block) &&
+        gpu_window_open_frame(block.host + (address - (u64)block.base), out)) {
+        out->available = (u64)block.base + block.size - address;
+        return true;
+    }
+    MemRange range;
+    if (mem_query_range((const void*)address, &range) && (range.flags & MEM_RANGE_PLACEHOLDER))
+        return false;
     return translate(address, size, true, false, false, false, out);
 }
 
