@@ -1028,6 +1028,8 @@ static s32 pc_pool_of(Translator& t, const RdnaInst& in, bool* dynamic) {
         tag_kind(s.sgpr[(rsrc + 1) & 127]) == TAG_ROOT_HI || tag_kind(s.sgpr[rsrc & 127]) != TAG_PC)
         return -1;
     *dynamic = in.mem.idxen || in.mem.offen || is_scalar_register(in.src[2]);
+    if (in.mem.addr64)
+        return register_code_pool(t);
     s32 pool = register_pc_pool(t, rsrc);
     if (pool < 0 && reads_code_pool(t, rsrc)) {
         *dynamic = true;
@@ -1283,6 +1285,19 @@ static bool emit_scalar_memory(IrTranslator& x, const RdnaInst& in) {
         IrVal a = x.add(ti_sgpr(x, base), x.add(x.k((u32)in.mem.offset), soffset(x, in, 1)));
         for (u32 i = 0; i < dwords; i++)
             ti_write_sgpr(x, in.dst[0], i, x.add(a, x.k(4 * i)));
+        return true;
+    }
+    if (!buffer && tag_kind(lo) == TAG_USER_DATA) {
+        u32 first = CONSOLE_GFX7_USER_SGPRS + (u32)in.mem.offset / 4;
+        bool constant = in.src[1].kind == OPND_SPECIAL && in.src[1].reg == SRC_NULL;
+        // Past the root data are the driver's descriptors of the stage's rings and scratch memory. (A load
+        // can be wider than what is left of the root data.)
+        if (!constant || in.mem.offset < 0 || first >= user_data_dwords(*t.info)) {
+            translator_fail(t, "%s at 0x%x outside the root data", rdna_op_name(in.op), in.offset);
+            return false;
+        }
+        for (u32 i = 0; i < dwords; i++)
+            ti_write_sgpr(x, in.dst[0], i, ti_user_data(x, first + i));
         return true;
     }
     if (!buffer && tag_kind(lo) == TAG_VB_TABLE) {
@@ -1918,6 +1933,12 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
         translator_fail(t, "%s at 0x%x with %u data registers", rdna_op_name(in.op), in.offset, dwords);
         return false;
     }
+    // Constant data in the code: the pool is smaller than 4 GB, so the address' low dword places a load in
+    // it.
+    if (in.mem.addr64 && (store || atomic || format || tag_kind(lo) != TAG_PC)) {
+        translator_fail(t, "%s at 0x%x with a 64-bit address", rdna_op_name(in.op), in.offset);
+        return false;
+    }
     u32 vaddr = in.src[0].reg;
     u32 voffset_reg = vaddr + (in.mem.idxen ? 1 : 0);
     IrVal index = in.mem.idxen ? ti_vgpr_data(x, vaddr) : x.k(0);
@@ -2043,7 +2064,17 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
         return !t.failed;
     }
     if (!store && !atomic && !format && tag_kind(lo) == TAG_PC) {
-        s32 pool = register_pc_pool(t, rsrc);
+        s32 pool = in.mem.addr64 ? register_code_pool(t) : register_pc_pool(t, rsrc);
+        if (pool >= 0 && in.mem.addr64) { // the descriptor's size doesn't bound these
+            IrVal at = x.add(x.add(ti_sgpr(x, rsrc), voffset), x.k((u32)in.mem.offset));
+            IrVal index = x.lshri(x.sub(x.add(at, soffset(x, in, 2)), x.k(t.pc_pools[pool].base_off)), 2);
+            IrVal values[4];
+            if (!pc_values(x, in, pool, index, dwords, values))
+                return false;
+            for (u32 i = 0; i < dwords; i++)
+                ti_write_vgpr(x, in, in.dst[0].reg + i, values[i]);
+            return true;
+        }
         if (pool >= 0) {
             IrVal offset = x.add(x.add(voffset, x.k((u32)in.mem.offset)), soffset(x, in, 2));
             IrVal stride = x.band(x.lshri(ti_sgpr(x, rsrc + 1), 16), x.k(0x3FFFu));

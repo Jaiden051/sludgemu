@@ -123,6 +123,7 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/xmem/xmem.h
     hle/xmem/xmem.cpp
     hle/xmem/xmem_defs.h
+    hle/d3d12/d3d12_x.cpp
     hle/d3d12/d3d12_xs.cpp
     hle/d3d12/d3d12_tables.h
     hle/d3d12/d3d12_tables.cpp
@@ -166,7 +167,6 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/d3d12/views.cpp
     hle/d3d12/command_allocator.cpp
     hle/d3d12/command_list.h
-    hle/d3d12/command_list_abi.h
     hle/d3d12/command_list.cpp
     hle/d3d12/command_list_work.cpp
     hle/d3d12/command_list_x.cpp
@@ -276,7 +276,10 @@ set(SLUDGE_RUNTIME_SOURCES
     gpu/image_formats.cpp
     gpu/console_layout.h
     gpu/console_layout.cpp
+    gpu/tile_mode_layout.h
+    gpu/tile_mode_layout.cpp
     hle/xg/xg_xs.cpp
+    hle/xfrontpaneldisplay/xfrontpaneldisplay.cpp
     hle/xgameruntime/runtime_api.h
     hle/xgameruntime/xgameruntime.h
     hle/xgameruntime/xgameruntime.cpp

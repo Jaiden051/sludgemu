@@ -3,6 +3,8 @@
 
 #include "hle/d3d12/d3d12_tables.h"
 
+#include <string.h>
+
 const char* const k_command_list_entries[150] = {
     "QueryInterface",
     "AddRef",
@@ -540,3 +542,63 @@ const char* const k_dxgi_output_entries[22] = {
     "GetAspectRatio",
     "GetDisplayModeListX",
 };
+
+// Runs of current entries in the order Xbox One has them; a run with a name is one entry of its own.
+struct TableRun {
+    u32 first;
+    u32 count;
+    const char* name;
+};
+
+static const TableRun k_xbox_one_command_list[] = {
+    {0, 100},  {135, 2}, {102, 3}, {0, 1, "TranscodeTextureRegionX"}, {106, 1}, {100, 1}, {105, 1}, {101, 1},
+    {107, 7}, {139, 1}, {114, 1},
+};
+static const TableRun k_xbox_one_device[] = {
+    {0, 83},
+    {0, 1, "CreateCommittedOpaqueResourceX"},
+    {0, 1, "CreatePlacedOpaqueResourceX"},
+    {0, 1, "GetOpaqueResourceAllocationInfoX"},
+    {0, 1, "CreateFeedbackUnorderedAccessViewX"},
+    {83, 6},
+    {120, 1},
+    {89, 1},
+};
+static const TableRun k_xbox_one_command_queue[] = {{0, 34}, {35, 1}, {34, 1}};
+static const TableRun k_xbox_one_resource[] = {{0, 16}, {0, 1, "GetOpaqueResourceTypeX"}, {18, 2}};
+static const TableRun k_xbox_one_pipeline_state[] = {{0, 9}, {13, 1}};
+
+u32 console_table_layout(const char* const* names, u32 count, bool xbox_one, bool markerless,
+                         ConsoleTableSlot* out) {
+    // The other interfaces have the same entries on Xbox One, up to where its tables end.
+    static const struct {
+        const char* const* names;
+        const TableRun* runs;
+        u32 run_count;
+    } k_xbox_one[] = {
+        {k_command_list_entries, k_xbox_one_command_list, ARRAY_COUNT(k_xbox_one_command_list)},
+        {k_device_entries, k_xbox_one_device, ARRAY_COUNT(k_xbox_one_device)},
+        {k_command_queue_entries, k_xbox_one_command_queue, ARRAY_COUNT(k_xbox_one_command_queue)},
+        {k_resource_entries, k_xbox_one_resource, ARRAY_COUNT(k_xbox_one_resource)},
+        {k_pipeline_state_entries, k_xbox_one_pipeline_state, ARRAY_COUNT(k_xbox_one_pipeline_state)},
+    };
+    const TableRun all = {0, count, nullptr};
+    const TableRun* runs = &all;
+    u32 run_count = 1;
+    for (const auto& t : k_xbox_one) {
+        if (xbox_one && t.names == names) {
+            runs = t.runs;
+            run_count = t.run_count;
+        }
+    }
+    u32 n = 0;
+    for (u32 r = 0; r < run_count; r++) {
+        for (u32 i = runs[r].first; i < runs[r].first + runs[r].count; i++) {
+            const char* name = runs[r].name ? runs[r].name : names[i];
+            if (markerless && (!strcmp(name, "InsertGpuMarker") || !strcmp(name, "InsertTimingMarker")))
+                continue;
+            out[n++] = {name, runs[r].name ? -1 : (s32)i};
+        }
+    }
+    return n;
+}

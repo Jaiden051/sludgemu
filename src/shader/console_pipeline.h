@@ -47,6 +47,8 @@ struct ConsoleRootLayout {
 // hold launch state) and keep s8..s15 for the system, so their root parameters start at s16.
 #define CONSOLE_FIRST_ROOT_SGPR_GRAPHICS 8
 #define CONSOLE_FIRST_ROOT_SGPR_COMPUTE  4
+#define CONSOLE_GFX7_FIRST_ROOT_SGPR     3  // Xbox One: every stage (see ShaderInfo::gfx7)
+#define CONSOLE_GFX7_USER_SGPRS          16 // Xbox One: root data past these is in memory
 #define CONSOLE_MESH_FIRST_USER_SGPR     8
 #define CONSOLE_MESH_FIRST_ROOT_SGPR     16
 

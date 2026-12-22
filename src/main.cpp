@@ -458,7 +458,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     crash_install(dump_path);
     cpu_compat_init();
     stubs_init(opt.break_on_stub);
-    console_profile_select(opt.model_given ? opt.model : console_model_for_host());
+    // The Xbox One models below the X have ESRAM, which isn't emulated.
+    console_profile_select(title.xbox_one    ? CONSOLE_ONE_X
+                           : opt.model_given ? opt.model
+                                             : console_model_for_host());
     LOG_I("main", "presenting as %s, title memory %llu MiB", console_profile().name,
           console_title_memory() >> 20);
     xmem_init();

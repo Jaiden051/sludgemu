@@ -7,6 +7,7 @@
 #include "addrinterface.h"
 #include "common/log.h"
 #include "gpu/formats.h"
+#include "gpu/tile_mode_layout.h"
 
 // addrlib chip identification: the console GPUs are RDNA2 (gfx10.3, with RB+), the same addressing
 // as the first desktop RDNA2 chip.
@@ -21,6 +22,7 @@
     ((pipes_log2) | ((frags_log2) << 6) | ((packers_log2) << 8))
 
 static ADDR_HANDLE g_addrlib = nullptr;
+static bool g_tile_modes; // an Xbox One X: layouts come from gpu/tile_mode_layout
 static volatile long g_layout_gen = 0;
 
 static void reset_swizzle_patterns();
@@ -39,6 +41,11 @@ static ADDR_E_RETURNCODE ADDR_API addrlib_free(const ADDR_FREESYSMEM_INPUT* in) 
 }
 
 bool console_layout_init(ConsoleModel model) {
+    g_tile_modes = model == CONSOLE_ONE_X;
+    if (g_tile_modes && !tile_mode_layout_init()) {
+        LOG_E("gpu", "cannot set up tile mode layout computation");
+        return false;
+    }
     ADDR_CREATE_INPUT in = {};
     ADDR_CREATE_OUTPUT out = {};
     in.size = sizeof(in);
@@ -158,6 +165,8 @@ u32 console_suggest_layout(const ConsoleTextureDesc& d) {
     FormatInfo info = format_info(d.format);
     if (info.kind == FORMAT_KIND_UNKNOWN)
         return 0;
+    if (g_tile_modes)
+        return CONSOLE_LAYOUT_SWIZZLE | tile_mode_suggest(d);
     AddrSwizzleMode mode;
     if (d.flags & CONSOLE_RESOURCE_FLAG_ALLOW_DCC) {
         mode = ADDR_SW_64KB_R_X;
@@ -178,10 +187,22 @@ u32 console_suggest_layout(const ConsoleTextureDesc& d) {
     return CONSOLE_LAYOUT_SWIZZLE | mode;
 }
 
+bool console_tile_modes() {
+    return g_tile_modes;
+}
+
+static u32 linear_mode() {
+    return g_tile_modes ? (u32)TILE_MODE_LINEAR : (u32)ADDR_SW_LINEAR;
+}
+
+bool console_mode_linear(u32 mode) {
+    return mode == linear_mode();
+}
+
 u32 console_swizzle_mode(const ConsoleTextureDesc& d) {
     u32 layout = d.layout;
     if (layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR)
-        return ADDR_SW_LINEAR;
+        return linear_mode();
     if ((layout & ~0xF000u) < CONSOLE_LAYOUT_SWIZZLE)
         layout = console_suggest_layout(d);
     return layout & 0x1F;
@@ -278,10 +299,6 @@ static bool image_plane(const ConsoleTextureDesc& d, const FormatInfo& info, Add
     }
     return true;
 }
-
-// Console resource flag that keeps compression metadata away from a depth texture (the colour one is in
-// the header).
-#define CONSOLE_RESOURCE_FLAG_DENY_DEPTH_STENCIL_HTILE 0x80000000u
 
 // A metadata plane: its size and alignment, recorded on the first mip as well, with the swizzle
 // mode the metadata itself is laid out in.
@@ -406,12 +423,15 @@ static void place_plane(ConsoleTextureLayout* out, const ConsolePlaneLayout& pla
 static bool compute_texture_layout(const ConsoleTextureDesc& d, ConsoleTextureLayout* out) {
     memset(out, 0, sizeof(*out));
     FormatInfo info = format_info(d.format);
-    if (!g_addrlib || info.kind == FORMAT_KIND_UNKNOWN || d.width == 0 || d.height == 0)
+    if (!g_addrlib || info.kind == FORMAT_KIND_UNKNOWN || d.width == 0 || d.height == 0 ||
+        mip_count(d) > CONSOLE_MAX_MIPS)
         return false;
     AddrSwizzleMode swizzle = (AddrSwizzleMode)console_swizzle_mode(d);
 
     out->mip_levels = mip_count(d);
     out->dimension = d.dimension;
+    if (g_tile_modes)
+        return tile_mode_texture_layout(d, console_swizzle_mode(d), out);
     if (d.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
         // Depth buffers (typeless color formats included): HTile first, then depth, then stencil,
         // each its own surface. Only single-mip depth buffers get HTile, and a depth-only buffer
@@ -595,6 +615,8 @@ u64 console_texel_offset(const ConsoleTextureDesc& d, const ConsoleTextureLayout
                          u32 x, u32 y, u32 z_or_slice, u32 sample, u32* bit_position) {
     if (plane >= layout.plane_count || mip >= layout.mip_levels)
         return ~0ull;
+    if (g_tile_modes)
+        return tile_mode_texel_offset(d, layout, plane, mip, x, y, z_or_slice, sample, bit_position);
     const ConsolePlaneLayout& p = layout.planes[plane];
     FormatInfo info = format_info(d.format);
     bool stencil = p.usage == CONSOLE_PLANE_STENCIL;
@@ -633,6 +655,11 @@ static u32 log2_exact(u32 v) {
     return (1u << n) == v ? n : 0xFF;
 }
 
+// The bytes a slice's bank rotation moves it by (ConsoleSubresourceAddressing::slice_rotation).
+static u32 slice_rotation(const ConsoleSubresourceAddressing& a, u32 z) {
+    return (z >> a.block_shift[2]) * (a.slice_rotation & 0xFFFF) & (a.slice_rotation >> 16);
+}
+
 static u32 pattern(const u16* bits, u32 count, u32 v) {
     u32 r = 0;
     for (u32 bit = 0; bit < count && (v >> bit); bit++)
@@ -646,7 +673,8 @@ u64 console_subresource_offset(const ConsoleSubresourceAddressing& a, u32 x, u32
     u64 block = (u64)(y >> a.block_shift[1]) * a.row_blocks + (x >> a.block_shift[0]);
     u32 in_block = pattern(a.bits_x, 14, x + a.tail[0]) ^ pattern(a.bits_y, 14, y + a.tail[1]) ^
                    pattern(a.bits_z, 12, z + a.tail[2]) ^ a.block_xor;
-    return a.base + (u64)(z >> a.block_shift[2]) * a.slice_stride + (block << a.block_bytes_shift) + in_block;
+    return a.base + (u64)(z >> a.block_shift[2]) * a.slice_stride + (block << a.block_bytes_shift) +
+           (in_block * a.bytes_per_element ^ slice_rotation(a, z));
 }
 
 // Every pattern bit coordinates up to `max` can set.
@@ -671,7 +699,8 @@ void console_subresource_extent(const ConsoleSubresourceAddressing& a, u64* star
                    pattern_reach(a.bits_y, 14, h - 1 + a.tail[1]) |
                    pattern_reach(a.bits_z, 12, d - 1 + a.tail[2]) | a.block_xor;
     *end = a.base + (u64)((d - 1) >> a.block_shift[2]) * a.slice_stride +
-           (last_block << a.block_bytes_shift) + in_block + a.bytes_per_element;
+           (last_block << a.block_bytes_shift) + (in_block * a.bytes_per_element | a.slice_rotation >> 16) +
+           a.bytes_per_element;
 }
 
 // The block of a swizzled plane, in elements.
@@ -758,7 +787,7 @@ static bool measure_pattern(const ConsoleTextureDesc& d, const ConsolePlaneLayou
                       (volume ? (u64)(c[2] / bd) * slice_size : (u64)c[2] * slice_size);
             if (at == ~0ull || at < own || ((at - own) >> bytes_shift))
                 return false;
-            bits[k][bit] = (u16)(at - own);
+            bits[k][bit] = (u16)((at - own) / p.bytes_per_element);
         }
     }
     return true;
@@ -812,7 +841,10 @@ bool console_subresource_addressing(const ConsoleTextureDesc& d, const ConsoleTe
     u64 origin = console_texel_offset(d, layout, plane, mip, 0, 0, volume ? 0 : slice, 0, nullptr);
     if (origin == ~0ull)
         return false;
-    if (m.swizzle_mode == ADDR_SW_LINEAR) {
+    if (g_tile_modes) {
+        if (!tile_mode_addressing(d, layout, plane, mip, slice, out))
+            return false;
+    } else if (m.swizzle_mode == ADDR_SW_LINEAR) {
         out->linear = true;
         out->base = origin;
         out->pitch = m.pitch_bytes;
@@ -842,8 +874,10 @@ bool console_subresource_addressing(const ConsoleTextureDesc& d, const ConsoleTe
         if (!volume) // an array slice's bits, and the mip's depth in the tail, are XORed in once
             out->block_xor = pattern(sp->bits_z, 12, slice + (m.in_mip_tail ? m.tail_z : 0));
         // The origin is element (0, 0, 0): the base is what is left without its pattern.
-        u32 origin_pattern = pattern(out->bits_x, 14, out->tail[0]) ^ pattern(out->bits_y, 14, out->tail[1]) ^
-                             pattern(out->bits_z, 12, out->tail[2]) ^ out->block_xor;
+        u32 origin_pattern =
+            (pattern(out->bits_x, 14, out->tail[0]) ^ pattern(out->bits_y, 14, out->tail[1]) ^
+             pattern(out->bits_z, 12, out->tail[2]) ^ out->block_xor) *
+            p.bytes_per_element;
         if (origin_pattern > origin)
             return false;
         out->base = origin - origin_pattern;
@@ -884,6 +918,11 @@ bool console_copy_subresource(const ConsoleTextureDesc& d, const ConsoleTextureL
     bool volume = d.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
     if (!volume && slice >= d.depth_or_array_size)
         return false;
+    if (g_tile_modes) {
+        ConsoleSubresourceAddressing a;
+        return console_subresource_addressing(d, layout, plane, mip, slice, &a, false) &&
+               tile_mode_copy(a, (u8*)texture, (u8*)linear, row_pitch, slice_pitch, into_texture);
+    }
 
     ADDR2_COPY_MEMSURFACE_INPUT in = {};
     in.size = sizeof(in);

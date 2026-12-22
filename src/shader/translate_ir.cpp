@@ -704,10 +704,7 @@ static DxilResource user_data_resource(const Translator& t) {
     r.kind = DXIL_KIND_CBUFFER;
     r.space = 100;
     r.count = 1;
-    u32 dwords = t.info->user_sgprs;
-    if (t.info->ps_quad_mask && dwords < SHADER_QUAD_MASK_SLOT + 2)
-        dwords = SHADER_QUAD_MASK_SLOT + 2;
-    r.size = (dwords + 3) / 4 * 16;
+    r.size = (user_data_dwords(*t.info) + 3) / 4 * 16;
     return r;
 }
 
@@ -755,6 +752,8 @@ static DxilResource sampler_resource(u32 index, bool comparison) {
 }
 
 IrVal ti_user_data(IrTranslator& x, u32 slot) {
+    if (slot >= user_data_dwords(*x.t.info))
+        return x.k(0);
     IrVal handle = binding_handle(x, user_data_resource(x.t));
     IrVal row = x.dx(DXOP_CBufferLoadLegacy, IR_I32, handle, x.k(slot / 4));
     return ir_extract(x.m, row, slot % 4);
@@ -2904,7 +2903,7 @@ static bool describe(IrTranslator& x) {
     u64 flags = 0;
     if (!module_flags(x.m, raw, &flags, &reads_user_data))
         return false;
-    if (reads_user_data && (t.info->user_sgprs || t.info->ps_quad_mask))
+    if (reads_user_data && user_data_dwords(*t.info))
         d.resources[n++] = user_data_resource(t);
     if (x.uses_shadow) {
         d.resources[n++] = shadow_resource();

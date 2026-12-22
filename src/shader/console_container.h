@@ -36,7 +36,9 @@ struct ConsoleContainerShader {
     u8* object; // the decompressed shader object (owned: console_container_close)
     u32 object_size;
     u8* code; // machine code, inside `object`; pixel shader exports patched
-    u32 code_size;
+    u32 code_size; // with the image dimensions at its end (gfx7_images)
+    u8 gfx7;       // Xbox One objects: these two as ShaderInfo's
+    u8 gfx7_images;
     u8 user_sgprs;
     bool wave32;   // the code runs 32 lanes per wave (else 64)
     u16 vgpr_count;

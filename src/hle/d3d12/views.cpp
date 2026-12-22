@@ -6,6 +6,7 @@
 
 #include "common/log.h"
 #include "common/profile.h"
+#include "gpu/console_layout.h"
 #include "gpu/formats.h"
 #include "gpu/gpu_window.h"
 #include "hle/d3d12/command_fixups.h"
@@ -1566,8 +1567,8 @@ void WINAPI device_copy_descriptors(ConsoleDevice* self, UINT dest_range_count,
 struct ConsoleSrvDescX {
     D3D12_SHADER_RESOURCE_VIEW_DESC view;
     u64 location;
-    u32 image_format;
-    u32 memory_type;
+    u32 image_format; // Xbox One: a data format, the fields after it one further on
+    u32 memory_type;  // Xbox One: a number format
     f32 warn_lod;
     s32 perf_modulation;
 };
@@ -1579,6 +1580,11 @@ struct ConsoleUavDescX {
     u64 counter_location;
     u32 memory_type;
 };
+
+// The hardware image format the title names, as image descriptors hold it; 0 for none.
+static u32 named_image_format(const ConsoleSrvDescX& d) {
+    return console_tile_modes() ? d.image_format | d.memory_type << 6 : d.image_format;
+}
 
 static void unsupported_placed_texture_view(const char* kind) {
     static volatile long once = 0;
@@ -1618,7 +1624,7 @@ void WINAPI device_create_placed_raw_srv_x(ConsoleDevice* self, const D3D12_RESO
                        desc->image_format);
         // The console descriptor is the title's description as it is, the hardware format it names too.
         D3D12_RESOURCE_DESC1 console = console_desc1_from_desc(*resource_desc);
-        shadow_texture_srv(console, desc->location, desc->view, desc->image_format, bits);
+        shadow_texture_srv(console, desc->location, desc->view, named_image_format(*desc), bits);
         image = true;
         u64 placed_t0 = prof_enabled() ? prof_now_qpc() : 0;
         // Its desktop texture holds the mips the view reads (titles stream textures in by mip).

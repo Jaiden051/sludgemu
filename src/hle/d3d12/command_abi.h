@@ -31,8 +31,8 @@ inline u32 gxdk_edition(const char* data, usize size) {
     return newest;
 }
 
-// The April 2025 PIX context-marker change did not bump D3D12_SDK_VERSION.
+// The April 2025 PIX context-marker change did not bump D3D12_SDK_VERSION (2.4, and 1.10 on Xbox One).
 // A missing build record is not proof of an old ABI: use the current SDK layout.
 constexpr bool markerless_commands(u32 version, u32 edition) {
-    return version == 0x20004 && edition != 0 && edition < 250400;
+    return (version == 0x20004 || version == 0x1000A) && edition != 0 && edition < 250400;
 }

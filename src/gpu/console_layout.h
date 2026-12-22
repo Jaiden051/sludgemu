@@ -12,21 +12,26 @@
 // laid out smallest first, compression metadata planes next to the image. Titles size and place
 // textures from these layouts, stream data into them, and read texels back, so they have to come
 // out exactly as on console. They are computed with AMD's address library (addrlib), configured
-// as the console GPU (the two console models differ in memory pipes and packers).
+// as the console GPU (the two Xbox Series models differ in memory pipes and packers; the Xbox One X
+// has tile modes instead of swizzle modes, see gpu/tile_mode_layout.h).
 //
-// The layout structs below follow the console layout library's ABI, so they can be handed to
-// titles as they are.
+// The layout structs below follow the Xbox Series layout library's ABI, so they can be handed to
+// its titles as they are.
 
-// Swizzle mode as stored in a texture layout value: CONSOLE_LAYOUT_SWIZZLE | mode, with the bank
-// rotation in bits 12-15.
+// Swizzle mode (Xbox One X: tile mode) as stored in a texture layout value: CONSOLE_LAYOUT_SWIZZLE | mode,
+// with the bank rotation in bits 12-15.
 #define CONSOLE_LAYOUT_SWIZZLE      0x100u
-#define CONSOLE_LAYOUT_SWIZZLE_MASK 0x11Fu
+#define CONSOLE_LAYOUT_MODE_MASK    0x1Fu
 
 // Console resource flags. DENY_COLOR_COMPRESSION_DATA: no fast-clear or multisample compression metadata
 // (CMask, FMask) for a render target. ALLOW_DCC: the render target may use delta colour compression, a
-// separate opt-in the deny flag isn't documented to turn off.
+// separate opt-in the deny flag isn't documented to turn off. FORCE_TEXTURE_COMPATIBILITY (Xbox One X):
+// shaders read the depth buffer while it is compressed. DENY_DEPTH_STENCIL_HTILE: no metadata for a depth
+// buffer.
 #define CONSOLE_RESOURCE_FLAG_DENY_COLOR_COMPRESSION_DATA 0x100000u
 #define CONSOLE_RESOURCE_FLAG_ALLOW_DCC                   0x400000u
+#define CONSOLE_RESOURCE_FLAG_FORCE_TEXTURE_COMPATIBILITY 0x800000u
+#define CONSOLE_RESOURCE_FLAG_DENY_DEPTH_STENCIL_HTILE    0x80000000u
 
 enum ConsolePlaneUsage : u32 {
     CONSOLE_PLANE_UNUSED = 0,
@@ -74,7 +79,7 @@ static_assert(sizeof(ConsoleMipLayout) == 112, "console mip layout ABI");
 struct ConsolePlaneLayout {
     ConsolePlaneUsage usage;
     u64 size;
-    u64 slice_size; // one array slice: a whole mip chain
+    u64 slice_size; // one array slice: a whole mip chain; 0 when each mip holds its slices (tile modes)
     u64 base_offset;
     u64 base_alignment;
     u32 bytes_per_element;
@@ -91,6 +96,12 @@ struct ConsoleTextureLayout {
     ConsolePlaneLayout planes[CONSOLE_MAX_PLANES];
     u32 dimension; // D3D12_RESOURCE_DIMENSION
 };
+
+// Where a mip of an array slice starts, from the start of the texture.
+inline u64 console_subresource_start(const ConsolePlaneLayout& p, u32 mip, u32 slice) {
+    return p.base_offset + p.mips[mip].offset +
+           slice * (p.slice_size ? p.slice_size : p.mips[mip].slice_2d_size);
+}
 
 // What a layout is computed from (a D3D12 resource description).
 struct ConsoleTextureDesc {
@@ -113,9 +124,18 @@ u32 console_layout_generation();
 // The swizzle mode the console runtime picks for a texture (a CONSOLE_LAYOUT_SWIZZLE value), or 0.
 u32 console_suggest_layout(const ConsoleTextureDesc& desc);
 
-// The swizzle mode a texture is laid out in, as the hardware numbers them (addrlib's AddrSwizzleMode):
-// the description's own, linear for row-major layouts, else the console runtime's pick.
+// The swizzle mode a texture is laid out in, as the hardware numbers them (addrlib's AddrSwizzleMode, or
+// ConsoleTileMode): the description's own, linear for row-major layouts, else the console runtime's pick.
 u32 console_swizzle_mode(const ConsoleTextureDesc& desc);
+
+// Whether the console's GPU lays textures out in tile modes (Xbox One) rather than swizzle modes.
+bool console_tile_modes();
+
+// Whether a swizzle mode is the linear one, or a layout value names it.
+bool console_mode_linear(u32 mode);
+inline bool console_layout_linear(u32 layout) {
+    return (layout & CONSOLE_LAYOUT_SWIZZLE) && console_mode_linear(layout & CONSOLE_LAYOUT_MODE_MASK);
+}
 
 // The layout value of the swizzle mode a texture is laid out in (CONSOLE_LAYOUT_SWIZZLE | mode, with the
 // description's bank rotation): what the console runtime reports as a resource's placement layout, so
@@ -135,13 +155,15 @@ u64 console_texel_offset(const ConsoleTextureDesc& desc, const ConsoleTextureLay
 // library computes them) put elements in blocks, row after row of blocks, volumes block slice after
 // block slice; inside a block, an element's place is the XOR of a fixed address pattern for every set
 // bit of its coordinates (all of them: higher bits pick pipes and banks), coordinates counted from the
-// mip's place in the mip tail, the array slice's own bits XORed in as well. Linear layouts are rows of
-// `pitch` bytes.
+// mip's place in the mip tail, the array slice's own bits XORed in as well. Patterns count in elements.
+// Volumes in tile modes move to other banks from slice to slice, by slice_rotation: the bytes a slice adds in
+// bits 0-15, the address bits they stay in in bits 16-31. Linear layouts are rows of `pitch` bytes.
 //
 //   x' = x + tail[0], y' = y + tail[1], z' = z + tail[2]
 //   offset = base + (z >> block_shift[2]) * slice_stride
 //          + ((y >> block_shift[1]) * row_blocks + (x >> block_shift[0])) << block_bytes_shift
-//          + (pattern(x') ^ pattern(y') ^ pattern(z') ^ block_xor)
+//          + (((pattern(x') ^ pattern(y') ^ pattern(z') ^ block_xor) * bytes_per_element)
+//             ^ ((z >> block_shift[2]) * (slice_rotation & 0xFFFF) & (slice_rotation >> 16)))
 struct ConsoleSubresourceAddressing {
     u64 base;
     u32 bytes_per_element;
@@ -156,6 +178,7 @@ struct ConsoleSubresourceAddressing {
     u32 block_xor;                          // the array slice's pattern
     u32 tail[3];                            // where the mip sits in its block
     u16 bits_x[14], bits_y[14], bits_z[12]; // the pattern of each coordinate bit
+    u32 slice_rotation;
 };
 
 // The addressing of a subresource. Fails for layouts it doesn't describe (planes of other than 1, 2,

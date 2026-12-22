@@ -6,6 +6,8 @@
 
 #include <libdeflate.h>
 
+#include "shader/rdna.h"
+
 // Reusable pool of decompressor handles and VirtualAlloc scratch buffers so opening tens of thousands
 // of shader containers during startup does not fragment the shared CRT process heap.
 #define CONTAINER_POOL_SLOTS     8u
@@ -355,6 +357,58 @@ static bool read_geometry_state(const u8* psv, u32 size, ConsoleContainerShader*
     return out->gs_input_vertices && out->gs_output_topology;
 }
 
+// Patches the pixel shader's exports: `patches` holds a slot per render target, in target order: the code
+// offset of its export (in dwords, ~0: none), then its variant for each export format. Each target written
+// gets the 32-bit RGBA variant, so exports carry the shader's values unconverted; a target without a patch
+// keeps its export as compiled.
+static bool patch_exports(const u8* patches, u64 size, u32 target_mask, u32 patch_dwords, u32 variant_dwords,
+                          u64 code_size, ConsoleContainerShader* out, const char** error) {
+    if (patch_dwords > variant_dwords) {
+        *error = "export patches longer than their variants";
+        return false;
+    }
+    const u32 patch_bytes = 4 + EXPORT_FORMATS * variant_dwords * 4;
+    for (u32 target = 0; target < 8; target++) {
+        u64 at = (u64)target * patch_bytes;
+        if (!((target_mask >> (target * 4)) & 0xF))
+            continue;
+        if (at + patch_bytes > size) {
+            *error = "export patches out of bounds";
+            return false;
+        }
+        out->ps_color_format |= (u32)EXPORT_32_ABGR << (target * 4);
+        u32 patch_at = read_u32(patches + at);
+        if (patch_at == ~0u)
+            continue;
+        u64 offset = (u64)patch_at * 4;
+        if (offset > code_size || patch_dwords * 4ull > code_size - offset) {
+            *error = "export patch outside the code";
+            return false;
+        }
+        memcpy(out->code + offset, patches + at + 4 + EXPORT_32_ABGR * variant_dwords * 4, patch_dwords * 4);
+    }
+    return true;
+}
+
+// Decompresses zlib data into a new object.
+static bool inflate_object(const u8* packed, u32 compressed, u32 decompressed, ConsoleContainerShader* out) {
+    u8* object = checkout_object_buffer(decompressed);
+    libdeflate_decompressor* d = object ? checkout_decompressor() : nullptr;
+    size_t actual = 0;
+    bool inflated = object && d &&
+                    libdeflate_zlib_decompress(d, packed, compressed, object, decompressed, &actual) ==
+                        LIBDEFLATE_SUCCESS &&
+                    actual == decompressed;
+    checkin_decompressor(d);
+    if (!inflated) {
+        release_object_buffer(object);
+        return false;
+    }
+    out->object = object;
+    out->object_size = decompressed;
+    return true;
+}
+
 // The compressed shader object inside the DXIL part: "XBCH", version, compressed size, 0,
 // decompressed size, 0, then zlib data.
 static const u8* find_object(const u8* dxil, u32 size, u32* compressed, u32* decompressed) {
@@ -370,6 +424,209 @@ static const u8* find_object(const u8* dxil, u32 size, u32* compressed, u32* dec
     return nullptr;
 }
 
+// --- Xbox One ----------------------------------------------------------------------------------------
+//
+// The DXIL part, without an "XBCH" object, names its sections after "XDAT": their count and the offset of the
+// table, in the part, then entries of a type, an offset in the part and a size. Type 0 sections are programs
+// for one hardware stage each (a vertex shader has one as the VS, one as the ES, one as the LS): 8 bytes, the
+// second dword's upper 24 bits being the decompressed size, then zlib data.
+//
+// The object holds the hardware stage at +0x20 (4 VS, 5 PS, 6 CS), offsets counted from +0x28:
+//   +0x28 the code's offset, +0x1DC its size, +0x200 the count and +0x208 the offset of the resources used,
+//   +0x210 the VGPRs, +0x218 the float mode, and from +0x250 the stage data:
+//   vertex:  +0x2D4 the count of parameter exports, then 8 bytes each (semantic kind, output register,
+//            parameter), +0x3DC SPI_SHADER_PGM_RSRC2, +0x3E0 PA_CL_VS_OUT_CNTL
+//   pixel:   +0x250 the count of attributes, then 8 bytes each in attribute order (semantic kind, input
+//            register), +0x354 SPI_SHADER_PGM_RSRC2, +0x360 SPI_PS_INPUT_ADDR, +0x364 DB_SHADER_CONTROL,
+//            +0x368 CB_SHADER_MASK, +0x374 the export patch size, +0x37C the export patches, as in the later
+//            objects but with variants of GFX7_VARIANT_DWORDS
+//   compute: +0x250 COMPUTE_PGM_RSRC2, +0x258 the thread group size
+// A resource used is 5 dwords: its class (low byte: 0 SRV, 4 UAV) and register, then the root parameter (low
+// byte) and the descriptor's dwords (second byte), then its dword offset in the table (low half).
+#define PART_XDAT             0x54414458u // "XDAT", behind the DXIL part's program header
+#define GFX7_POINTERS         0x28
+#define GFX7_STAGE            0x20
+#define GFX7_CODE             0x28
+#define GFX7_CODE_SIZE        0x1DC
+#define GFX7_USES             0x200
+#define GFX7_USES_AT          0x208
+#define GFX7_USE_BYTES        20
+#define GFX7_VGPRS            0x210
+#define GFX7_FLOAT_MODE       0x218
+#define GFX7_VS_SLOT_COUNT    0x2D4
+#define GFX7_VS_RSRC2         0x3DC
+#define GFX7_VS_OUT_CNTL      0x3E0
+#define GFX7_PS_SLOT_COUNT    0x250
+#define GFX7_PS_RSRC2         0x354
+#define GFX7_PS_INPUT_ADDR    0x360
+#define GFX7_PS_DB_CONTROL    0x364
+#define GFX7_PS_TARGET_MASK   0x368
+#define GFX7_PS_PATCH_DWORDS  0x374
+#define GFX7_PS_PATCHES       0x37C
+#define GFX7_CS_RSRC2         0x250
+#define GFX7_CS_THREADS       0x258
+#define GFX7_VARIANT_DWORDS   4
+#define GFX7_IMAGE_DESCRIPTOR 8 // dwords
+#define GFX7_MAX_IMAGES       255
+
+// Decompresses the program for the hardware stage; false if there is none.
+static bool open_gfx7_object(const u8* dxil, u32 size, u32 hardware_stage, ConsoleContainerShader* out) {
+    u32 count = read_u32(dxil + 28), table = read_u32(dxil + 32);
+    if (table > size || count > (size - table) / 12)
+        return false;
+    for (u32 i = 0; i < count; i++) {
+        const u8* e = dxil + table + i * 12;
+        u32 at = read_u32(e + 4), bytes = read_u32(e + 8);
+        if (read_u32(e) != 0 || at > size || bytes > size - at || bytes < 8)
+            continue;
+        u32 inflated = read_u32(dxil + at + 4) >> 8;
+        if (inflated >= GFX7_CS_THREADS + 12 && inflate_object(dxil + at + 8, bytes - 8, inflated, out) &&
+            read_u32(out->object + GFX7_STAGE) == hardware_stage)
+            return true;
+        console_container_close(out);
+    }
+    return false;
+}
+
+// The dimension of an image from its kind in the pipeline state validation part (D3D12's resource kinds).
+static bool image_dimension(u32 kind, RdnaImageDim* dim) {
+    static const RdnaImageDim k_dims[] = {DIM_1D,       DIM_2D,       DIM_2D_MSAA,       DIM_3D,  DIM_CUBE,
+                                          DIM_1D_ARRAY, DIM_2D_ARRAY, DIM_2D_MSAA_ARRAY, DIM_CUBE};
+    if (kind < 1 || kind > ARRAY_COUNT(k_dims))
+        return false;
+    *dim = k_dims[kind - 1];
+    return true;
+}
+
+// Lists the images the code uses with their dimensions (ShaderInfo::gfx7_images), over the object's resource
+// list, which follows the code and has said all it has to. The dimensions are in the pipeline state
+// validation part: its runtime information (after its size), then a count, a size and entries of a type (3 to
+// 5 SRVs, 6 to 9 UAVs), space, first and last register, and kind.
+static bool list_gfx7_images(const u8* psv, u32 psv_size, u32 code_end, ConsoleContainerShader* out) {
+    u32 uses = read_u32(out->object + GFX7_USES), uses_at = read_u32(out->object + GFX7_USES_AT);
+    if (uses_at > out->object_size - GFX7_POINTERS ||
+        uses > (out->object_size - GFX7_POINTERS - uses_at) / GFX7_USE_BYTES)
+        return false;
+    Gfx7Image images[GFX7_MAX_IMAGES];
+    u32 count = 0;
+    u32 at = psv_size >= 4 ? 4 + ALIGN_UP(read_u32(psv), 4) : ~0u;
+    u32 resources = at <= psv_size && psv_size - at >= 4 ? read_u32(psv + at) : 0;
+    u32 entry = resources && psv_size - at >= 8 ? read_u32(psv + at + 4) : 0;
+    if (resources && (entry < 20 || resources > (psv_size - at - 8) / entry))
+        return false;
+    for (u32 i = 0; i < uses; i++) {
+        const u8* use = out->object + GFX7_POINTERS + uses_at + i * GFX7_USE_BYTES;
+        u32 reg = read_u32(use) >> 8;
+        if ((use[0] != 0 && use[0] != 4) || use[5] != GFX7_IMAGE_DESCRIPTOR)
+            continue;
+        const u8* found = nullptr;
+        for (u32 k = 0; k < resources; k++) {
+            const u8* r = psv + at + 8 + k * entry;
+            u32 type = read_u32(r);
+            if ((use[0] == 0 ? type < 3 || type > 5 : type < 6 || type > 9) || reg < read_u32(r + 8) ||
+                reg > read_u32(r + 12))
+                continue;
+            if (found && read_u32(found + 16) != read_u32(r + 16))
+                return false; // registers of several spaces, which the use doesn't tell apart
+            found = r;
+        }
+        RdnaImageDim dim;
+        if (!found || !image_dimension(read_u32(found + 16), &dim))
+            return false;
+        u32 index = (read_u32(use + 8) & 0xFFFF) / GFX7_IMAGE_DESCRIPTOR;
+        for (u32 k = 0; k <= read_u32(found + 12) - reg; k++) {
+            if (count == GFX7_MAX_IMAGES)
+                return false;
+            images[count++] = {use[4], (u8)dim, (u16)(index + k)};
+        }
+    }
+    if (count * sizeof(Gfx7Image) > out->object_size - code_end)
+        return false;
+    memcpy(out->object + code_end, images, count * sizeof(Gfx7Image));
+    out->gfx7_images = (u8)count;
+    return true;
+}
+
+// The slots of an Xbox One object's stage data: `count_at` holds the count, the entries follow.
+static bool read_gfx7_slots(const u8* object, u32 count_at, bool pixel, ConsoleContainerShader* out) {
+    u32 count = read_u32(object + count_at);
+    if (count > CONTAINER_MAX_INPUTS)
+        return false;
+    for (u32 i = 0; i < count; i++) {
+        const u8* e = object + count_at + 4 + i * 8;
+        if (e[0] == SLOT_KIND_GENERIC || e[0] == SLOT_KIND_CLIP)
+            out->slots[out->slot_count++] = {pixel ? (u8)i : e[2], e[1], 0, false};
+    }
+    return true;
+}
+
+static bool open_gfx7_container(const u8* bytecode, usize size, const u8* dxil, u32 dxil_size,
+                                ShaderStage stage, ConsoleContainerShader* out, const char** error) {
+    // shortcut: geometry shaders, whose rings are in memory, aren't translated; add when a title draws with
+    // one.
+    u32 hardware_stage = stage == SHADER_VERTEX    ? 4
+                         : stage == SHADER_PIXEL   ? 5
+                         : stage == SHADER_COMPUTE ? 6
+                                                   : 0;
+    if (!hardware_stage) {
+        *error = "Xbox One containers are read for vertex, pixel and compute shaders only";
+        return false;
+    }
+    if (!open_gfx7_object(dxil, dxil_size, hardware_stage, out)) {
+        *error = "no Xbox One program for the stage in the container";
+        return false;
+    }
+    u8* object = out->object;
+    u64 code_at = (u64)GFX7_POINTERS + read_u32(object + GFX7_CODE),
+        code_size = read_u32(object + GFX7_CODE_SIZE);
+    u32 needed = stage == SHADER_VERTEX  ? GFX7_VS_OUT_CNTL + 4
+                 : stage == SHADER_PIXEL ? GFX7_PS_PATCHES
+                                         : GFX7_CS_THREADS + 12;
+    if (out->object_size < needed || code_at < needed || code_at + code_size > out->object_size ||
+        code_size % 4) {
+        *error = "Xbox One shader object cut short";
+        return false;
+    }
+    out->code = object + code_at;
+    out->gfx7 = 1;
+    u32 vgprs = read_u32(object + GFX7_VGPRS);
+    if (vgprs && vgprs <= 256)
+        out->vgpr_count = (u16)ALIGN_UP(vgprs, 4u);
+    out->float_mode = (u8)read_u32(object + GFX7_FLOAT_MODE);
+    u32 isg_size = 0, osg_size = 0, psv_size = 0;
+    const u8* isg = container_part(bytecode, size, PART_ISG1, &isg_size);
+    const u8* osg = container_part(bytecode, size, PART_OSG1, &osg_size);
+    const u8* psv = container_part(bytecode, size, PART_PSV0, &psv_size);
+    bool ok = true;
+    if (stage == SHADER_VERTEX) {
+        out->user_sgprs = (u8)((read_u32(object + GFX7_VS_RSRC2) >> 1) & 31);
+        out->vs_out_cntl = read_u32(object + GFX7_VS_OUT_CNTL);
+        ok = isg && read_signature(isg, isg_size, out->inputs, &out->input_count) && osg &&
+             read_signature(osg, osg_size, out->outputs, &out->output_count) &&
+             read_gfx7_slots(object, GFX7_VS_SLOT_COUNT, false, out);
+    } else if (stage == SHADER_PIXEL) {
+        out->user_sgprs = (u8)((read_u32(object + GFX7_PS_RSRC2) >> 1) & 31);
+        out->ps_input_addr = read_u32(object + GFX7_PS_INPUT_ADDR);
+        out->db_shader_control = read_u32(object + GFX7_PS_DB_CONTROL);
+        ok = isg && read_signature(isg, isg_size, out->inputs, &out->input_count) &&
+             read_gfx7_slots(object, GFX7_PS_SLOT_COUNT, true, out) &&
+             patch_exports(object + GFX7_PS_PATCHES, out->object_size - GFX7_PS_PATCHES,
+                           read_u32(object + GFX7_PS_TARGET_MASK), read_u32(object + GFX7_PS_PATCH_DWORDS),
+                           GFX7_VARIANT_DWORDS, code_size, out, error);
+    } else {
+        out->compute_rsrc2 = read_u32(object + GFX7_CS_RSRC2);
+        out->user_sgprs = (u8)((out->compute_rsrc2 >> 1) & 31);
+        for (u32 i = 0; i < 3; i++)
+            ok &= (out->threads[i] = read_u32(object + GFX7_CS_THREADS + 4 * i)) != 0;
+    }
+    if (!ok || !psv || !list_gfx7_images(psv, psv_size, (u32)(code_at + code_size), out)) {
+        *error = "Xbox One shader container whose stage data doesn't read";
+        return false;
+    }
+    out->code_size = (u32)code_size + out->gfx7_images * (u32)sizeof(Gfx7Image);
+    return true;
+}
+
 bool console_container_open(const void* bytecode, usize size, ShaderStage stage, ConsoleContainerShader* out,
                             const char** error) {
     memset(out, 0, sizeof(*out));
@@ -381,25 +638,22 @@ bool console_container_open(const void* bytecode, usize size, ShaderStage stage,
     }
     u32 compressed = 0, decompressed = 0;
     const u8* packed = find_object(dxil, dxil_size, &compressed, &decompressed);
+    // Xbox Series containers can have the sections too, around their object.
+    if (!packed && dxil_size >= 36 && read_u32(dxil + 24) == PART_XDAT) {
+        if (open_gfx7_container((const u8*)bytecode, size, dxil, dxil_size, stage, out, error))
+            return true;
+        console_container_close(out);
+        return false;
+    }
     if (!packed || decompressed < OBJECT_PAYLOAD + 0x68 || decompressed > (64u << 20)) {
         *error = "no console shader object in the container";
         return false;
     }
-    u8* object = checkout_object_buffer(decompressed);
-    libdeflate_decompressor* d = object ? checkout_decompressor() : nullptr;
-    size_t actual = 0;
-    bool inflated = object && d &&
-                    libdeflate_zlib_decompress(d, packed, compressed, object, decompressed, &actual) ==
-                        LIBDEFLATE_SUCCESS &&
-                    actual == decompressed;
-    checkin_decompressor(d);
-    if (!inflated) {
-        release_object_buffer(object);
+    if (!inflate_object(packed, compressed, decompressed, out)) {
         *error = "the console shader object does not decompress";
         return false;
     }
-    out->object = object;
-    out->object_size = decompressed;
+    u8* object = out->object;
     if (read_u32(object) != OBJECT_MAGIC || read_u32(object + 4) != OBJECT_VERSION) {
         *error = "console shader object of an unknown version";
         console_container_close(out);
@@ -570,36 +824,10 @@ bool console_container_open(const void* bytecode, usize size, ShaderStage stage,
         out->input_count = 0; // read as the exports of their own number
     u32 target_mask = read_u32(data + PS_TARGET_MASK);
     u32 patch_dwords = read_u32(data + PS_PATCH_DWORDS);
-    if (patch_dwords > EXPORT_VARIANT_DWORDS) {
-        *error = "export patches longer than their variants";
+    if (!patch_exports(data + PS_PATCHES, data_size - PS_PATCHES, target_mask, patch_dwords,
+                       EXPORT_VARIANT_DWORDS, code_size, out, error)) {
         console_container_close(out);
         return false;
-    }
-    // A patch slot per render target, in target order: the code offset of its export (in dwords, ~0: none),
-    // then its variant for each export format. Each target written gets the 32-bit RGBA variant, so exports
-    // carry the shader's values unconverted; a target without a patch keeps its export as compiled.
-    const u32 patch_bytes = 4 + EXPORT_FORMATS * EXPORT_VARIANT_DWORDS * 4;
-    for (u32 target = 0; target < 8; target++) {
-        u64 at = PS_PATCHES + (u64)target * patch_bytes;
-        if (!((target_mask >> (target * 4)) & 0xF))
-            continue;
-        if (at + patch_bytes > data_size) {
-            *error = "export patches out of bounds";
-            console_container_close(out);
-            return false;
-        }
-        out->ps_color_format |= (u32)EXPORT_32_ABGR << (target * 4);
-        u32 patch_at = read_u32(data + at);
-        if (patch_at == ~0u)
-            continue;
-        u64 offset = (u64)patch_at * 4;
-        if (offset > code_size || patch_dwords * 4ull > code_size - offset) {
-            *error = "export patch outside the code";
-            console_container_close(out);
-            return false;
-        }
-        const u8* variant = data + at + 4 + EXPORT_32_ABGR * EXPORT_VARIANT_DWORDS * 4;
-        memcpy(out->code + offset, variant, patch_dwords * 4);
     }
     return true;
 }

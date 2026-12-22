@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "core/console_profile.h"
 #include "gpu/address_directory.h"
 #include "gpu/gpu.h"
 #include "gpu/pipeline_store.h"
@@ -263,9 +264,13 @@ static HRESULT create_desktop_signature(ConsoleRootSignature* rs, const SamplerS
     const D3D12_ROOT_SIGNATURE_DESC1& desc = *rs->desc;
     // The user data image starts at s0; compute shaders put root parameters lower than graphics ones,
     // so the image covers the graphics layout, the longer one.
+    // (Xbox One stages all have them at the same place.)
+    bool xbox_one = console_profile().model == CONSOLE_ONE_X;
     ShaderInfo info = {};
-    u32 user_sgprs = console_user_data_layout(rs->layout, CONSOLE_FIRST_ROOT_SGPR_GRAPHICS, &info);
+    u32 user_sgprs = console_user_data_layout(
+        rs->layout, xbox_one ? CONSOLE_GFX7_FIRST_ROOT_SGPR : CONSOLE_FIRST_ROOT_SGPR_GRAPHICS, &info);
     rs->user_dwords = (u8)((user_sgprs + 3) & ~3u); // shaders read the user data as uint4s
+    rs->compute_shift = xbox_one ? 0 : CONSOLE_FIRST_ROOT_SGPR_GRAPHICS - CONSOLE_FIRST_ROOT_SGPR_COMPUTE;
     // User data, root descriptors, the shadow, the address directory and its miss record.
     D3D12_ROOT_PARAMETER1 params[4 + ROOT_MAX_PARAMETERS] = {};
     u32 count = 0;
@@ -275,6 +280,23 @@ static HRESULT create_desktop_signature(ConsoleRootSignature* rs, const SamplerS
     user.Constants.RegisterSpace = ROOT_USER_DATA_SPACE;
     user.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     u32 dwords = rs->user_dwords;
+    // Xbox One titles fill signatures with root descriptors, which take their desktop place twice. Where they
+    // leave no room for the shadow, the directory and its record, the user data goes in memory (shaders read
+    // the same constant buffer).
+    u32 descriptor_dwords = 0;
+    for (u32 i = 0; i < info.parameter_count; i++)
+        descriptor_dwords += info.parameters[i].kind == USER_DATA_ROOT_CBV ||
+                                     info.parameters[i].kind == USER_DATA_ROOT_SRV ||
+                                     info.parameters[i].kind == USER_DATA_ROOT_UAV
+                                 ? 2
+                                 : 0;
+    rs->user_memory = xbox_one && dwords + descriptor_dwords + 6 > 64;
+    if (rs->user_memory) {
+        user.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+        user.Descriptor = {0, ROOT_USER_DATA_SPACE,
+                           D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE};
+        dwords = 2;
+    }
     for (u32 i = 0; i < desc.NumParameters && i < ROOT_MAX_PARAMETERS; i++) {
         rs->user_sgpr[i] = info.parameters[i].sgpr;
         rs->desktop_parameter[i] = -1;

@@ -734,7 +734,7 @@ HRESULT console_create_command_allocator(ConsoleDevice* device, D3D12_COMMAND_LI
     (void)device;
     ConsoleCommandAllocator* allocator = (ConsoleCommandAllocator*)console_alloc(
         sizeof(ConsoleCommandAllocator), &k_allocator_class, g_allocator_table, nullptr);
-    allocator->type = type;
+    allocator->type = console_desktop_list_type(type);
     allocator->desktop = nullptr;
     for (u32 t = 0; t < ALLOCATOR_SPILL_TIERS; t++)
         allocator->spills[t] = nullptr;

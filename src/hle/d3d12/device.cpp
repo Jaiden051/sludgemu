@@ -7,6 +7,7 @@
 #include <stdio.h>
 
 #include "common/log.h"
+#include "core/console_profile.h"
 #include "gpu/address_directory.h"
 #include "gpu/eager_units.h"
 #include "gpu/gpu.h"
@@ -338,12 +339,6 @@ static void log_timeout_detection() {
           has_delay ? delay_text : "unset (2 s)");
 }
 
-static bool g_markerless;
-
-bool console_markerless_commands() {
-    return g_markerless;
-}
-
 static u32 title_gxdk_edition() {
     const PeImage* image = g_loader.main_image();
     if (!image)
@@ -368,8 +363,9 @@ HRESULT console_create_device(void* adapter, const ConsoleDeviceParams* params, 
 
     if (!g_device) {
         u32 edition = title_gxdk_edition();
-        g_markerless = markerless_commands(params->version, edition);
-        LOG_I("d3d12", "GXDK edition %u: %s command tables", edition, g_markerless ? "markerless" : "current");
+        bool markerless = markerless_commands(params->version, edition);
+        console_set_table_revision(console_profile().model == CONSOLE_ONE_X, markerless);
+        LOG_I("d3d12", "GXDK edition %u: %s command tables", edition, markerless ? "markerless" : "current");
         ID3D12Device13* desktop = gpu_device();
         if (!desktop)
             return DXGI_ERROR_UNSUPPORTED;

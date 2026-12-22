@@ -127,6 +127,7 @@ struct RdnaMemory {
     bool offen, idxen;  // MUBUF/MTBUF: the vaddr VGPRs hold an offset and/or index
     bool glc, slc, dlc; // cache policy
     bool lds;           // MUBUF: load into LDS
+    bool addr64;        // MUBUF: GFX7's 64-bit address in the vaddr VGPRs (offen is set too)
     bool tfe, lwe;      // texture fail enable, LOD warning enable
     bool gds;           // DS: global data share
     u8 format;          // MTBUF: unified buffer format
@@ -202,8 +203,9 @@ struct RdnaInst {
 const char* rdna_op_name(RdnaOp op);
 RdnaEncoding rdna_op_encoding(RdnaOp op);
 
-// Decodes one instruction at byte `offset`. Returns false on an invalid or truncated encoding.
-bool rdna_decode(const u32* code, u32 code_dwords, u32 offset, RdnaInst* out);
+// Decodes one instruction at byte `offset`: RDNA 2 code, or GFX7 code (Xbox One) as the RDNA 2 instruction
+// that does the same. Returns false on an invalid or truncated encoding.
+bool rdna_decode(const u32* code, u32 code_dwords, u32 offset, RdnaInst* out, bool gfx7 = false);
 
 // Address VGPRs an image instruction reads (32-bit addresses, sequential form).
 u32 rdna_image_address_count(RdnaOp op, u8 dim);

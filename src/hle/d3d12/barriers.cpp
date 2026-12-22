@@ -195,8 +195,11 @@ static u32 access_from_state(u32 state) {
     return access;
 }
 
-// Common state (and anything with no access this resource type has) allows every compatible access.
-static D3D12_BARRIER_ACCESS narrowed_access(u32 state, u32 allowed) {
+// Common state (and anything with no access this resource type has) allows every compatible access. Copy
+// lists can only name copies: what other queues do in the state is ordered with them by fences.
+static D3D12_BARRIER_ACCESS narrowed_access(u32 state, u32 allowed, D3D12_COMMAND_LIST_TYPE list_type) {
+    if (list_type == D3D12_COMMAND_LIST_TYPE_COPY)
+        allowed &= D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_COPY_SOURCE;
     u32 access = access_from_state(desktop_state(state)) & allowed;
     return access ? (D3D12_BARRIER_ACCESS)access : D3D12_BARRIER_ACCESS_COMMON;
 }
@@ -639,8 +642,8 @@ static bool add_transition(BarrierBatch* b, Writebacks* w, const D3D12_RESOURCE_
         return false;
     }
     if (r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-        D3D12_BARRIER_ACCESS buf_before = narrowed_access(t.StateBefore, k_buffer_access);
-        D3D12_BARRIER_ACCESS buf_after = narrowed_access(t.StateAfter, k_buffer_access);
+        D3D12_BARRIER_ACCESS buf_before = narrowed_access(t.StateBefore, k_buffer_access, b->self->type);
+        D3D12_BARRIER_ACCESS buf_after = narrowed_access(t.StateAfter, k_buffer_access, b->self->type);
         if (console_barrier_is_read_only_buffer(buf_before) && console_barrier_is_read_only_buffer(buf_after))
             return false;
         bool reads_window = (((u32)buf_before | (u32)buf_after) & k_buffer_write_access) != 0;
@@ -681,8 +684,8 @@ static bool add_transition(BarrierBatch* b, Writebacks* w, const D3D12_RESOURCE_
     if (r->target)
         target_tiles_touch(r);
     check_depth_read_queue(b->self, o.LayoutBefore, o.LayoutAfter);
-    o.AccessBefore = texture_access(r, narrowed_access(t.StateBefore, k_texture_access));
-    o.AccessAfter = texture_access(r, narrowed_access(t.StateAfter, k_texture_access));
+    o.AccessBefore = texture_access(r, narrowed_access(t.StateBefore, k_texture_access, b->self->type));
+    o.AccessAfter = texture_access(r, narrowed_access(t.StateAfter, k_texture_access, b->self->type));
     o.pResource = desktop;
     // A subresource index, or all of them (0xffffffff), as legacy barriers name them.
     o.Subresources = {t.Subresource, 0, 0, 0, 0, 0};

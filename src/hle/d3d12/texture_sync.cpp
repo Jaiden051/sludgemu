@@ -500,12 +500,11 @@ bool texture_sync_tracks(const D3D12_RESOURCE_DESC1& desc) {
            desc.SampleDesc.Count <= 1;
 }
 
-// Console layouts store a swizzle mode; mode 0 is linear. A layout left to the runtime is the mode it picks
+// Console layouts store a swizzle mode, one of them linear. A layout left to the runtime is the mode it picks
 // (1D textures are linear), as their placement descriptions report it.
 static bool linear_layout(const D3D12_RESOURCE_DESC1& desc) {
     u32 layout = console_placement_layout(layout_desc(desc));
-    return layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR ||
-           (layout & CONSOLE_LAYOUT_SWIZZLE_MASK) == CONSOLE_LAYOUT_SWIZZLE;
+    return layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR || console_layout_linear(layout);
 }
 
 bool texture_sync_tiles(const D3D12_RESOURCE_DESC1& desc) {
@@ -530,7 +529,7 @@ static u64 contents_end(const ConsoleResource* r, u64 size) {
     u64 end = 0;
     for (u32 s = 0; s < slices; s++) {
         for (u32 m = r->first_mip; m < layout.mip_levels; m++) {
-            u64 at = p.base_offset + (u64)s * p.slice_size + p.mips[m].offset + p.mips[m].size;
+            u64 at = console_subresource_start(p, m, s) + p.mips[m].size;
             end = at > end ? at : end;
         }
     }
@@ -2373,7 +2372,7 @@ static LinearPlan* ensure_linear_plan(SyncEntry& e) {
         u32 bh = ((h ? h : 1) + console.block_height - 1) / console.block_height;
         u64 row_bytes = (u64)bw * console.bytes_per_element;
         u64 src_off = p.base_offset + mip.offset;
-        if (mip.swizzle_mode != 0) {
+        if (!console_mode_linear(mip.swizzle_mode)) {
             direct_fail = 5;
             staged_ok = false;
         } else if (!unrestricted && (mip.pitch_bytes % D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) != 0) {
@@ -3078,7 +3077,7 @@ static void free_tiles(TextureTiles* t) {
 
 // The title memory of a subresource as a whole: [start, end) from the texture's start.
 static void subresource_memory(const ConsolePlaneLayout& p, u32 mip, u32 slice, u64* start, u64* end) {
-    *start = p.base_offset + slice * p.slice_size + p.mips[mip].offset;
+    *start = console_subresource_start(p, mip, slice);
     *end = *start + p.mips[mip].size;
 }
 

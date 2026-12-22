@@ -3563,16 +3563,8 @@ bool mem_release(void* base) {
         free(s->pending);
         free(s->regions);
         release_anchors(s);
-    } else if (s->info.flags & MEM_RANGE_SECTION) {
-        // GPU heaps over our view keep its pages until the GPU is done with them (windows are retired
-        // by the mapping notification below).
-        if (!g_mem.unmap_view2(GetCurrentProcess(), s->info.base, 0) ||
-            !g_mem.unmap_view2(GetCurrentProcess(), s->host, 0))
-            LOG_E("memory", "releasing GPU memory %p failed (%lu)", s->info.base, GetLastError());
-        CloseHandle(s->section);
-    } else {
-        VirtualFree(s->info.base, 0, MEM_RELEASE);
     }
+    HANDLE section = (s->info.flags & MEM_RANGE_SECTION) ? s->section : nullptr;
     free(s->gpu_read_only);
     free(s->committed);
     u64 size = s->info.size;
@@ -3595,6 +3587,17 @@ bool mem_release(void* base) {
         mem_va_append(va_host_generation, (u64)va_host, size, MEM_VA_CAT_SECTION, MEM_VA_RELEASE, va_flags);
     ReleaseSRWLockExclusive(&g_mem.range_lock);
     notify_mapping_changed((const u8*)base, size);
+    // Memory of the range's own goes only now: until the listeners let go of it, uploads read it.
+    if (va_flags & MEM_RANGE_SECTION) {
+        // GPU heaps over our view keep its pages until the GPU is done with them (the notification retired
+        // the windows).
+        if (!g_mem.unmap_view2(GetCurrentProcess(), base, 0) ||
+            !g_mem.unmap_view2(GetCurrentProcess(), va_host, 0))
+            LOG_E("memory", "releasing GPU memory %p failed (%lu)", base, GetLastError());
+        CloseHandle(section);
+    } else if (!(va_flags & MEM_RANGE_PLACEHOLDER)) {
+        VirtualFree(base, 0, MEM_RELEASE);
+    }
     // Nothing shows the owned frames any more; they're free for others once the listener let go of them.
     if (freed_count && g_frames_freed_listener)
         g_frames_freed_listener(freed_count, freed);

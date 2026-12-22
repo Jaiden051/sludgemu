@@ -25,15 +25,16 @@ struct UntileParams {
     u32 tail;
     u32 units;
     u16 bits[40]; // x bits 0-13, y bits 14-27, z bits 28-39
+    u32 slice_rotation;
 };
-static_assert(sizeof(UntileParams) == 36 * 4, "untile shader parameters");
+static_assert(sizeof(UntileParams) == 37 * 4, "untile shader parameters");
 
 // The mixed-source shader's parameters: the same, plus the runs' cuts from the group's start.
 struct UntileMixedParams {
     UntileParams base;
     u32 run_end[GPU_UNTILE_MIXED_RUNS - 1]; // the three cuts between four runs
 };
-static_assert(sizeof(UntileMixedParams) == 39 * 4, "mixed untile shader parameters");
+static_assert(sizeof(UntileMixedParams) == 40 * 4, "mixed untile shader parameters");
 
 #define ROOT_PARAMS 0
 #define ROOT_SOURCE 1
@@ -154,6 +155,7 @@ static void make_params(const ConsoleSubresourceAddressing& a, u32 row_pitch, u3
     memcpy(p.bits, a.bits_x, sizeof(a.bits_x));
     memcpy(p.bits + 14, a.bits_y, sizeof(a.bits_y));
     memcpy(p.bits + 28, a.bits_z, sizeof(a.bits_z));
+    p.slice_rotation = a.slice_rotation;
 }
 
 bool gpu_untile_begin(ID3D12GraphicsCommandList* list) {

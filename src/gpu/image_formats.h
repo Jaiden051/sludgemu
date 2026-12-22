@@ -26,3 +26,7 @@ struct ImageFormat {
 };
 
 ImageFormat format_image(DXGI_FORMAT format);
+
+// The same image format (ImageFormat::format) in the image descriptors of Xbox One, whose GPU has it in two:
+// the data format in bits 0-5, the number format in bits 6-9.
+u32 format_image_xbox_one(u32 format);

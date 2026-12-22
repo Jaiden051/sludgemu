@@ -1,5 +1,7 @@
 #pragma once
 
+#include "common/types.h"
+
 // Entry names of the console graphics function tables, indexed like the tables themselves.
 
 extern const char* const k_command_list_entries[150];
@@ -19,3 +21,18 @@ extern const char* const k_dxgi_device_entries[17];
 extern const char* const k_dxgi_adapter_entries[12];
 extern const char* const k_dxgi_factory_entries[25];
 extern const char* const k_dxgi_output_entries[22];
+
+// Titles address the tables of the console family and SDK revision they were built for:
+// - Xbox One tables order some entries differently and have a few of their own.
+// - SDKs before the April 2025 PIX context markers have no InsertGpuMarker and InsertTimingMarker, so every
+//   later entry of a list or queue is two indices earlier.
+struct ConsoleTableSlot {
+    const char* name;
+    s32 source; // index in the table named by `names` above, or -1 for entries only Xbox One has
+};
+#define CONSOLE_TABLE_MAX_ENTRIES 160
+
+// Fills `out` (CONSOLE_TABLE_MAX_ENTRIES) with the title's table for the current one `names` describes, and
+// returns its entry count.
+u32 console_table_layout(const char* const* names, u32 count, bool xbox_one, bool markerless,
+                         ConsoleTableSlot* out);

@@ -5,12 +5,70 @@
 
 #include "common/log.h"
 #include "gpu/gpu.h"
+#include "hle/d3d12/d3d12_tables.h"
 #include "loader/stubs.h"
 
 static void* g_device = nullptr;
 
 void console_set_device(void* device) {
     g_device = device;
+}
+
+// --- private data --------------------------------------------------------------------------------
+//
+// Kept here rather than on the desktop object: buffers and other objects without one take private data
+// too.
+
+struct ConsolePrivateData {
+    ConsolePrivateData* next;
+    GUID guid;
+    IUnknown* object; // SetPrivateDataInterface: an owned reference, also what the bytes hold
+    u32 size;
+    u8 bytes[];
+};
+
+static SRWLOCK g_private_data_lock = SRWLOCK_INIT;
+
+static ConsolePrivateData** find_private_data(void* self, REFGUID guid) {
+    ConsolePrivateData** at = &console_private(self)->private_data;
+    while (*at && (*at)->guid != guid)
+        at = &(*at)->next;
+    return at;
+}
+
+static void free_private_data(ConsolePrivateData* item) {
+    if (item && item->object)
+        item->object->Release();
+    free(item);
+}
+
+// Replaces the item stored under `guid`; no data removes it.
+static HRESULT store_private_data(void* self, REFGUID guid, UINT size, const void* data, IUnknown* object) {
+    ConsolePrivateData* item = nullptr;
+    if (data) {
+        item = (ConsolePrivateData*)malloc(sizeof(ConsolePrivateData) + size);
+        if (!item)
+            return E_OUTOFMEMORY;
+        item->next = nullptr;
+        item->guid = guid;
+        item->object = object;
+        item->size = size;
+        memcpy(item->bytes, data, size);
+        if (object)
+            object->AddRef();
+    }
+    AcquireSRWLockExclusive(&g_private_data_lock);
+    ConsolePrivateData** at = find_private_data(self, guid);
+    ConsolePrivateData* old = *at;
+    if (old)
+        *at = old->next;
+    if (item) {
+        item->next = *at;
+        *at = item;
+    }
+    ReleaseSRWLockExclusive(&g_private_data_lock);
+    free_private_data(old); // outside the lock: releasing an interface can come back here
+    return S_OK;
 }
 
 // --- common entries: IUnknown, ID3D12Object, ID3D12DeviceChild ---------------------------------
@@ -41,26 +99,42 @@ static ULONG WINAPI object_release(void* self) {
         if (priv->klass->destroy)
             priv->klass->destroy(self);
         gpu_retire(priv->desktop); // the GPU may still be running work that uses it
+        while (ConsolePrivateData* item = priv->private_data) {
+            priv->private_data = item->next;
+            free_private_data(item);
+        }
         free(priv);
     }
     return (ULONG)refs;
 }
 
 static HRESULT WINAPI object_get_private_data(void* self, REFGUID guid, UINT* size, void* data) {
-    ID3D12Object* desktop = console_private(self)->desktop;
-    return desktop ? desktop->GetPrivateData(guid, size, data) : E_NOTIMPL;
+    if (!size)
+        return E_INVALIDARG;
+    AcquireSRWLockShared(&g_private_data_lock);
+    const ConsolePrivateData* item = *find_private_data(self, guid);
+    HRESULT hr = S_OK;
+    if (!item)
+        hr = DXGI_ERROR_NOT_FOUND;
+    else if (data && *size < item->size)
+        hr = DXGI_ERROR_MORE_DATA;
+    else if (data) {
+        memcpy(data, item->bytes, item->size);
+        if (item->object)
+            item->object->AddRef();
+    }
+    *size = item ? item->size : 0;
+    ReleaseSRWLockShared(&g_private_data_lock);
+    return hr;
 }
 
 static HRESULT WINAPI object_set_private_data(void* self, REFGUID guid, UINT size, const void* data) {
-    ID3D12Object* desktop = console_private(self)->desktop;
-    return desktop ? desktop->SetPrivateData(guid, size, data) : E_NOTIMPL;
+    return store_private_data(self, guid, size, data, nullptr);
 }
 
-// The interface is a console object; its IUnknown entries line up with a COM vtable on x64, so
-// the desktop runtime can hold and release it.
+// The interface may be a console object: its IUnknown entries line up with a COM vtable on x64.
 static HRESULT WINAPI object_set_private_data_interface(void* self, REFGUID guid, const IUnknown* data) {
-    ID3D12Object* desktop = console_private(self)->desktop;
-    return desktop ? desktop->SetPrivateDataInterface(guid, data) : E_NOTIMPL;
+    return store_private_data(self, guid, sizeof(data), data ? &data : nullptr, (IUnknown*)data);
 }
 
 static HRESULT WINAPI object_set_name(void* self, LPCWSTR name) {
@@ -85,6 +159,13 @@ static const ConsoleEntry k_common_entries[] = {
 
 // --- tables and allocation -----------------------------------------------------------------------
 
+static bool g_xbox_one, g_markerless;
+
+void console_set_table_revision(bool xbox_one, bool markerless) {
+    g_xbox_one = xbox_one;
+    g_markerless = markerless;
+}
+
 static bool is_common_entry(const char* const* entry_names, u32 index) {
     static const char* const k_names[] = {"QueryInterface", "AddRef",         "Release",
                                           "GetPrivateData", "SetPrivateData", "SetPrivateDataInterface",
@@ -94,23 +175,28 @@ static bool is_common_entry(const char* const* entry_names, u32 index) {
 
 void* const* console_build_table(const char* interface_name, const char* const* entry_names, u32 count,
                                  const ConsoleEntry* impl, u32 impl_count) {
-    void** table = (void**)calloc(count, sizeof(void*));
+    void* current[CONSOLE_TABLE_MAX_ENTRIES] = {};
+    ConsoleTableSlot slots[CONSOLE_TABLE_MAX_ENTRIES];
+    SLUDGE_ASSERT(count <= ARRAY_COUNT(current));
+    u32 slot_count = console_table_layout(entry_names, count, g_xbox_one, g_markerless, slots);
+    void** table = (void**)calloc(slot_count, sizeof(void*));
     if (!table)
         FATAL("out of memory building the %s function table", interface_name);
     for (u32 i = 0; i < ARRAY_COUNT(k_common_entries); i++) {
         if (k_common_entries[i].index < count && is_common_entry(entry_names, k_common_entries[i].index))
-            table[k_common_entries[i].index] = k_common_entries[i].fn;
+            current[k_common_entries[i].index] = k_common_entries[i].fn;
     }
     for (u32 i = 0; i < impl_count; i++) {
         if (impl[i].index >= count)
             FATAL("%s: entry %u out of range (%u entries)", interface_name, impl[i].index, count);
-        table[impl[i].index] = impl[i].fn;
+        current[impl[i].index] = impl[i].fn;
     }
-    for (u32 i = 0; i < count; i++) {
+    for (u32 i = 0; i < slot_count; i++) {
+        table[i] = slots[i].source >= 0 ? current[slots[i].source] : nullptr;
         if (table[i])
             continue;
         char name[128];
-        snprintf(name, sizeof(name), "%s::%s", interface_name, entry_names[i]);
+        snprintf(name, sizeof(name), "%s::%s", interface_name, slots[i].name);
         table[i] = stub_create_ex("d3d12_xs.dll", name, 0, (u64)(u32)E_NOTIMPL);
     }
     return table;

@@ -54,8 +54,7 @@ add_executable(sludgemu_tests
     dlss_params_test.cpp
     command_fixups_test.cpp
     root_deserializer_test.cpp
-    queue_abi_test.cpp
-    command_list_abi_test.cpp
+    table_layout_test.cpp
     pixel_link_test.cpp
     game_save_test.cpp
     title_test.cpp
@@ -75,6 +74,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/core/store_patch.cpp
     ${PROJECT_SOURCE_DIR}/src/core/x86_length.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/console_layout.cpp
+    ${PROJECT_SOURCE_DIR}/src/gpu/tile_mode_layout.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/formats.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/image_formats.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/shader_cache.cpp

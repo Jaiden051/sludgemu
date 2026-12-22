@@ -298,17 +298,23 @@ static LUID WINAPI device_get_adapter_luid(ConsoleDevice* self) {
 }
 
 // Console hardware versions the console runtime reports.
+#define CONSOLE_HARDWARE_ONE_X 2
 #define CONSOLE_HARDWARE_SERIES_S 4
 #define CONSOLE_HARDWARE_SERIES_X 5
 
 struct ConsoleGpuHardware {
     u64 frequency; // GPU clock, Hz
     u32 version;
+    u32 compute_units; // Xbox One only (padding on Xbox Series)
 };
 
 static void WINAPI device_get_gpu_hardware_configuration_x(ConsoleDevice*, ConsoleGpuHardware* out) {
     if (!out)
         return;
+    if (console_profile().model == CONSOLE_ONE_X) {
+        *out = {1172000000ull, CONSOLE_HARDWARE_ONE_X, 40};
+        return;
+    }
     bool series_x = console_profile().model == CONSOLE_SERIES_X;
     out->frequency = series_x ? 1825000000ull : 1565000000ull;
     out->version = series_x ? CONSOLE_HARDWARE_SERIES_X : CONSOLE_HARDWARE_SERIES_S;

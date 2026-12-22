@@ -292,8 +292,13 @@ static bool is_d16_s8_family(DXGI_FORMAT f) {
 bool format_view_compatible(DXGI_FORMAT resource, DXGI_FORMAT view) {
     if (view == DXGI_FORMAT_UNKNOWN || view == resource)
         return true;
-    if (!format_has_stand_in(resource) && !format_has_stand_in(view))
-        return true; // desktop checks the rest itself
+    if (!format_has_stand_in(resource) && !format_has_stand_in(view)) {
+        // The planes of a depth-stencil texture are viewed in its own family only: desktop removes the
+        // device for any other. It checks the rest itself.
+        DXGI_FORMAT from = format_cast_family(format_desktop(resource));
+        DXGI_FORMAT to = format_cast_family(format_desktop(view));
+        return from == to || (from != DXGI_FORMAT_R24G8_TYPELESS && from != DXGI_FORMAT_R32G8X24_TYPELESS);
+    }
     return is_d16_s8_family(resource) && is_d16_s8_family(view);
 }
 

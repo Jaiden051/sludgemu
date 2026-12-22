@@ -66,6 +66,10 @@ static HRESULT WINAPI dxgi_device_get_adapter(ConsoleDxgiDevice*, void** out) {
     return console_query(g_dxgi_adapter, __uuidof(IDXGIAdapter), out);
 }
 
+static HRESULT WINAPI dxgi_device_get_parent(ConsoleDxgiDevice*, REFIID iid, void** out) {
+    return console_query(g_dxgi_adapter, iid, out);
+}
+
 static HRESULT WINAPI dxgi_adapter_get_parent(ConsoleDxgiObject*, REFIID iid, void** out) {
     return console_query(g_dxgi_factory, iid, out);
 }
@@ -125,8 +129,23 @@ static HRESULT WINAPI dxgi_output_get_display_mode_list_x(ConsoleDxgiObject*, DX
     return result;
 }
 
+static HRESULT WINAPI dxgi_output_get_display_mode_list(ConsoleDxgiObject*, DXGI_FORMAT format, UINT,
+                                                        UINT* count, DXGI_MODE_DESC* modes) {
+    if (!count)
+        return E_INVALIDARG;
+    if (modes && !*count)
+        return DXGI_ERROR_MORE_DATA;
+    if (modes)
+        *modes = {3840,   2160,
+                  {60, 1}, format,
+                  DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE, DXGI_MODE_SCALING_UNSPECIFIED};
+    *count = 1;
+    return S_OK;
+}
+
 static const ConsoleEntry k_dxgi_device_impl[] = {
     CONSOLE_ENTRY(0, dxgi_device_query_interface),
+    CONSOLE_ENTRY(6, dxgi_device_get_parent),
     CONSOLE_ENTRY(7, dxgi_device_get_adapter),
 };
 
@@ -142,6 +161,7 @@ static const ConsoleEntry k_dxgi_factory_impl[] = {
 };
 
 static const ConsoleEntry k_dxgi_output_impl[] = {
+    CONSOLE_ENTRY(8, dxgi_output_get_display_mode_list),
     CONSOLE_ENTRY(21, dxgi_output_get_display_mode_list_x),
 };
 
