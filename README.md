@@ -19,7 +19,7 @@ You need **Windows 10 or 11 (x64)**, an **x86-64-v3 CPU** (including AVX2) and a
 
 This repository includes no games or Microsoft GDK code or headers. Use only your own legally obtained, decrypted packages from trusted sources. Title code runs directly in the emulator process, not in a sandbox.
 
-1. [Build from source](#building-from-source) if you don't already have a build. Keep the executables, DLLs and asset folders together.
+1. [Build from source](#building-from-source) if you don't already have a build. Keep the executables, DLLs, and asset folders together.
 2. Open `sludgemu.exe` without arguments to start the launcher.
 3. Select **Add game**, choose a package folder or executable, then select **Play**. You can override the global settings for each game.
 
@@ -90,4 +90,4 @@ Do not post or link to title files, keys or GDK material. Crash dumps and graphi
 
 sludgemu is licensed under the [GNU GPL v3.0 or later](LICENSE). The XMA decoder is derived from [FFmpeg](https://ffmpeg.org/) (LGPL-2.1-or-later). See the [runtime](THIRD_PARTY.md) and [launcher](launcher/THIRD_PARTY_LAUNCHER.md) third-party notices.
 
-Xbox, Xbox Series X|S, DirectX and DirectStorage are trademarks of Microsoft Corporation. AMD and FidelityFX are trademarks of Advanced Micro Devices, Inc. sludgemu is not affiliated with or endorsed by Microsoft or AMD.
+Xbox, Xbox Series X|S, DirectX, and DirectStorage are trademarks of Microsoft Corporation. AMD and FidelityFX are trademarks of Advanced Micro Devices, Inc. sludgemu is not affiliated with or endorsed by Microsoft or AMD.
