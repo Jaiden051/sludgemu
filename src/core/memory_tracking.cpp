@@ -31,15 +31,17 @@
 #define NO_NODE          0xFFFFFFFFu
 #define MAX_REPORTS      16
 
-// A host page's count: the watches and traps covering it, and above them whether it is taken.
+// A host page's count: the watches and traps covering it, and above them whether it is taken and whether an
+// access watch is on it.
 #define TAKEN      0x8000u
-#define COUNT_MASK 0x7FFFu
+#define ACCESS     0x4000u
+#define COUNT_MASK 0x3FFFu
 
 // What the CPU may do on a page.
 enum Level { LEVEL_WRITE, LEVEL_READ, LEVEL_NONE };
 
 static u32 level_of(u16 count) {
-    return (count & TAKEN) ? LEVEL_NONE : (count & COUNT_MASK) ? LEVEL_READ : LEVEL_WRITE;
+    return (count & (TAKEN | ACCESS)) ? LEVEL_NONE : (count & COUNT_MASK) ? LEVEL_READ : LEVEL_WRITE;
 }
 
 // A canonical range, host page aligned.
@@ -176,9 +178,11 @@ static struct {
     SRWLOCK lock;
     volatile long live;  // watches and traps there are: none means no fault can be ours
     volatile long taken; // host pages taken
+    volatile long access; // host pages with an access watch
     WriteListenerEntry write_listeners[8];
     MemStoreListener store_listener;
     MemTakenListener taken_listener;
+    MemAccessListener access_listener;
     u16* frame_counts; // per host page of every frame ID: what protects it
     Watch* watches;
     u32 watch_slots, watch_capacity, free_watch;
@@ -348,9 +352,13 @@ void mem_set_taken_listener(MemTakenListener listener) {
     g_track.taken_listener = listener;
 }
 
+void mem_set_access_listener(MemAccessListener listener) {
+    g_track.access_listener = listener;
+}
+
 // Whether any fault can be tracking's.
 static bool tracking_active() {
-    return g_track.live || g_track.taken;
+    return g_track.live || g_track.taken || g_track.access;
 }
 
 // --- canonical addresses -----------------------------------------------------------------------------
@@ -1135,8 +1143,8 @@ static void count_span(const Span& sp, int delta, VaRunList* runs) {
 // Takes a span's pages from the CPU or gives them back; pages whose level changes are collected as runs
 // (sync_va_runs restores each given-back page to its current level: read-only if watched, else writable).
 // A span lies in one range. Pages already in the target state are counted in `*unchanged`. Range lock
-// held, tracking lock held exclusively.
-static void take_span(const Span& sp, bool take, u64* unchanged, VaRunList* runs) {
+// held, tracking lock held exclusively. `bit`: TAKEN, or ACCESS to start or end access watches the same way.
+static void take_span(const Span& sp, bool take, u64* unchanged, VaRunList* runs, u16 bit = TAKEN) {
     u16* counts = page_count(sp.start, true);
     if (!counts) {
         *unchanged += (sp.end - sp.start) / HOST_PAGE;
@@ -1147,13 +1155,13 @@ static void take_span(const Span& sp, bool take, u64* unchanged, VaRunList* runs
     long taken_delta = 0;
     for (u64 key = sp.start; key < sp.end; key += HOST_PAGE) {
         u16* c = &counts[(key - sp.start) / HOST_PAGE];
-        if (((*c & TAKEN) != 0) == take) {
+        if (((*c & bit) != 0) == take) {
             *unchanged += 1;
             if (check_in_flight)
                 add_addresses(key, HOST_PAGE, take ? LEVEL_NONE : level_of(*c), !take, runs, true, take);
             continue;
         }
-        *c = (u16)(take ? *c | TAKEN : *c & ~TAKEN);
+        *c = (u16)(take ? *c | bit : *c & ~bit);
         taken_delta += take ? 1 : -1;
         bool continues = run_end == key && ((key & CANON_FRAME) == 0 || (key & (MEM_PAGE_SIZE - 1)) != 0);
         if (continues) {
@@ -1166,7 +1174,7 @@ static void take_span(const Span& sp, bool take, u64* unchanged, VaRunList* runs
         run_end = key + HOST_PAGE;
     }
     if (taken_delta)
-        InterlockedAdd(&g_track.taken, taken_delta);
+        InterlockedAdd(bit == TAKEN ? &g_track.taken : &g_track.access, taken_delta);
     if (run_end)
         add_addresses(run_start, run_end - run_start, take ? LEVEL_NONE : LEVEL_WRITE, !take, runs);
 }
@@ -1714,7 +1722,7 @@ void mem_untrap_stores(const void* base, u64 size) {
 }
 
 // True if every page changed (taking: none was taken already).
-static bool take_or_give(const void* base, u64 size, bool take) {
+static bool take_or_give(const void* base, u64 size, bool take, u16 bit = TAKEN) {
     u64 start = (u64)base, end = start + size;
     if (!size)
         return true;
@@ -1739,7 +1747,7 @@ static bool take_or_give(const void* base, u64 size, bool take) {
     InterlockedIncrement64(&g_serve.generation);
     u64 t3 = prof ? prof_now_qpc() : 0;
     for (u32 i = 0; i < spans.count; i++)
-        take_span(spans.items[i], take, &unchanged, &runs);
+        take_span(spans.items[i], take, &unchanged, &runs, bit);
     mark_runs_in_flight(runs, &stripe_track, take ? IN_FLIGHT_TIGHTEN : IN_FLIGHT_RELAX);
     u32 live_count = g_track.live_count;
     u64 t4 = prof ? prof_now_qpc() : 0;
@@ -1761,6 +1769,10 @@ bool mem_take_pages(const void* base, u64 size) {
 
 void mem_give_pages(const void* base, u64 size) {
     take_or_give(base, size, false);
+}
+
+void mem_watch_accesses(const void* base, u64 size) {
+    take_or_give(base, size, true, ACCESS);
 }
 
 void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_client, bool* taken_out,
@@ -1955,6 +1967,7 @@ void mem_end_write_watches(const void* base, u64 size) {
     // Taken pages there (by title address, a host page each) are given back before the kernel writes.
     u64* taken = nullptr;
     u32 taken_count = 0;
+    bool access_ended = false;
     AcquireSRWLockShared(&g_mem.range_lock);
     const RangeSlot* s = find_range_locked(base);
     if (s) {
@@ -1973,6 +1986,11 @@ void mem_end_write_watches(const void* base, u64 size) {
                         (void)end_watches_at(key, c, &reports, &runs);
                 }
             }
+        }
+        for (u32 i = 0; g_track.access && i < spans.count; i++) {
+            u64 unchanged = 0;
+            take_span(spans.items[i], false, &unchanged, &runs, ACCESS);
+            access_ended |= unchanged != (spans.items[i].end - spans.items[i].start) / HOST_PAGE;
         }
         for (u32 i = 0; i < spans.count; i++)
             add_addresses(spans.items[i].start, spans.items[i].end - spans.items[i].start, LEVEL_WRITE, false,
@@ -1994,6 +2012,8 @@ void mem_end_write_watches(const void* base, u64 size) {
     }
     ReleaseSRWLockShared(&g_mem.range_lock);
     report_writes(reports);
+    if (access_ended && g_track.access_listener)
+        g_track.access_listener(start, end - start, false);
     for (u32 i = 0; i < taken_count && g_track.taken_listener; i++)
         g_track.taken_listener((const void*)taken[i]);
     free(taken);
@@ -2176,23 +2196,30 @@ void tracking_range_released(RangeSlot* s) {
         sync_va_runs(runs, stripe_track);
     }
     if (s->watch_counts) {
-        long taken = 0;
-        for (u64 i = 0; i < s->info.size / HOST_PAGE; i++)
+        long taken = 0, access = 0;
+        for (u64 i = 0; i < s->info.size / HOST_PAGE; i++) {
             taken += (s->watch_counts[i] & TAKEN) != 0;
+            access += (s->watch_counts[i] & ACCESS) != 0;
+        }
         InterlockedAdd(&g_track.taken, -taken);
+        InterlockedAdd(&g_track.access, -access);
     }
     free(s->watch_counts);
     s->watch_counts = nullptr;
 }
 
 void tracking_frame_freed(u32 id) {
-    if (!g_track.taken)
+    if (!g_track.taken && !g_track.access)
         return;
     u16* c = &g_track.frame_counts[(u64)id * FRAME_HOST_PAGES];
     for (u32 p = 0; p < FRAME_HOST_PAGES; p++) {
         if (c[p] & TAKEN) {
             c[p] &= ~TAKEN;
             InterlockedDecrement(&g_track.taken);
+        }
+        if (c[p] & ACCESS) {
+            c[p] &= ~ACCESS;
+            InterlockedDecrement(&g_track.access);
         }
     }
 }
@@ -2222,7 +2249,35 @@ static bool page_taken(u64 key) {
     return c && (*c & TAKEN);
 }
 
+static bool page_access_watched(u64 key) {
+    const u16* c = page_count(key, false);
+    return c && (*c & ACCESS);
+}
+
+// Ends the access watch on the page of a faulting access, if there is one: the access is retried, and what
+// else protects the page claims it then.
+static bool end_access_watch(u64 addr, bool read) {
+    if (!g_track.access)
+        return false;
+    u64 page = addr & ~(u64)(HOST_PAGE - 1);
+    AcquireSRWLockShared(&g_mem.range_lock);
+    const RangeSlot* s = find_range_locked((const void*)addr);
+    u64 key = s ? canonical(s, page, true) : 0;
+    AcquireSRWLockShared(&g_track.lock);
+    bool watched = key && page_access_watched(key);
+    ReleaseSRWLockShared(&g_track.lock);
+    ReleaseSRWLockShared(&g_mem.range_lock);
+    if (!watched)
+        return false;
+    take_or_give((const void*)page, HOST_PAGE, false, ACCESS);
+    if (g_track.access_listener) // after the watch ended: one armed again on hearing of it stays
+        g_track.access_listener(addr, 1, read);
+    return true;
+}
+
 bool tracking_access_fault(u64 addr, u32* range_flags) {
+    if (end_access_watch(addr, true))
+        return true;
     if (!g_track.taken)
         return false;
     u64 page = addr & ~(u64)(HOST_PAGE - 1);
@@ -2555,6 +2610,8 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken, u32
         *was_taken = false;
     if (!tracking_active())
         return false;
+    if (end_access_watch(addr, false))
+        return true;
     u64 page = addr & ~(u64)(HOST_PAGE - 1);
     ReportList reports;
     VaRunList runs;
@@ -2750,7 +2807,7 @@ bool tracking_protects_access(const RangeSlot* s, u64 addr, bool write) {
         return false;
     AcquireSRWLockShared(&g_track.lock);
     const u16* c = page_count(key, false);
-    bool claims = c && ((*c & TAKEN) || (write && (*c & COUNT_MASK)));
+    bool claims = c && ((*c & (TAKEN | ACCESS)) || (write && (*c & COUNT_MASK)));
     ReleaseSRWLockShared(&g_track.lock);
     return claims;
 }

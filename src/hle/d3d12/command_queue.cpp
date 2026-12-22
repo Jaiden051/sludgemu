@@ -1126,7 +1126,8 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
             const ListSegment& seg = list->segments[s];
             if (b.count == SUBMIT_BATCH)
                 last = flush(self, &b, last, &pt_synced);
-            if (seg.closed) // a part that didn't close would remove the device (logged at Close)
+            // A part that didn't close would remove the device (logged at Close).
+            if (seg.closed && !seg.empty)
                 b.lists[b.count++] = seg.list;
             if (s + 1 == list->segment_count)
                 break;
@@ -1135,12 +1136,19 @@ static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT c
                 if (comp != UINT64_MAX && comp >= seg.value)
                     continue; // wait is already satisfied; keep coalescing SubmitBatch
             }
+            if (list->segments[s + 1].signal_only)
+                continue; // signaled together with the next
             last = flush(self, &b, last, &pt_synced);
             u64 qs0 = exec_t0 ? prof_now_qpc() : 0;
             switch (seg.sync) {
-            case LIST_SYNC_SIGNAL:
-                fence_op(self, BACKLOG_SIGNAL, seg.fence, seg.value);
+            case LIST_SYNC_SIGNAL: {
+                u32 first = s;
+                while (list->segments[first].signal_only)
+                    first--;
+                for (; first <= s; first++)
+                    fence_op(self, BACKLOG_SIGNAL, list->segments[first].fence, list->segments[first].value);
                 break;
+            }
             case LIST_SYNC_WAIT: {
                 bool covered = gpu_fence_wait_covered(seg.fence, seg.value);
                 if (seg.counter && !covered) {
