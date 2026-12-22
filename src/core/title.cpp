@@ -53,6 +53,27 @@ template <usize N> static bool scalar(IXmlReader* reader, char (&out)[N]) {
     return false;
 }
 
+// Localized packages name strings in their resources.pri: replaces such a reference with its text in the
+// host's language, or with nothing if it can't be read. A bare name is in the package's "resources" map.
+template <usize N> static void load_resource(const wchar_t* dir, char (&text)[N]) {
+    const char* prefix = "ms-resource:";
+    if (strncmp(text, prefix, strlen(prefix)))
+        return;
+    const char* name = text + strlen(prefix);
+    const char* root = !strncmp(name, "//", 2) ? "ms-resource:"
+                       : name[0] == '/'        ? "ms-resource://"
+                       : strchr(name, '/')     ? "ms-resource:///"
+                                               : "ms-resource:///resources/";
+    wchar_t source[MAX_PATH + N + 64];
+    wchar_t value[N] = {};
+    _snwprintf(source, ARRAY_COUNT(source), L"@{%s\\resources.pri? %S%S}", dir, root, name);
+    HRESULT hr = SHLoadIndirectString(source, value, (UINT)N, nullptr);
+    if (FAILED(hr) || !str_to_narrow(text, N, value)) {
+        LOG_W("title", "cannot read %s from the package's resources (0x%08lx)", name, (unsigned long)hr);
+        text[0] = 0;
+    }
+}
+
 static bool read_config(IStream* file, TitleInfo* out, const wchar_t* selected) {
     STATSTG stat = {};
     ComPtr<IXmlReader> xml;
@@ -164,7 +185,11 @@ static bool read_config(IStream* file, TitleInfo* out, const wchar_t* selected) 
             advanced = !_stricmp(mode, "Advanced");
         }
     }
-    str_to_wide(out->display_name, ARRAY_COUNT(out->display_name), override_name[0] ? override_name : display);
+    char (&name)[sizeof(display)] = override_name[0] ? override_name : display;
+    load_resource(out->dir, name);
+    load_resource(out->dir, out->description);
+    load_resource(out->dir, out->publisher_display_name);
+    str_to_wide(out->display_name, ARRAY_COUNT(out->display_name), name);
     return hr == S_FALSE;
 }
 

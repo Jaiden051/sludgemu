@@ -319,7 +319,9 @@ static HWND create_window(Create create, DWORD ex_style, Str class_name, Str win
     g_window.title_proc = (WNDPROC)(IsWindowUnicode(hwnd) ? SetWindowLongPtrW : SetWindowLongPtrA)(
         hwnd, GWLP_WNDPROC, (LONG_PTR)&window_proc);
     if (g_window.display_name[0])
-        SetWindowTextW(hwnd, g_window.display_name);
+        // Straight to the default procedure: titles can register an ANSI class whose procedure hands its
+        // messages to DefWindowProcW, which would read the converted text as UTF-16.
+        DefWindowProcW(hwnd, WM_SETTEXT, 0, (LPARAM)g_window.display_name);
     RECT r = {0, 0, cw, ch};
     AdjustWindowRectEx(&r, new_style, FALSE, new_ex);
     int ww = r.right - r.left, wh = r.bottom - r.top;
