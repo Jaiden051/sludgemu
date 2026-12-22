@@ -343,6 +343,11 @@ struct Translator {
     bool exec_bits;   // the scalar result being written is data: written to EXEC, it is converted
     u32 wave_threads; // exact mode: threads per group, console waves per group
     u32 group_waves;
+    bool may_split; // set before translate_prepare: the front end can run wave64 programs as split waves
+    // Wave64 program run as two independent desktop waves of 32 per console wave, one lane per thread (see
+    // waves_split). Of a mask's two dwords only the first is used, whichever half the wave is; group_waves
+    // counts the desktop waves.
+    bool split;
     u8 hoisted[SHADER_MAX_HOISTED]; // SGPRs read before the halves of the instruction being emitted
     u32 hoisted_count;
     bool dpp_active;
@@ -602,6 +607,9 @@ const char* raw_operand(Translator& t, const RdnaInst& in, u32 i, u32 part);
 bool literal_value(const char* expr, u32* value);
 // A dword of bits in mask form (constants fold).
 const char* lane_mask_of(Translator& t, const char* bits);
+// Whether a wave64 program may run each of its waves as two of 32 lanes that know nothing of each other
+// (translate_split.cpp).
+bool waves_split(const Translator& t);
 // Whether an SGPR holds a mask in this exact-mode program (EXEC always does).
 bool sgpr_is_mask(Translator& t, u32 reg);
 // The mask dword a per-lane instruction's lane mask result goes to (0 for one lane per thread).

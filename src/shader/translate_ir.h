@@ -58,6 +58,9 @@ struct IrTranslateOptions {
     // With IR_FLAT_BY_COST: the most blocks times instructions a compute program keeps its branches with
     // (0: BRANCHY_MAX_COST, see emit_flat).
     u64 branchy_max_cost;
+    // Keep every wave64 program's waves whole, two lanes per thread on desktop waves of 32, where they
+    // could be split (see waves_split), so that tools can compare the two.
+    bool whole_waves;
 };
 
 // Translates `code` to `ir` (reset first, optimized on success) and `desc`. `out` gets what the pipeline

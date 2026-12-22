@@ -2709,7 +2709,7 @@ static void emit_prologue(IrTranslator& x) {
     }
     IrVal wave_index = x.k(0);
     // Mesh shaders always number their waves: the outputs go by thread index.
-    if (t.group_waves > 1 && (mesh || thread_ids_read(t) || tg_size_sgpr != ~0u)) {
+    if (t.group_waves > 1 && (mesh || t.split || thread_ids_read(t) || tg_size_sgpr != ~0u)) {
         // Without room for the counter next to the program's LDS, its first dword holds it at the start:
         // console LDS starts undefined. (Mesh shaders keep it apart: check_mesh_program counts it.)
         bool borrow = !mesh && lds_bytes + 4 > DESKTOP_MAX_LDS_BYTES;
@@ -2735,12 +2735,15 @@ static void emit_prologue(IrTranslator& x) {
         if (borrow)
             x.dx(DXOP_Barrier, IR_VOID, x.k(9));
     }
+    IrVal console_wave = t.split ? x.lshri(wave_index, 1u) : wave_index;
+    u32 console_waves = t.split ? t.group_waves / 2 : t.group_waves;
+    x.upper_half = t.split ? x.nonzero(x.band(wave_index, x.k(1))) : IR_NONE;
     if (tg_size_sgpr != ~0u)
-        write_var(x, x.sgpr_var[tg_size_sgpr], x.bor(x.shli(wave_index, 6u), x.k(t.group_waves & 0x3Fu)));
+        write_var(x, x.sgpr_var[tg_size_sgpr], x.bor(x.shli(console_wave, 6u), x.k(console_waves & 0x3Fu)));
     x.thread[0] = x.add(x.mul(wave_index, x.k(t.lanes * (u32)t.wave_lanes)), x.lane);
     x.thread[1] = x.add(x.thread[0], x.k(32));
     if (mesh)
-        ti_mesh_registers(x, wave_index);
+        ti_mesh_registers(x, console_wave);
 
     // EXEC starts with the lanes that run: a group that doesn't fill its last console wave has its last
     // lanes off.
@@ -3247,6 +3250,7 @@ static bool translate_ir_once(const void* code, u32 size, const ShaderInfo& info
     x->stub_memory = options.stub_memory;
     x->flat_choice = options.flat;
     x->stub_sink = ~0u;
+    x->t.may_split = !options.whole_waves;
     bool ok = translate_prepare(x->t, code, size, info, target, out, keep_exec_guards);
     if (ok)
         ir_set_wave_lanes(ir, any_wave_size ? 0 : x->t.wave_lanes);

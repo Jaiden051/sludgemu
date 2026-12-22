@@ -2477,8 +2477,9 @@ static bool test_write_miss_gpu(GpuBench& b, ShaderInfo info) {
                           1, 0x28);
     ShaderInfo info128 = info;
     info128.threads[0] = 128;
+    // Two console waves, which run split (see waves_split): four desktop waves note.
     ok &= write_miss_case(b, "write miss raw x3 two waves", k_raw3, sizeof(k_raw3), info128,
-                          WRITE_MISS_RAW_SLOT, 2, 0x28);
+                          WRITE_MISS_RAW_SLOT, 4, 0x28);
     static const u32 k_lane0_off[] = {
         0xbe830380,                   // 0x00 s_mov_b32 s3, 0
         0xf4080301, 0xfa000000u | (WRITE_MISS_RAW_SLOT * 32u),

@@ -13,6 +13,7 @@ set(SLUDGE_SHADER_SOURCES
     shader/translate_emit.cpp
     shader/translate_flow.cpp
     shader/translate_lanes.cpp
+    shader/translate_split.cpp
     shader/translate_rt.h
     shader/translate_rt.cpp
     shader/translate_alu.cpp

@@ -173,6 +173,7 @@ struct IrTranslator {
 
     // Values the prologue computes once (they dominate every block).
     IrVal lane;         // WaveGetLaneIndex (masked to 0..31 when mesh_subwave)
+    IrVal upper_half;   // split waves: whether this one is the console wave's lanes 32..63
     IrVal raw_lane;     // raw WaveGetLaneIndex (0..63 on Wave64); equals `lane` unless mesh_subwave
     IrVal subwave_base; // raw_lane & 32u (0 or 32) when mesh_subwave, else IR_NONE
     IrVal thread[2];    // the console flat thread index of each half's lane

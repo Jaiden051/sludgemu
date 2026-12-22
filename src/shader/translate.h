@@ -19,6 +19,9 @@
 //   vector register has a variable per half (v<n>_0, v<n>_1) and vector instructions are emitted once
 //   per half. Desktop groups are whole desktop waves, each one console wave (numbered at the start);
 //   the console thread IDs are computed from the console wave and lane.
+//   Emitting everything twice doubles the code and the registers alive, so the IR front end splits the
+//   waves of programs that can't tell (most; see translate_split.cpp): two desktop waves, one console lane
+//   per thread.
 // - Mask dword h (exec_lo/exec_hi, vcc_lo/vcc_hi, ...) belongs to half h: in desktop lane L it holds
 //   bit L of that dword, broadcast. 32-bit mask operations then work dword by dword unchanged.
 // - Which registers hold masks is tracked statically (written by compares, carries, saveexec, moves
