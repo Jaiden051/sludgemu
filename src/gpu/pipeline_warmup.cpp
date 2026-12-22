@@ -50,7 +50,8 @@ struct WarmCounts {
 };
 
 // Only pipelines seen in actual work delay launch: dispatched compute first, then drawn graphics. Asked to
-// make everything, the compute pipelines no run dispatched follow, and nothing is cut short.
+// make everything, the compute pipelines no run dispatched and the undrawn graphics recipes
+// (gpu/pipeline_book.h) follow, and nothing is cut short.
 struct Warmup {
     bool everything;
     bool graphics;         // the phase running
@@ -1014,6 +1015,17 @@ static bool run_phase(Warmup* w, ID3D12Device* device, const wchar_t* exe_path, 
     return !w->closed;
 }
 
+static void add_counts(WarmCounts* to, const WarmCounts& c) {
+    to->count += c.count;
+    to->finished += c.finished;
+    to->made += c.made;
+    to->reused += c.reused;
+    to->bad += c.bad;
+    to->skipped += c.skipped;
+    to->later += c.later;
+    to->unflushed += c.unflushed;
+}
+
 void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, bool everything) {
     if (gpu_options().warp)
         return;                          // nothing to cache for the software rasterizer
@@ -1049,7 +1061,8 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, b
     // are available, including the actual rectangle geometry shader for recipes that require it.
     for (u32 i = 0; i < recorded; i++)
         recorded_dispatched += (book->pipelines[i].flags & BOOK_DISPATCHED) != 0;
-    w.shader_slots = recorded_recipes;
+    u32 recorded_undrawn = everything ? book->undrawn.count : 0;
+    w.shader_slots = recorded_recipes + recorded_undrawn;
     if (w.shader_slots)
         w.shaders = (WarmShader*)calloc(w.shader_slots, sizeof(WarmShader));
     u32* order = (u32*)malloc(
@@ -1083,10 +1096,23 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, b
     for (u32 i = 0; i < ordered_rest; i++)
         rest[i] = book->pipelines[rest_order[i]];
     free(rest_order);
+    // For each large program and root signature no draw used yet, a pipeline of them.
+    u32 ordered_undrawn = 0;
+    BookRecipe* undrawn = nullptr;
+    u32* undrawn_order = recorded_undrawn ? (u32*)malloc((usize)recorded_undrawn * sizeof(u32)) : nullptr;
+    if (undrawn_order)
+        ordered_undrawn = book_undrawn_warm_order(book, &done, undrawn_order);
+    if (ordered_undrawn)
+        undrawn = (BookRecipe*)malloc((usize)ordered_undrawn * sizeof(BookRecipe));
+    if (!undrawn)
+        ordered_undrawn = 0;
+    for (u32 i = 0; i < ordered_undrawn; i++)
+        undrawn[i] = book->undrawn[undrawn_order[i]];
+    free(undrawn_order);
     pipeline_book_release();
     free(order);
     done.ids.release();
-    if (!ordered_compute && !ordered_recipes && !ordered_rest) {
+    if (!ordered_compute && !ordered_recipes && !ordered_rest && !ordered_undrawn) {
         if (recorded || recorded_recipes)
             LOG_I("gpu",
                   "pipeline warm-up: nothing eligible to warm (%u dispatched compute of %u recorded, "
@@ -1099,9 +1125,9 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, b
         return; // the warm log stays open: the title's process notes the pipelines it makes
     }
     LOG_I("gpu",
-          "pipeline warm-up: %u dispatched compute, %u drawn graphics and %u never dispatched compute "
-          "pipelines to check/warm",
-          ordered_compute, ordered_recipes, ordered_rest);
+          "pipeline warm-up: %u dispatched compute, %u drawn graphics, %u never dispatched compute and %u "
+          "never drawn graphics pipelines to check/warm",
+          ordered_compute, ordered_recipes, ordered_rest, ordered_undrawn);
 
     QueryPerformanceFrequency(&w.frequency);
     QueryPerformanceCounter(&w.start);
@@ -1127,24 +1153,27 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, b
         w.entries = rest;
         w.counts[0] = {};
         open = run_phase(&w, device, exe_path, ordered_rest, recorded - recorded_dispatched);
-        const WarmCounts& r = w.counts[0];
-        c.count += r.count;
-        c.finished += r.finished;
-        c.made += r.made;
-        c.reused += r.reused;
-        c.bad += r.bad;
-        c.skipped += r.skipped;
-        c.later += r.later;
-        c.unflushed += r.unflushed;
+        add_counts(&c, w.counts[0]);
+    }
+    WarmCounts g = w.counts[1];
+    BookRecipe* drawn = w.recipes;
+    if (open && ordered_undrawn) {
+        w.graphics = true;
+        w.recipes = undrawn;
+        w.counts[1] = {};
+        graphics_pipeline_init(device);
+        open = run_phase(&w, device, exe_path, ordered_undrawn, recorded_undrawn);
+        graphics_pipeline_init(nullptr);
+        add_counts(&g, w.counts[1]);
     }
     if (w.window)
         DestroyWindow(w.window);
     g_warmup = nullptr;
     free(w.shaders);
     free(entries);
-    free(w.recipes);
+    free(drawn);
+    free(undrawn);
     free(rest);
-    const WarmCounts& g = w.counts[1];
     if (c.count || c.reused || c.skipped || g.count || g.reused || g.skipped)
         LOG_I("gpu",
               "pipeline warm-up: compute %u made (%u reused), %u failed, %u skipped, %u for next run, %u "

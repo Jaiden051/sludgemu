@@ -343,6 +343,8 @@ static void decode_fixed_state(const u8* ctx, const u8* metadata, PipelineFixedS
 // --- creation ----------------------------------------------------------------------------------------
 
 static void pipeline_created(ConsolePipelineState* pso);
+struct StreamPipeline;
+static void record_undrawn(ConsolePipelineState* pso, const StreamPipeline& sp);
 
 // ShaderInfo::ps_db_shader_control for a pipeline: alpha to coverage takes pixels away after the program, which
 // the register's kill bit stands for.
@@ -555,6 +557,8 @@ enum StreamSubobject : u32 {
     STREAM_STRIP_CUT = 13,
     STREAM_TOPOLOGY_TYPE = 14,
     STREAM_RENDER_TARGET_FORMATS = 15,
+    STREAM_DEPTH_FORMAT = 16,
+    STREAM_SAMPLE_DESC = 17,
     STREAM_DEPTH_STENCIL1 = 21,
     STREAM_AS = 23,
     STREAM_MS = 24,
@@ -571,6 +575,8 @@ struct StreamPipeline {
     D3D12_INPUT_LAYOUT_DESC layout; // the title's, valid while the pipeline is made
     PipelineFixedState fixed;
     D3D12_RT_FORMAT_ARRAY targets; // the render target formats the pipeline is made for (console formats)
+    DXGI_FORMAT depth_format;      // the same for depth
+    u32 sample_count;
 };
 
 // D3D12's defaults for what a stream leaves out.
@@ -692,8 +698,14 @@ static bool read_stream(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, StreamPipe
         case STREAM_RENDER_TARGET_FORMATS:
             memcpy(&out->targets, p, sizeof(out->targets));
             break;
+        case STREAM_DEPTH_FORMAT:
+            memcpy(&out->depth_format, p, 4);
+            break;
+        case STREAM_SAMPLE_DESC:
+            memcpy(&out->sample_count, p, 4);
+            break;
         default:
-            break; // formats, sample description, flags and console extensions: not needed here
+            break; // flags and console extensions: not needed here
         }
         at = ALIGN_UP(inner + k_subobject_size[type], (usize)8);
     }
@@ -968,6 +980,8 @@ static HRESULT create_stream_pipeline(const StreamPipeline& sp, bool readable, c
             }
         }
         pipeline_created(pso);
+        if (pso->translated && !compute)
+            record_undrawn(pso, sp);
     }
     if (fixed_oom) {
         LOG_W("d3d12", "pipeline state %p from a stream: out of memory interning its fixed state; not created", pso);
@@ -1394,7 +1408,7 @@ static void note_compute_pipeline_now(ConsolePipelineState* pso, u32 flags);
 static void count_pipeline(bool compute, PipelineOrigin origin, u32 driver_ms);
 static u64 store_key(const ConsolePipelineState* pso, const PipelineOutputs& outputs, ID3DBlob* serialized);
 static void note_graphics_pipeline(const ConsolePipelineState* pso, const PipelineOutputs& outputs,
-                                   ID3DBlob* signature, u32 driver_ms);
+                                   ID3DBlob* signature, u32 driver_ms, u32 flags = 0);
 static void cold_compile_wake();
 
 static void variant_arm_stall(PipelineVariant* v) {
@@ -2901,9 +2915,10 @@ static void CALLBACK recipe_job_tp(PTP_CALLBACK_INSTANCE, void* context) {
 
 // A desktop graphics pipeline was made for a draw (or ahead of one, for formats drawn with before), the
 // driver taking `driver_ms`: its recipe goes to the pipeline book, so that the warm-up can make it again
-// before the title starts, and it is counted. Runs on the worker that made it.
+// before the title starts, and it is counted. Runs on the worker that made it. `flags`: RECIPE_UNDRAWN for
+// one only created (record_undrawn_job).
 static void note_graphics_pipeline(const ConsolePipelineState* pso, const PipelineOutputs& outputs,
-                                   ID3DBlob* signature, u32 driver_ms) {
+                                   ID3DBlob* signature, u32 driver_ms, u32 flags) {
     // (Recipes hold no geometry shader: those pipelines are made when drawn, or ahead by their identity.)
     if (!pso->identity || !pso->programs[0] || !pso->fixed || pso->programs[2])
         return;
@@ -2916,7 +2931,7 @@ static void note_graphics_pipeline(const ConsolePipelineState* pso, const Pipeli
         r.programs[i] = p ? p->key : 0;
         r.code_sizes[i] = p ? p->code_size : 0;
     }
-    r.flags = pso->mesh ? RECIPE_MESH : 0;
+    r.flags = flags | (pso->mesh ? RECIPE_MESH : 0);
     r.driver_ms = driver_ms;
     r.outputs = outputs;
     r.fixed = *pso->fixed;
@@ -2934,6 +2949,63 @@ static void note_graphics_pipeline(const ConsolePipelineState* pso, const Pipeli
         memcpy(job + 1, blob, blob_size);
     if (!TrySubmitThreadpoolCallback(recipe_job_tp, job, nullptr) && !gpu_job_queue(recipe_job, job))
         free(job);
+}
+
+// Programs of less DXIL than this compile in well under a second: not worth a recipe of their own.
+#define UNDRAWN_DXIL_MIN (30u << 10)
+
+struct UndrawnJob {
+    ConsolePipelineState* pso; // referenced for the job
+    PipelineOutputs outputs;
+};
+
+// Records a created pipeline that has a large program no recorded one has with its root signature
+// (RECIPE_UNDRAWN), once its programs are translated: their inline samplers are part of the signature.
+static void record_undrawn_job(void* context) {
+    UndrawnJob* job = (UndrawnJob*)context;
+    ConsolePipelineState* pso = job->pso;
+    for (u32 i = 0; i < 2; i++)
+        if (pso->programs[i] && shader_program_then(pso->programs[i], record_undrawn_job, job))
+            return;
+    if (programs_ready(pso) && desktop_signature_exists(pso)) {
+        SamplerSet sets[PIPELINE_PROGRAMS];
+        u32 set_count = program_samplers(pso, pso->programs[1], sets);
+        ID3DBlob* serialized = nullptr;
+        console_root_signature_desktop(pso->root_signature, sets, set_count, false, &serialized);
+        u64 signature =
+            serialized ? book_hash(serialized->GetBufferPointer(), serialized->GetBufferSize()) : 0;
+        bool wanted = false;
+        for (u32 i = 0; i < 2 && serialized && !wanted; i++) {
+            const ShaderProgram* p = pso->programs[i];
+            wanted =
+                p && p->binary.dxil_size >= UNDRAWN_DXIL_MIN && !pipeline_book_has_stage(p->key, signature);
+        }
+        if (wanted)
+            note_graphics_pipeline(pso, variant_key(pso, &job->outputs), serialized, 0, RECIPE_UNDRAWN);
+    }
+    console_release(pso);
+    free(job);
+}
+
+static void record_undrawn(ConsolePipelineState* pso, const StreamPipeline& sp) {
+    if (pso->twin || pso->programs[2]) // the same as one seen before, or none a recipe can hold
+        return;
+    UndrawnJob* job = (UndrawnJob*)calloc(1, sizeof(UndrawnJob));
+    if (!job || !console_try_add_ref(pso)) {
+        free(job);
+        return;
+    }
+    job->pso = pso;
+    PipelineOutputs& o = job->outputs;
+    o.render_target_count = (u8)(sp.targets.NumRenderTargets < 8 ? sp.targets.NumRenderTargets : 8);
+    for (u32 i = 0; i < o.render_target_count; i++)
+        o.render_target_formats[i] = (u8)format_desktop(sp.targets.RTFormats[i]);
+    o.depth_format = (u8)format_desktop(sp.depth_format);
+    o.sample_count = (u8)(sp.sample_count ? sp.sample_count : 1);
+    if (!gpu_job_queue_background(record_undrawn_job, job)) {
+        console_release(pso);
+        free(job);
+    }
 }
 
 static u64 pipeline_identity(const ConsolePipelineState* pso) {

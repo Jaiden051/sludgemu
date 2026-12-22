@@ -21,8 +21,8 @@
 //   --model=MODEL      console to present as: series-x or series-s (default: what the host fits)
 //   --no-warm-pipelines  start the title without first making the compute pipelines earlier runs
 //                        recorded that the driver doesn't have cached (gpu/pipeline_warmup.h)
-//   --warm-all-pipelines  first make every compute pipeline earlier runs recorded, used or not, however long
-//                         it takes (once per driver, then what is new)
+//   --warm-all-pipelines  first make every pipeline earlier runs recorded, used or not, however long it
+//                         takes (once per driver, then what is new)
 //   --dump-threads-after=N   log every thread's backtrace every N seconds (hang diagnosis)
 //   --watch-write=SPEC       log every write to an 8-byte location ("module.dll+0xRVA" or "0xADDR")
 //   --trace-exec=SPEC[,...]  log registers when up to three code locations run

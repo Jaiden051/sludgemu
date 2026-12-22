@@ -572,6 +572,76 @@ static BookRecipe recipe(u64 identity, u64 signature, u64 vs, u64 ps, u8 rt_form
     return r;
 }
 
+// An undrawn recipe: one a title created and no draw used.
+static BookRecipe undrawn(u64 identity, u64 signature, u64 first, u64 pixel) {
+    BookRecipe r = recipe(identity, signature, first, pixel, 28, 0);
+    r.flags |= RECIPE_UNDRAWN;
+    return r;
+}
+
+// Undrawn recipes: kept only for program and root signature pairs no other recipe has, apart from the drawn
+// ones, and round tripped and carried with them.
+static void test_undrawn_recipes() {
+    PipelineBook b;
+    book_init(&b);
+    u8 blob[32] = {5, 4, 3};
+    book_add_signature(&b, 10, blob, sizeof(blob));
+    BookRecipe drawn = recipe(1, 10, 100, 200, 28, 300);
+    CHECK(book_merge_recipe(&b, drawn) == BOOK_CHANGE_NEW);
+    CHECK(book_has_stage(&b, 100, 10) && book_has_stage(&b, 200, 10));
+    CHECK(!book_has_stage(&b, 100, 11) && !book_has_stage(&b, 101, 10));
+    // Both programs in a drawn recipe with the root signature: nothing to add. One new, or both with
+    // another signature: added, once.
+    CHECK(book_merge_recipe(&b, undrawn(2, 10, 100, 200)) == BOOK_CHANGE_NONE);
+    BookRecipe pixel = undrawn(3, 10, 100, 201);
+    CHECK(book_merge_recipe(&b, pixel, true) == BOOK_CHANGE_NEW && !b.undrawn.count);
+    CHECK(book_merge_recipe(&b, pixel) == BOOK_CHANGE_NEW);
+    CHECK(book_merge_recipe(&b, undrawn(4, 10, 100, 201)) == BOOK_CHANGE_NONE);
+    CHECK(book_merge_recipe(&b, undrawn(5, 11, 100, 200)) == BOOK_CHANGE_NEW);
+    CHECK(book_merge_recipe(&b, undrawn(6, 10, 102, 0)) == BOOK_CHANGE_NEW); // no pixel program
+    CHECK(b.recipes.count == 1 && b.undrawn.count == 3);
+    // Apart from the drawn ones, whose formats are built ahead in play.
+    PipelineOutputs outs[PIPELINE_BOOK_MAX_OUTPUTS];
+    CHECK(book_recipe_outputs(&b, 3, outs, PIPELINE_BOOK_MAX_OUTPUTS) == 0);
+    // The same pipeline once drawn: the same ID, a recipe of its own.
+    BookRecipe then = recipe(3, 10, 100, 201, 28, 7);
+    CHECK(book_recipe_id(then) == book_recipe_id(pixel));
+    CHECK(book_merge_recipe(&b, then) == BOOK_CHANGE_NEW && b.recipes.count == 2);
+
+    WarmSet done = {};
+    u32 order[8];
+    u32 expected[] = {0, 2}; // 1: its signature isn't stored
+    CHECK(book_undrawn_warm_order(&b, &done, order) == 2 && memcmp(order, expected, sizeof(expected)) == 0);
+    CHECK(book_recipe_warm_order(&b, &done, order) == 2);
+
+    // Written and read back, then carried to another generation's book, but for what that one has.
+    const u64 gen = 0x78;
+    usize bytes = book_encoded_bytes(&b);
+    u8* data = (u8*)malloc(bytes);
+    CHECK(book_encode_all(&b, gen, data) == bytes);
+    PipelineBook c;
+    book_init(&c);
+    CHECK(book_decode(&c, data, bytes, gen) == bytes);
+    CHECK(c.recipes.count == 2 && c.undrawn.count == 2); // 201's pair has a drawn recipe now
+    free(data);
+    PipelineBook into;
+    book_init(&into);
+    u32 dropped = 0;
+    CHECK(book_carry(&into, &c, nullptr, &dropped) == 3 && !dropped);
+    CHECK(into.recipes.count == 2 && into.undrawn.count == 1 && into.undrawn[0].programs[0] == 102);
+    book_free(&into);
+    book_free(&c);
+
+    // Enough to grow the set of pairs several times.
+    for (u32 i = 0; i < 1500; i++)
+        book_merge_recipe(&b, undrawn(1000 + i, 10, 5000 + i, 9000 + i));
+    bool all = true;
+    for (u32 i = 0; i < 1500; i++)
+        all &= book_has_stage(&b, 5000 + i, 10) && book_has_stage(&b, 9000 + i, 10);
+    CHECK(all && !book_has_stage(&b, 5000 + 1500, 10));
+    book_free(&b);
+}
+
 // Recipes: keyed by content (formats, signature, flags), the longest time kept, found by identity in
 // recording order, round tripped through records whole, and ordered for warming in recording order.
 static void test_recipes() {
@@ -978,6 +1048,7 @@ void test_pipeline_book() {
     test_files();
     test_carry_over();
     test_recipes();
+    test_undrawn_recipes();
     test_recipe_files();
     test_warm_log_refused();
     test_warm_log_bad_query();

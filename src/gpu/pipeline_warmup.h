@@ -25,6 +25,6 @@
 
 // Runs the warm-up (creating the desktop device and opening the shader cache first, as the title would
 // on its first D3D12 call). Returns once it is done. `everything`: makes also the recorded compute
-// pipelines no run has dispatched, and lets nothing wait for the next run. It takes minutes the first time;
+// pipelines no run has dispatched and the undrawn graphics recipes, and lets nothing wait for the next run. It takes minutes the first time;
 // what is made when its window is closed is kept.
 void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, bool everything);
