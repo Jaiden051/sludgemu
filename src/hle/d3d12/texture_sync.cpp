@@ -2052,6 +2052,13 @@ static ConsoleTextureDesc layout_desc(const D3D12_RESOURCE_DESC1& d) {
     return t;
 }
 
+// The format buffers copy to plane 0 of a texture in. Formats with stencil have a plane of their own for it,
+// so their first one is depth alone.
+static DXGI_FORMAT upload_format(DXGI_FORMAT format) {
+    DXGI_FORMAT desktop = format_desktop_resource(format);
+    return format_info(desktop).kind == FORMAT_KIND_DEPTH_STENCIL ? DXGI_FORMAT_R32_TYPELESS : desktop;
+}
+
 static void texture_barrier(ID3D12GraphicsCommandList8* list, ID3D12Resource* texture, bool before_copy,
                             bool dedicated_queue = false) {
     D3D12_TEXTURE_BARRIER b = {};
@@ -5376,7 +5383,7 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
             const Load& ld = loads[l];
             const D3D12_RESOURCE_DESC1& d = ld.entry->resource->desc;
             u32 mips = desktop_mips(ld.entry->resource);
-            DXGI_FORMAT fmt = format_desktop_resource(d.Format);
+            DXGI_FORMAT fmt = upload_format(d.Format);
             ID3D12Resource* src_buf = ld.linear_direct ? staging->buffer : scratch->buffer;
             u64 src_base = ld.linear_direct ? staged_base : base;
             for (u32 k = 0; k < ld.count; k++) {
@@ -5439,7 +5446,7 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
                 dst.SubresourceIndex = c.mip + c.slice * mips;
                 D3D12_TEXTURE_COPY_LOCATION src = {src_buf, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
                 src.PlacedFootprint.Offset = src_base + c.offset;
-                src.PlacedFootprint.Footprint = {format_desktop_resource(d.Format), c.width, c.height, c.depth,
+                src.PlacedFootprint.Footprint = {upload_format(d.Format), c.width, c.height, c.depth,
                                                  (UINT)c.row_pitch};
                 list->CopyTextureRegion(&dst, 0, c.dst_y, 0, &src, nullptr);
             }
