@@ -219,57 +219,46 @@ static ThreadSlot g_last_fast_race_rip;
 static volatile long g_step_active = 0;
 
 // Stores sent around a watch (see "stores sent around a watch" below).
-#define SERVE_REPORTS 4u
 #define SERVE_THREADS 256u // threads that may have such a store in flight; more go without
-#define SERVE_CACHE   64u  // pages a thread remembers the answer for
-#define FLIGHT_STRIDE 8u   // a thread's flight is on a cache line of its own
 
-struct ServeCacheEntry {
-    u64 page;     // title address of the 4 KiB page
-    u64 key;      // its canonical address
-    u8* view;     // our own writable address of it; nullptr: nothing remembered
-    u64 report;   // what the watch's client is told was written
-    LONG64 generation; // tracking's when this was found
-    LONG64 reported;   // the client's epoch the page was last reported in
-};
-
-struct ServeThread {
-    bool active;              // a store sent to our view is between its begin and its end
-    u32 flight;               // its slot in g_serve.flights
-    ServeCacheEntry* current; // the remembered page it goes to, or nullptr: reports[] name what to tell
-    Report reports[SERVE_REPORTS];
-    u32 report_count;
-    u64 served;
-    ServeCacheEntry cache[SERVE_CACHE];
-};
-
+// Every such store reads the client, the generation and the epoch, on many threads at once: each has cache
+// lines of its own, so that a change of one (or another thread's flight) doesn't make the others miss.
 static struct {
-    u32 client; // whose watches are passed this way; 0: nobody's
+    alignas(64) u32 client; // whose watches are passed this way; 0: nobody's
     ThreadSlot thread;
-    volatile LONG64 flights[SERVE_THREADS * FLIGHT_STRIDE]; // stores in flight: the page's canonical address | 1
-    ServeThread* volatile threads[SERVE_THREADS];
+    alignas(64) ServeThread* volatile threads[SERVE_THREADS];
     volatile long thread_count;
     // Anything a remembered answer depends on changed: watches, taken pages, mappings (bumped with the
     // tracking lock or the range lock held exclusively).
-    volatile LONG64 generation;
-    volatile LONG64 epoch; // the client took its reports (mem_served_reports_taken)
+    alignas(64) volatile LONG64 generation;
+    alignas(64) volatile LONG64 epoch; // the client took its reports (mem_served_reports_taken)
 } g_serve;
 
-// Waits for the stores in flight to pages of `spans` (canonical, just marked taken) to be done and
-// reported. No tracking lock held.
+// Waits for the stores in flight to pages of `spans` (canonical; nullptr: to any page) to be done and
+// reported. The caller changed what such stores look at first (the generation or the epoch), then called
+// FlushProcessWriteBuffers. No lock held that a store's report takes.
+//
+// A store publishes its flight, then looks, and one of the two sides must see the other. The stores run
+// millions of times a second and this a few hundred times, so the order is paid for here: every processor
+// that runs one of our threads is made to finish its writes. A thread that looked before that has its
+// flight visible below; one that looks after it sees the change.
 static void wait_served_stores(const Span* spans, u32 count) {
     u32 threads = (u32)g_serve.thread_count;
     threads = threads < SERVE_THREADS ? threads : SERVE_THREADS;
-    for (u32 f = 0; f < threads; f++) {
-        volatile LONG64* slot = &g_serve.flights[f * FLIGHT_STRIDE];
-        LONG64 token = *slot;
+    for (u32 k = 0; k < threads; k++) {
+        const ServeThread* t = g_serve.threads[k];
+        // `served` tells one store from the thread's next to the same page. It is read first: if it is of
+        // an earlier store than `flight`, the wait ends early only once that one ended too.
+        u64 served = t ? *(const volatile u64*)&t->served : 0;
+        LONG64 token = t ? t->flight : 0;
         if (!token)
             continue;
         u64 page = (u64)token & ~(u64)(HOST_PAGE - 1);
-        bool ours = false;
+        bool ours = !spans;
         for (u32 i = 0; i < count && !ours; i++)
             ours = spans[i].start <= page && page < spans[i].end;
-        for (u32 spins = 0; ours && *slot == token; spins++) {
+        for (u32 spins = 0; ours && t->flight == token && *(const volatile u64*)&t->served == served;
+             spins++) {
             if (spins < 64)
                 _mm_pause();
             else
@@ -1755,8 +1744,10 @@ static bool take_or_give(const void* base, u64 size, bool take, u16 bit = TAKEN)
     u64 a0 = (prof && runs.count) ? prof_now_qpc() : 0;
     sync_va_runs(runs, stripe_track);
     u64 apply_ticks = a0 ? prof_now_qpc() - a0 : 0;
-    if (take)
+    if (take) {
+        FlushProcessWriteBuffers();
         wait_served_stores(spans.items, spans.count);
+    }
     ReleaseSRWLockShared(&g_mem.range_lock);
     if (prof)
         record_track_prof(0, spans.count, live_count, t1 - t0, t2 - t1, t3 - t2, t4 - t3, apply_ticks);
@@ -1942,6 +1933,8 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
             if (prof)
                 apply_ticks = prof_now_qpc() - a0;
         }
+        if (any_take)
+            FlushProcessWriteBuffers();
         for (u32 i = 0; any_take && i < count; i++) {
             if (prep[i].valid && prep[i].take)
                 wait_served_stores(&spans.items[prep[i].span_first], prep[i].span_count);
@@ -2082,6 +2075,7 @@ void mem_flush_taken_pages(const void* base, u64 size) {
 // Gives [start, end) of a view just mapped `level` (read-only or no access). (The range's region list
 // catches up after the mapping, so protect_va can't go by it yet.)
 static void protect_new_view(const RangeSlot* s, u64 start, u64 end, u32 level) {
+    note_protected(start, end, true);
     DWORD old;
     if (!VirtualProtect((void*)start, end - start, level == LEVEL_NONE ? PAGE_NOACCESS : read_only(s), &old))
         LOG_W_ONCE("memory", "cannot change the protection of %p (+0x%llx) for access tracking (%lu)",
@@ -2089,6 +2083,9 @@ static void protect_new_view(const RangeSlot* s, u64 start, u64 end, u32 level) 
 }
 
 void tracking_view_mapped(const RangeSlot* s, u32 first_page, u32 count, u32 real) {
+    // The view starts with the range's own protection, whatever was protected at its addresses before.
+    u64 view = (u64)page_va(s, first_page);
+    note_protected(view, view + (u64)count * MEM_PAGE_SIZE, false);
     if (!tracking_active() || !takeable(s))
         return;
     u32* ids = (u32*)malloc(count * sizeof(u32));
@@ -2127,6 +2124,7 @@ void tracking_view_mapped(const RangeSlot* s, u32 first_page, u32 count, u32 rea
 }
 
 void tracking_committed(const RangeSlot* s, u64 lo, u64 hi) {
+    note_protected(lo, hi, false);
     if (!tracking_active() || !s->watch_counts || !takeable(s))
         return;
     AcquireSRWLockShared(&g_track.lock);
@@ -2206,6 +2204,7 @@ void tracking_range_released(RangeSlot* s) {
     }
     free(s->watch_counts);
     s->watch_counts = nullptr;
+    note_protected((u64)s->info.base, (u64)s->info.base + s->info.size, false);
 }
 
 void tracking_frame_freed(u32 id) {
@@ -2326,7 +2325,7 @@ static void step_pages_now(const u64* pages, u64* now) {
 // Only watches of the client that asked for it (mem_serve_stores) are passed this way.
 //
 // A page being taken must not get such a store after its taker read it: a store in flight is published
-// in g_serve.flights before the page's counts are checked, and takers wait for the flights on their
+// (ServeThread::flight) before the page's counts are checked, and takers wait for the flights on their
 // pages once the pages are marked taken (wait_served_stores).
 void mem_serve_stores(u32 client) {
     g_serve.client = client;
@@ -2402,8 +2401,8 @@ static ServeThread* serve_thread() {
         if (!t)
             return nullptr;
         u32 index = (u32)InterlockedIncrement(&g_serve.thread_count) - 1;
-        t->flight = index < SERVE_THREADS ? index * FLIGHT_STRIDE : ~0u;
-        if (index < SERVE_THREADS)
+        t->listed = index < SERVE_THREADS;
+        if (t->listed)
             g_serve.threads[index] = t;
         g_serve.thread.set((uptr)t);
     }
@@ -2419,8 +2418,17 @@ u64 mem_stores_served() {
     return total;
 }
 
+// A page is reported once per epoch. A store reads the epoch after its flight is published, so one whose
+// flight isn't seen here reads the new epoch and reports its page again; the others are waited for, and
+// what they stored is there for the client to read.
 void mem_served_reports_taken() {
     InterlockedIncrement64(&g_serve.epoch);
+    FlushProcessWriteBuffers();
+    wait_served_stores(nullptr, 0);
+}
+
+ServeGateInfo tracking_serve_gate_info() {
+    return {g_serve.thread.index(), &g_serve.generation, &g_serve.epoch};
 }
 
 void tracking_ranges_changed() {
@@ -2430,27 +2438,26 @@ void tracking_ranges_changed() {
 // Where a patched store goes. The common case takes no lock: the thread remembers, page by page, the
 // answer tracking gave, which holds while g_serve.generation stands. The flight is published before the
 // generation is read, and whoever takes a page bumps the generation before it looks for flights: one of
-// the two sees the other.
+// the two sees the other (see wait_served_stores). The gates of patched stores do the common case themselves.
 u8* tracking_patched_store_begin(u64 addr, u32 size) {
     u8* own = (u8*)addr;
     if (!g_serve.client || (addr & (HOST_PAGE - 1)) + size > HOST_PAGE)
         return own;
     ServeThread* t = serve_thread();
-    if (!t || t->active || t->flight == ~0u)
+    if (!t || t->active || !t->listed)
         return own;
     u64 page = addr & ~(u64)(HOST_PAGE - 1);
-    volatile LONG64* flight = &g_serve.flights[t->flight];
     ServeCacheEntry* e = &t->cache[(page >> 12) % SERVE_CACHE];
-    if (e->view && e->page == page) {
-        InterlockedExchange64(flight, (LONG64)(e->key | 1));
+    if (e->page == page) {
+        InterlockedExchange64(&t->flight, (LONG64)e->token);
         if (e->generation == g_serve.generation) {
             t->active = true;
             t->current = e;
-            return e->view + (addr & (HOST_PAGE - 1));
+            return (u8*)(addr + e->to_view);
         }
-        InterlockedExchange64(flight, 0);
+        t->flight = 0;
     }
-    e->view = nullptr;
+    e->page = 0;
     LONG64 generation = g_serve.generation; // before anything below is looked at
     AcquireSRWLockShared(&g_mem.range_lock);
     const RangeSlot* s = find_range_locked((const void*)addr);
@@ -2463,7 +2470,7 @@ u8* tracking_patched_store_begin(u64 addr, u32 size) {
         return own;
     }
     // In flight from here: a taker that marks the page after the check below waits for the store.
-    InterlockedExchange64(flight, (LONG64)(key | 1));
+    InterlockedExchange64(&t->flight, (LONG64)(key | 1));
     u32 report_count = 0;
     AcquireSRWLockShared(&g_track.lock);
     const u16* count = page_count_in_range(s, key);
@@ -2488,35 +2495,30 @@ u8* tracking_patched_store_begin(u64 addr, u32 size) {
     ReleaseSRWLockShared(&g_track.lock);
     ReleaseSRWLockShared(&g_mem.range_lock);
     if (!serve) {
-        InterlockedExchange64(flight, 0);
+        t->flight = 0;
         return own;
     }
     t->active = true;
     t->report_count = report_count;
     t->current = nullptr;
     if (report_count == 1) {
-        *e = {page, key, view - (addr & (HOST_PAGE - 1)), t->reports[0].base, generation, -1};
+        *e = {page, key | 1, (u64)view - addr, generation, -1, t->reports[0].base};
         t->current = e;
     }
     return view;
 }
 
 // The store is done: it is reported before it stops being in flight (a taker waiting for it finds the
-// report). A remembered page is reported once per epoch of the client: the client takes its reports,
-// then starts an epoch, then reads the memory. A store whose thread still reads the old epoch after it
-// (after a full barrier: the store must not sit in the thread's store buffer while the epoch is read)
-// came before the client's read, and the page's report of that epoch is among those the client took or
-// still waits for it.
+// report). A remembered page is reported once per epoch of the client (see mem_served_reports_taken).
+// Plain stores end it: they become visible after the store's own bytes, and nothing this thread reads next
+// depends on a taker having seen them.
 void tracking_patched_store_end() {
     ServeThread* t = (ServeThread*)g_serve.thread.get();
     if (!t || !t->active)
         return;
+    _ReadWriteBarrier();
     t->active = false;
-    t->served++;
     if (ServeCacheEntry* e = t->current) {
-        // The barrier: a locked instruction on the thread's own stack, which costs less than MFENCE.
-        volatile LONG barrier = 0;
-        InterlockedOr(&barrier, 0);
         LONG64 epoch = g_serve.epoch;
         if (e->reported != epoch) {
             e->reported = epoch;
@@ -2526,9 +2528,8 @@ void tracking_patched_store_end() {
         for (u32 i = 0; i < t->report_count; i++)
             notify_write(t->reports[i].base, t->reports[i].size, MEM_STORE_SERVED, t->reports[i].client);
     }
-    // A plain store: nothing this thread reads next depends on a taker having seen the flight end, and a
-    // taker that still sees it only waits until the store leaves this thread's store buffer.
-    g_serve.flights[t->flight] = 0;
+    *(volatile u64*)&t->served = t->served + 1;
+    t->flight = 0;
 }
 
 static bool page_protected_hint(u64 va) {

@@ -335,13 +335,59 @@ struct Scatter {
     u64 fence_value;
 };
 
+// The buffers scattered requests need. Titles streaming make hundreds of these requests a second, and
+// taking memory from Windows for each costs a page fault per page and, when it goes back, a flush of every
+// core's address translations. So buffers up to a slot's size come from a block that stays, lowest slot
+// first, so few of its pages are ever touched.
+#define STAGING_SLOT_SIZE KiB(256)
+#define STAGING_SLOTS     64u
+
+static u8* volatile g_staging_block;
+static volatile LONG64 g_staging_used; // bit per slot
+
+static u8* staging_alloc(u64 size) {
+    u8* block = g_staging_block;
+    if (!block && size <= STAGING_SLOT_SIZE) {
+        block = (u8*)VirtualAlloc(nullptr, STAGING_SLOT_SIZE * STAGING_SLOTS, MEM_RESERVE | MEM_COMMIT,
+                                  PAGE_READWRITE);
+        if (block) {
+            u8* first =
+                (u8*)InterlockedCompareExchangePointer((void* volatile*)&g_staging_block, block, nullptr);
+            if (first) {
+                VirtualFree(block, 0, MEM_RELEASE);
+                block = first;
+            }
+        }
+    }
+    if (block && size <= STAGING_SLOT_SIZE) {
+        u64 used = (u64)g_staging_used;
+        unsigned long slot;
+        while (_BitScanForward64(&slot, ~used)) {
+            u64 seen = (u64)InterlockedCompareExchange64(&g_staging_used, (LONG64)(used | 1ull << slot),
+                                                         (LONG64)used);
+            if (seen == used)
+                return block + slot * STAGING_SLOT_SIZE;
+            used = seen;
+        }
+    }
+    return (u8*)VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+}
+
+static void staging_free(u8* buffer) {
+    u64 offset = (u64)buffer - (u64)g_staging_block;
+    if (g_staging_block && offset < STAGING_SLOT_SIZE * STAGING_SLOTS)
+        InterlockedAnd64(&g_staging_used, ~(LONG64)(1ull << (offset / STAGING_SLOT_SIZE)));
+    else
+        VirtualFree(buffer, 0, MEM_RELEASE);
+}
+
 static void scatter_free(const Scatter& s) {
     if (s.pages)
-        VirtualFree(s.staging, 0, MEM_RELEASE);
+        staging_free(s.staging);
     if (s.gathered)
-        VirtualFree(s.gathered, 0, MEM_RELEASE);
+        staging_free(s.gathered);
     if (s.fetched)
-        VirtualFree(s.fetched, 0, MEM_RELEASE);
+        staging_free(s.fetched);
     if (s.fence)
         s.fence->Release();
 }
@@ -357,10 +403,6 @@ static struct {
     u32 capacity;
     SRWLOCK lock;
 } g_scatter = {nullptr, 0, 0, SRWLOCK_INIT};
-
-static u8* staging_alloc(u64 size) {
-    return (u8*)VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-}
 
 // Copies between a buffer and [offset, offset + size) of the pages; false if a page isn't a frame.
 static bool copy_pages(const ULONG_PTR* pages, u16 offset, u32 size, u8* buffer, bool to_pages) {
@@ -1078,7 +1120,7 @@ void ConsoleQueue::send(const ConsoleRequest* r) {
                 copy_pages(r->source_pages, r->source_page_offset, r->source_size, scatter.gathered, false)) {
                 source = scatter.gathered;
             } else if (scatter.gathered) {
-                VirtualFree(scatter.gathered, 0, MEM_RELEASE);
+                staging_free(scatter.gathered);
                 scatter.gathered = nullptr;
             }
         }
@@ -1124,9 +1166,9 @@ void ConsoleQueue::send(const ConsoleRequest* r) {
         // the queue (so ordering and status reporting stay intact) but make it fail.
         LOG_E("dstorage", "request %s: its pages can't be read or written", r->name ? r->name : "");
         if (scatter.pages && scatter.staging)
-            VirtualFree(scatter.staging, 0, MEM_RELEASE);
+            staging_free(scatter.staging);
         if (scatter.gathered)
-            VirtualFree(scatter.gathered, 0, MEM_RELEASE);
+            staging_free(scatter.gathered);
         static u8 dummy[1];
         d.Options.CompressionFormat = (DSTORAGE_COMPRESSION_FORMAT)FORMAT_UNSUPPORTED;
         d.Destination.Memory.Buffer = dummy;

@@ -1010,7 +1010,7 @@ void WINAPI list_copy_memory_to_memory_x(ConsoleCommandList* self, UINT64 dst, U
         list_note_written_at(self, dst, size);
         // The current segment consumes both leases: the recorded copies stay backed until the segment's
         // references retire (fence-deferred), however long submission takes.
-        if (self->segments && self->segment_count) {
+        if (self->work->segments && self->work->segment_count) {
             if (!d.permanent && d.buffer) {
                 list_segment_note_ref(self, d.buffer);
                 d.buffer->Release();
@@ -1219,15 +1219,15 @@ static void flush_eager_units(ConsoleCommandList* self) {
 
 static void write_bottom_of_pipe(ConsoleCommandList* self, u64 dst, u64 value, u32 words) {
     // With nothing recorded since the last signal, what it flushed is all there is.
-    bool signal_only = !self->desktop.used && self->segment_count > 1 &&
-                       self->segments[self->segment_count - 2].sync == LIST_SYNC_SIGNAL;
+    bool signal_only = !self->desktop.used && self->work->segment_count > 1 &&
+                       self->work->segments[self->work->segment_count - 2].sync == LIST_SYNC_SIGNAL;
     if (!signal_only)
         flush_eager_units(self);
     u32 halves[2] = {(u32)value, (u32)(value >> 32)};
     write_values(self, dst, halves, words, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT);
     ID3D12Fence* fence = words == 2 ? console_sync_fence(dst) : nullptr;
     if (fence && list_split(self, LIST_SYNC_SIGNAL, fence, value, 0))
-        self->segments[self->segment_count - 2].signal_only = signal_only;
+        self->work->segments[self->work->segment_count - 2].signal_only = signal_only;
 }
 
 // Top-of-pipe writes have their own bits for clock values (bottom-of-pipe ones: WRITE_BOTTOM_*).

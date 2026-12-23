@@ -142,6 +142,7 @@ struct ConsoleDescriptorHeap;
 
 struct ConsoleCommandAllocator {
     ConsoleObjectHeader header;
+    volatile long mirrors_ahead; // recordings into it queued for mirroring (mirror_ahead.cpp)
 
     D3D12_COMMAND_LIST_TYPE type;
     ID3D12CommandAllocator* desktop;
@@ -398,18 +399,13 @@ enum ClProfBucket : u32 {
 
 #define LIST_TABLE_SEEN_CAP 256 // power of two; per-list O(1) dedup of noted descriptor tables
 
-struct ConsoleCommandList {
-    ConsoleObjectHeader header;
+// What a submission reads of a command list. A list and the queue calls holding it (see submit_group.h) share
+// it by reference: a list reset while calls still hold its recording goes on with another one.
+struct ListRecording {
+    volatile long refs;  // the list's, and one per queue call holding it
+    ListRecording* next; // free ones
+    volatile long mirror_ahead; // MirrorAheadState (mirror_ahead.cpp)
     D3D12_COMMAND_LIST_TYPE type;
-    ConsolePutBuffer putter;
-    u8 cpu_state[4];                      // shmem dirty, wave32 PSO, last draw indexed, predication used
-    u32 graphics_root_packet_header[128]; // per root parameter, set with the root signature
-    u32 compute_root_packet_header[128];
-    u32 graphics_pso_shadow[8]; // copy of the bound pipeline state's packet
-
-    // The desktop list recording goes to: the last segment's. Console lists split where the GPU
-    // signals or waits on a fence in memory, which desktop D3D12 only does between lists.
-    RecordingList desktop;
     ListSegment* segments; // segment_capacity desktop lists, reused across resets
     u32 segment_count;
     u32 segment_capacity;
@@ -424,34 +420,8 @@ struct ConsoleCommandList {
     u32 held_back_slot;
     u32 held_back_generation;
     u64 held_back_number;
-    ConsoleCommandAllocator* allocator; // the allocator of the current recording
-    ID3D12Device13* device;
-    bool recording;
-    u32 skipped_draws; // draws and dispatches skipped: their pipeline can't be made, or wasn't in time
-    // Queries begun and not ended: a desktop list can't be split inside one (it wouldn't close), so
-    // dispatches wait for their pipeline there rather than be deferred.
-    u32 open_queries;
-    // Occlusion queries begun and not ended (the first few): draws skipped meanwhile taint them.
-    struct OpenOcclusion {
-        ConsoleQueryHeap* heap;
-        u32 index;
-    } open_occlusion[8];
-    u32 open_occlusion_count;
-    // The open batch of indirect record checks (list_execute_indirect, gpu/indirect_check.h): its table is in
-    // the allocator's upload memory. Ended wherever later work could change what indirect records hold
-    // (list_end_indirect_batch).
-    IndirectCheckBatch indirect_batch;
-    // With frame dumps enabled (gpu/frame_dump.h): the names of the title's open debug events (of the four
-    // outermost levels) and how deep they nest; snapshots are labelled with the innermost name kept.
-    char dump_events[4][48];
-    u32 dump_event_depth;
-    // While a dump records: what draws and dispatches read since the list's last snapshot
-    // (FrameDumpSource::reads; as many as FRAME_DUMP_MAX_READS).
-    u64 dump_reads[32];
-    char dump_read_kinds[32];
-    u32 dump_read_count;
-    bool dump_reads_more;
-    ListState state;
+    ListTailTrimState tail_trim;
+    u32 live_tail_lists;
 
     // Descriptor tables the recording uses, mirrored again when the list is submitted: titles may
     // fill tables after recording the draws that use them (the GPU reads them only when it runs).
@@ -483,6 +453,54 @@ struct ConsoleCommandList {
     }* built_structures;
     u32 built_structure_count;
     u32 built_structure_capacity;
+};
+
+// Drops a reference. The last one (a list's that went on with another recording, or the queue call's that
+// ran it since) gives up what it references and keeps it for a later recording.
+void list_recording_release(ListRecording* recording);
+
+struct ConsoleCommandList {
+    ConsoleObjectHeader header;
+    D3D12_COMMAND_LIST_TYPE type;
+    ConsolePutBuffer putter;
+    u8 cpu_state[4];                      // shmem dirty, wave32 PSO, last draw indexed, predication used
+    u32 graphics_root_packet_header[128]; // per root parameter, set with the root signature
+    u32 compute_root_packet_header[128];
+    u32 graphics_pso_shadow[8]; // copy of the bound pipeline state's packet
+
+    // The desktop list recording goes to: the last segment's. Console lists split where the GPU
+    // signals or waits on a fence in memory, which desktop D3D12 only does between lists.
+    RecordingList desktop;
+    ListRecording* work;                // never nullptr
+    ConsoleCommandAllocator* allocator; // the allocator of the current recording
+    ID3D12Device13* device;
+    bool recording;
+    u32 skipped_draws; // draws and dispatches skipped: their pipeline can't be made, or wasn't in time
+    // Queries begun and not ended: a desktop list can't be split inside one (it wouldn't close), so
+    // dispatches wait for their pipeline there rather than be deferred.
+    u32 open_queries;
+    // Occlusion queries begun and not ended (the first few): draws skipped meanwhile taint them.
+    struct OpenOcclusion {
+        ConsoleQueryHeap* heap;
+        u32 index;
+    } open_occlusion[8];
+    u32 open_occlusion_count;
+    // The open batch of indirect record checks (list_execute_indirect, gpu/indirect_check.h): its table is in
+    // the allocator's upload memory. Ended wherever later work could change what indirect records hold
+    // (list_end_indirect_batch).
+    IndirectCheckBatch indirect_batch;
+    // With frame dumps enabled (gpu/frame_dump.h): the names of the title's open debug events (of the four
+    // outermost levels) and how deep they nest; snapshots are labelled with the innermost name kept.
+    char dump_events[4][48];
+    u32 dump_event_depth;
+    // While a dump records: what draws and dispatches read since the list's last snapshot
+    // (FrameDumpSource::reads; as many as FRAME_DUMP_MAX_READS).
+    u64 dump_reads[32];
+    char dump_read_kinds[32];
+    u32 dump_read_count;
+    bool dump_reads_more;
+    ListState state;
+
     // Relocated tables of this recording, by console slot (see console_descriptor_place): a table bound
     // again takes the same place (the newest of the tables sharing an entry).
     struct Relocation {
@@ -518,8 +536,6 @@ struct ConsoleCommandList {
     // The last user data built has a table with no shader-visible place: the work using it is skipped.
     bool table_unplaced;
     u32 reset_count;
-    ListTailTrimState tail_trim;
-    u32 live_tail_lists;
     // Bundles only: non-owning record of page-table spans pinned on the bundle's allocator so parent
     // direct lists executing the bundle can acquire their own independent pins.
     PtPinSpan* bundle_pt_pins;
@@ -527,6 +543,7 @@ struct ConsoleCommandList {
     u32 bundle_pt_pin_capacity;
     // True once any table noted during the current recording was relocated (desktop_first != first).
     bool has_relocated_tables;
+    bool has_bundle_tables; // some tables are from bundles it runs
     // Per-list direct-mapped cache of pinned read-only page-table root/vertex/index translations for the
     // current recording (invalidated by root_page_gen on Reset and by g_root_view_epoch on mapping changes).
     struct RootPageEntry {
@@ -934,10 +951,19 @@ bool console_descriptor_fills_waiting();
 void console_descriptor_mirror(ConsoleDescriptorHeap* heap, u32 first, u32 count, u32 desktop_first);
 
 // Mirrors a command list's noted descriptor tables together, sharing copy/show/window batches per heap.
-void console_descriptor_mirror_tables(const ConsoleCommandList::TableUse* tables, u32 count);
-// Pre-mirrors relocated tables (desktop_first != first) at command-list Close() on recording worker threads;
+void console_descriptor_mirror_tables(const ListRecording::TableUse* tables, u32 count);
+// Pre-mirrors the relocated tables (desktop_first != first) of a closed list (see mirror_ahead.cpp);
 // submission still runs console_descriptor_mirror_tables to pick up any post-Close descriptor writes.
-void console_descriptor_mirror_relocated_tables(const ConsoleCommandList::TableUse* tables, u32 count);
+void console_descriptor_mirror_relocated_tables(const ListRecording::TableUse* tables, u32 count);
+
+// Mirroring closed lists' relocated tables on workers (mirror_ahead.cpp).
+void console_mirror_ahead_init();
+// The list was closed: its relocated tables are mirrored, on a worker if possible.
+void console_mirror_ahead(ConsoleCommandList* list);
+// Before a submission mirrors the recording's tables: no worker mirrors them from here on.
+void console_mirror_ahead_finish(ListRecording* work);
+// Waits until no worker needs the allocator's relocated tables any more.
+void console_mirror_ahead_wait_allocator(ConsoleCommandAllocator* allocator);
 
 // Where a table of `count` console slots from `first` is visible to shaders: the same index if the
 // heap shows it there, else room in the relocation ring (to be mirrored into) that `allocator`, the

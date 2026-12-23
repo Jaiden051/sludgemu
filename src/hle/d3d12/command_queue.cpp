@@ -26,6 +26,7 @@
 #include "gpu/shader_programs.h"
 #include "gpu/streamline.h"
 #include "hle/d3d12/frame_pacing.h"
+#include "hle/d3d12/submit_group.h"
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/d3d12_tables.h"
 #include "hle/d3d12/device.h"
@@ -875,16 +876,19 @@ static void upload_textures(ConsoleCommandQueue* self) {
     run_uploads(self, 0); // nothing held back: its number, if it takes one, is the next
 }
 
+// Page mappings change for the work after them: held calls run first, with the mappings they were made with.
 static HRESULT WINAPI queue_copy_page_mappings_x(ConsoleCommandQueue*, D3D12_GPU_VIRTUAL_ADDRESS destination,
                                                  UINT range_count, const ConsolePageRange* ranges,
                                                  D3D12_GPU_VIRTUAL_ADDRESS pool, UINT pool_pages,
                                                  UINT flags) {
+    submit_group_finish();
     return console_copy_page_mappings(destination, range_count, ranges, pool, pool_pages, flags);
 }
 
 static HRESULT WINAPI queue_clear_page_mappings_x(ConsoleCommandQueue*, D3D12_GPU_VIRTUAL_ADDRESS destination,
                                                   UINT page_count, UINT flags) {
     ConsolePageRange r = {PAGE_RANGE_NULL, 0, page_count};
+    submit_group_finish();
     return console_copy_page_mappings(destination, 1, &r, 0, 0, flags);
 }
 
@@ -894,6 +898,7 @@ static HRESULT WINAPI queue_copy_page_mappings_batch_x(ConsoleCommandQueue*, UIN
                                                        UINT flags) {
     if (!batches && batch_count)
         return E_INVALIDARG;
+    submit_group_finish();
     HRESULT result = S_OK;
     for (UINT i = 0; i < batch_count; i++) {
         HRESULT hr = console_copy_page_mappings(batches[i].destination, batches[i].range_count,
@@ -973,68 +978,30 @@ static u64 submit_deferred(ConsoleCommandQueue* self, DeferredDispatch* d, Submi
     return number;
 }
 
+// What was brought up to date for a group of submissions at once (prepare_group).
+struct GroupPreparation {
+    u64 pt_epoch;         // the page tables' coverage epoch before it: the first flush covers the whole group
+    u64 upload_gen;       // texture_sync_release_gen() before the uploads
+    bool tables_mirrored; // the lists' descriptor tables
+    bool uploads_done;    // on the tile queue (else each submission takes them itself)
+    bool uploads_drained; // all there were
+};
+
 // Each console list runs its parts in order, with the fence signals and waits between them. A console
 // list can be submitted again while it still runs; desktop lists can't, so that run is held back until
 // the one before finished (the same list twice in one call is the same case).
-void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT count,
-                                        ConsoleCommandList* const* lists) {
-    cpu_steer_render_thread();
-    // Before anything of this call: the CPU writes and translations its work needs were made before it.
-    u64 pt_epoch = gpu_page_tables_epoch();
-    // Opportunistic frame-read heap packing requested under memory pressure (see relieve_video_memory):
-    // tries the page-table locks, never waits, and does nothing when nothing is requested. Called here
-    // with no lock held, before any of this submission's own locks.
-    gpu_page_tables_pack();
+static void execute_lists(ConsoleCommandQueue* self, UINT count, ListRecording* const* lists, int priority,
+                          const GroupPreparation& group) {
     u64 exec_t0 = prof_enabled() ? prof_now_qpc() : 0;
-    bool tile_uploads_done = false;
-    if (exec_t0) {
-        u64 dt0 = exec_t0;
-        console_descriptor_tick(); // views no table used for a while go (no lock held: it releases textures)
-        u64 dt1 = prof_now_qpc();
-        prof_record(PROF_DESC_TICK, prof_qpc_to_us(dt1 - dt0), 0, "d3d12", "DescTick");
-        if (self->type != D3D12_COMMAND_LIST_TYPE_COPY) {
-            console_descriptor_sync_written();
-            u64 dt2 = prof_now_qpc();
-            prof_record(PROF_DESC_SYNC_WRITTEN, prof_qpc_to_us(dt2 - dt1), 0, "d3d12", "DescSyncWritten");
-        }
-    } else {
-        console_descriptor_tick(); // views no table used for a while go (no lock held: it releases textures)
-        if (self->type != D3D12_COMMAND_LIST_TYPE_COPY)
-            console_descriptor_sync_written();
-    }
-    bool tile_uploads_drained = false;
-    // Copy queues too: a load left waiting would run after their copies into its texture, and undo them.
-    u64 upload_rel_gen = texture_sync_release_gen();
-    if (run_uploads_on_tile_queue(false, nullptr, &tile_uploads_drained)) {
-        tile_uploads_done = true;
-        // A pass uploads a budget's worth. What the title wrote before this submission is in memory
-        // for its work on console, whatever the GPU reads it through (bindless reads included, which
-        // no table mirror wakes): passes go on while they make progress. What is still being written
-        // (device writes) or written meanwhile stays for later submissions.
-        for (u32 prev = texture_sync_dirty_count(); !tile_uploads_drained && prev;) {
-            run_uploads_on_tile_queue(false, nullptr, &tile_uploads_drained);
-            u32 now = texture_sync_dirty_count();
-            if (now >= prev)
-                break;
-            prev = now;
-        }
-    }
-    // The preparation above (uploads, console_memory_check) may have requested a pack: run it now, still
-    // with no lock held and outside any page-table admission.
-    gpu_page_tables_pack();
-    if (exec_t0) {
-        u64 ql0 = prof_now_qpc();
-        AcquireSRWLockExclusive(&self->lock);
-        prof_record(PROF_QUEUE_LOCK, prof_qpc_to_us(prof_now_qpc() - ql0), 0, "d3d12", "QueueLock");
-    } else {
-        AcquireSRWLockExclusive(&self->lock);
-    }
-    self->pt_epoch = pt_epoch;
-    int priority = GetThreadPriority(GetCurrentThread());
+    AcquireSRWLockExclusive(&self->lock);
+    if (exec_t0)
+        prof_record(PROF_QUEUE_LOCK, prof_qpc_to_us(prof_now_qpc() - exec_t0), 0, "d3d12", "QueueLock");
+    self->pt_epoch = group.pt_epoch;
     if (priority != THREAD_PRIORITY_ERROR_RETURN)
         self->submit_priority = priority;
-    backlog_run(self, tile_uploads_done && tile_uploads_drained); // what can go now goes first
-    if (!tile_uploads_done)
+    bool uploads_drained = group.uploads_done && group.uploads_drained;
+    backlog_run(self, uploads_drained); // what can go now goes first
+    if (!group.uploads_done)
         upload_textures(self);
     // Wake-urgent leftovers from capped passes above (or wakes pushed by recording threads
     // since): drain them before any list below flushes — lists without descriptor tables
@@ -1047,38 +1014,11 @@ void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT count,
     SubmitBatch b;
     b.count = 0;
     b.after_slot = GPU_NO_QUEUE;
-    b.upload_gen = (tile_uploads_done && tile_uploads_drained) ? upload_rel_gen : 0;
+    b.upload_gen = uploads_drained ? group.upload_gen : 0;
     bool pt_synced = false;
-    bool hoisted_mirror = gpu_tile_queue() != nullptr;
-    if (hoisted_mirror) {
-        u64 wake_gen = texture_sync_wake_gen();
-        bool mirrored_any = false;
-        for (UINT i = 0; i < count; i++) {
-            ConsoleCommandList* list = lists[i];
-            if (!list || !list->table_count)
-                continue;
-            bool dup = false;
-            for (UINT k = 0; k < i; k++) {
-                if (lists[k] == list) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (dup)
-                continue;
-            u64 dm0 = exec_t0 ? prof_now_qpc() : 0;
-            console_descriptor_mirror_tables(list->tables, list->table_count);
-            if (dm0)
-                prof_record(PROF_DESC_MIRROR, prof_qpc_to_us(prof_now_qpc() - dm0), list->table_count,
-                            "d3d12", "DescMirror");
-            mirrored_any = true;
-        }
-        if (mirrored_any && (texture_sync_wake_urgent_count() || texture_sync_wake_gen() != wake_gen))
-            drain_wake_uploads([&] { upload_textures(self); });
-    }
     u64 last = 0; // the call's last submission
     for (UINT i = 0; i < count; i++) {
-        ConsoleCommandList* list = lists[i];
+        ListRecording* list = lists[i];
         if (!list)
             continue;
         for (UINT k = 0; k < i; k++) {
@@ -1097,7 +1037,7 @@ void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT count,
             b.after_generation = list->submitted_generation;
             b.after = list->submitted_number;
         }
-        if (!hoisted_mirror && list->table_count) {
+        if (!group.tables_mirrored && list->table_count) {
             u64 dm0 = exec_t0 ? prof_now_qpc() : 0;
             u64 wake_gen = texture_sync_wake_gen();
             console_descriptor_mirror_tables(list->tables, list->table_count);
@@ -1121,7 +1061,7 @@ void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT count,
         // what its entry must keep saying (rt_structure_publish_bottom). Their leases stay held across
         // submissions and replays until the list is reset (see RtLease in rt_structures.h).
         for (u32 s = 0; s < list->built_structure_count; s++) {
-            const ConsoleCommandList::BuiltStructure& bs = list->built_structures[s];
+            const ListRecording::BuiltStructure& bs = list->built_structures[s];
             if (!bs.top && rt_structure_publish_bottom(bs.address, bs.location, bs.nodes))
                 pt_synced = false;
         }
@@ -1177,7 +1117,7 @@ void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT count,
         if (lists[i]) {
             // Views top-level entries named before the list changed them: free of work submitted until now.
             for (u32 s = 0; s < lists[i]->built_structure_count; s++) {
-                ConsoleCommandList::BuiltStructure& bs = lists[i]->built_structures[s];
+                ListRecording::BuiltStructure& bs = lists[i]->built_structures[s];
                 gpu_directory_release_structure_view(bs.old_view);
                 bs.old_view = 0; // a list run again changes the entries to what they are already
             }
@@ -1208,9 +1148,96 @@ void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT count,
     rt_structures_submitted();
     if (gpu_options().serialize)
         gpu_queue_wait(self->slot, submission); // diagnostics: the GPU runs one submission at a time
-    if (exec_t0)
-        prof_record(PROF_EXECUTE_LISTS, prof_qpc_to_us(prof_now_qpc() - exec_t0), count, "d3d12",
-                    "ExecuteCommandLists");
+}
+
+// Brings up to date what the group's lists read, once for all of them.
+static GroupPreparation prepare_group(const QueueCall* calls, u32 count) {
+    GroupPreparation group = {};
+    for (u32 i = 0; i < count; i++) {
+        for (u32 k = 0; calls[i].kind == QUEUE_CALL_EXECUTE && k < calls[i].count; k++)
+            if (calls[i].lists[k])
+                console_mirror_ahead_finish(calls[i].lists[k]);
+    }
+    // First: the CPU writes and translations the group's work needs were made before its calls.
+    group.pt_epoch = gpu_page_tables_epoch();
+    // Opportunistic frame-read heap packing requested under memory pressure (see relieve_video_memory):
+    // tries the page-table locks, never waits, and does nothing when nothing is requested. Called here
+    // with no lock held, before any of this submission's own locks.
+    gpu_page_tables_pack();
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
+    console_descriptor_tick(); // views no table used for a while go (no lock held: it releases textures)
+    if (t0)
+        prof_record(PROF_DESC_TICK, prof_qpc_to_us(prof_now_qpc() - t0), 0, "d3d12", "DescTick");
+    bool reads_descriptors = false; // copy queues' lists don't
+    for (u32 i = 0; i < count; i++)
+        reads_descriptors |=
+            calls[i].kind == QUEUE_CALL_EXECUTE && calls[i].queue->type != D3D12_COMMAND_LIST_TYPE_COPY;
+    if (reads_descriptors) {
+        t0 = prof_enabled() ? prof_now_qpc() : 0;
+        console_descriptor_sync_written();
+        if (t0)
+            prof_record(PROF_DESC_SYNC_WRITTEN, prof_qpc_to_us(prof_now_qpc() - t0), 0, "d3d12",
+                        "DescSyncWritten");
+        if (gpu_tile_queue()) {
+            // Before the uploads: showing a table may wake textures, which go up with the others.
+            for (u32 i = 0; i < count; i++) {
+                for (u32 k = 0; calls[i].kind == QUEUE_CALL_EXECUTE && k < calls[i].count; k++) {
+                    const ListRecording* list = calls[i].lists[k];
+                    if (!list || !list->table_count)
+                        continue;
+                    t0 = prof_enabled() ? prof_now_qpc() : 0;
+                    console_descriptor_mirror_tables(list->tables, list->table_count);
+                    if (t0)
+                        prof_record(PROF_DESC_MIRROR, prof_qpc_to_us(prof_now_qpc() - t0), list->table_count,
+                                    "d3d12", "DescMirror");
+                }
+            }
+            group.tables_mirrored = true;
+        }
+    }
+    // Copy queues too: a load left waiting would run after their copies into its texture, and undo them.
+    group.upload_gen = texture_sync_release_gen();
+    if (run_uploads_on_tile_queue(false, nullptr, &group.uploads_drained)) {
+        group.uploads_done = true;
+        // A pass uploads a budget's worth. What the title wrote before these submissions is in memory
+        // for their work on console, whatever the GPU reads it through (bindless reads included, which
+        // no table mirror wakes): passes go on while they make progress. What is still being written
+        // (device writes) or written meanwhile stays for later submissions.
+        for (u32 prev = texture_sync_dirty_count(); !group.uploads_drained && prev;) {
+            run_uploads_on_tile_queue(false, nullptr, &group.uploads_drained);
+            u32 now = texture_sync_dirty_count();
+            if (now >= prev)
+                break;
+            prev = now;
+        }
+    }
+    // The preparation above (uploads, console_memory_check) may have requested a pack: run it now, still
+    // with no lock held and outside any page-table admission.
+    gpu_page_tables_pack();
+    return group;
+}
+
+void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT count,
+                                        ConsoleCommandList* const* lists) {
+    cpu_steer_render_thread();
+    QueueCall call = {};
+    call.kind = QUEUE_CALL_EXECUTE;
+    call.priority = GetThreadPriority(GetCurrentThread());
+    call.queue = self;
+    UINT at = 0;
+    do { // (a call without lists still counts as a submission)
+        call.count = count - at < QUEUE_CALL_LISTS ? count - at : QUEUE_CALL_LISTS;
+        for (u32 i = 0; i < call.count; i++) {
+            call.lists[i] = lists[at + i] ? lists[at + i]->work : nullptr;
+            if (call.lists[i])
+                InterlockedIncrement(&call.lists[i]->refs);
+        }
+        console_try_add_ref(self);
+        submit_group_hold(call);
+        at += call.count;
+    } while (at < count);
+    if (gpu_options().serialize)
+        submit_group_finish(); // diagnostics: the GPU runs one submission at a time
 }
 
 // The frame token and flags tie the work to console frame pacing.
@@ -1252,14 +1279,58 @@ static void write_fence_value(ConsoleCommandQueue* self, ConsoleFence* fence, u6
     gpu_list_pool_submitted(&self->writers, entry, submit(self, 1, lists, GPU_NO_QUEUE, 0, 0, 0, true));
 }
 
+// Runs the calls of a group in the order they were made (see submit_group.h) and drops their references.
+static void run_group(QueueCall* calls, u32 count) {
+    cpu_steer_render_thread();
+    u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
+    GroupPreparation group = {};
+    bool prepared = false;
+    u32 lists = 0;
+    for (u32 i = 0; i < count; i++) {
+        QueueCall& call = calls[i];
+        ConsoleCommandQueue* q = call.queue;
+        if (call.kind == QUEUE_CALL_EXECUTE) {
+            if (!prepared)
+                group = prepare_group(calls, count);
+            prepared = true;
+            execute_lists(q, call.count, call.lists, call.priority, group);
+            lists += call.count;
+            for (u32 k = 0; k < call.count; k++) {
+                if (call.lists[k])
+                    list_recording_release(call.lists[k]);
+            }
+        } else {
+            AcquireSRWLockExclusive(&q->lock);
+            backlog_run(q);
+            if (call.kind == QUEUE_CALL_SIGNAL)
+                write_fence_value(q, call.fence, call.value);
+            fence_op(q, call.kind == QUEUE_CALL_SIGNAL ? BACKLOG_SIGNAL : BACKLOG_WAIT, call.fence->desktop,
+                     call.value);
+            ReleaseSRWLockExclusive(&q->lock);
+            console_release(call.fence);
+        }
+        console_release(q);
+    }
+    if (t0)
+        prof_record(PROF_EXECUTE_LISTS, prof_qpc_to_us(prof_now_qpc() - t0), lists, "d3d12",
+                    "ExecuteCommandLists");
+}
+
+static void hold_fence_call(ConsoleCommandQueue* self, QueueCallKind kind, ConsoleFence* fence, u64 value) {
+    QueueCall call = {};
+    call.kind = kind;
+    call.queue = self;
+    call.fence = fence;
+    call.value = value;
+    console_try_add_ref(self);
+    console_try_add_ref(fence);
+    submit_group_hold(call);
+}
+
 HRESULT WINAPI queue_signal(ConsoleCommandQueue* self, ConsoleFence* fence, UINT64 value) {
     if (!fence)
         return E_INVALIDARG;
-    AcquireSRWLockExclusive(&self->lock);
-    backlog_run(self);
-    write_fence_value(self, fence, value);
-    fence_op(self, BACKLOG_SIGNAL, fence->desktop, value);
-    ReleaseSRWLockExclusive(&self->lock);
+    hold_fence_call(self, QUEUE_CALL_SIGNAL, fence, value);
     return S_OK;
 }
 
@@ -1275,10 +1346,7 @@ static HRESULT WINAPI queue_wait(ConsoleCommandQueue* self, ConsoleFence* fence,
     u64 comp = fence->desktop->GetCompletedValue();
     if (comp != UINT64_MAX && comp >= value)
         return S_OK;
-    AcquireSRWLockExclusive(&self->lock);
-    backlog_run(self);
-    fence_op(self, BACKLOG_WAIT, fence->desktop, value);
-    ReleaseSRWLockExclusive(&self->lock);
+    hold_fence_call(self, QUEUE_CALL_WAIT, fence, value);
     return S_OK;
 }
 
@@ -1299,6 +1367,7 @@ static HRESULT WINAPI queue_wait_x(ConsoleCommandQueue* self, ConsoleFence* fenc
 // than held back too. An event's end goes where its begin went, so the desktop queue's events stay
 // balanced when the backlog empties or fills between the two.
 static void WINAPI queue_set_marker(ConsoleCommandQueue* self, UINT metadata, const void* data, UINT size) {
+    submit_group_finish(); // it goes after the work before it
     AcquireSRWLockExclusive(&self->lock);
     if (!self->backlog.count)
         self->desktop->SetMarker(metadata, data, size);
@@ -1306,6 +1375,7 @@ static void WINAPI queue_set_marker(ConsoleCommandQueue* self, UINT metadata, co
 }
 
 static void WINAPI queue_begin_event(ConsoleCommandQueue* self, UINT metadata, const void* data, UINT size) {
+    submit_group_finish(); // it goes after the work before it
     AcquireSRWLockExclusive(&self->lock);
     bool send = !self->backlog.count;
     if (send)
@@ -1319,6 +1389,7 @@ static void WINAPI queue_begin_event(ConsoleCommandQueue* self, UINT metadata, c
 }
 
 static void WINAPI queue_end_event(ConsoleCommandQueue* self) {
+    submit_group_finish(); // it goes after the work before it
     AcquireSRWLockExclusive(&self->lock);
     bool send;
     if (!self->event_depth) {
@@ -1397,6 +1468,7 @@ static void count_frame() {
 HRESULT WINAPI queue_present_x(ConsoleCommandQueue* self, UINT plane_count, const ConsolePresentPlane* planes,
                                const void* parameters) {
     cpu_steer_render_thread();
+    submit_group_finish(); // the frame's work goes first
     (void)parameters; // immediate flips, tearing and VRR preferences
     prof_frame_presented();
     if (gpu_options().frame_stats)
@@ -1579,6 +1651,7 @@ static ID3D12CommandQueue* take_first_graphics_queue(const D3D12_COMMAND_QUEUE_D
 }
 
 void console_command_queue_init() {
+    submit_group_init(run_group);
     make_first_graphics_queue();
     g_queue_table =
         console_build_table("ID3D12CommandQueue", k_command_queue_entries,

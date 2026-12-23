@@ -166,7 +166,7 @@ static void start_batch(D3d11Context* self) {
 }
 
 static bool anything_recorded(const D3d11Context* self) {
-    return self->list->desktop.used || self->list->segment_count > 1;
+    return self->list->desktop.used || self->list->work->segment_count > 1;
 }
 
 static void submit_batch(D3d11Context* self, D3d11Batch* batch) {

@@ -264,7 +264,7 @@ ID3D12Resource* list_buffer_range(ConsoleCommandList* self, void* console_resour
     if (!a.permanent && a.buffer) {
         // Root/vertex-range VA: the current segment consumes the lease (recorded addresses stay backed
         // until the segment is reset/destroyed); with no live segment, fall back to escaped retention.
-        if (self && self->segments && self->segment_count) {
+        if (self && self->work->segments && self->work->segment_count) {
             list_segment_note_ref(self, a.buffer);
             a.buffer->Release();
         } else {
@@ -278,9 +278,9 @@ ID3D12Resource* list_buffer_range(ConsoleCommandList* self, void* console_resour
 // backed until the segment is reset/destroyed (release_segment_refs), however often the segment
 // (or a bundle it executed) is submitted or replayed in between. Deduped per segment.
 void list_segment_note_ref(ConsoleCommandList* self, IUnknown* object) {
-    if (!object || !self->segments || !self->segment_count)
+    if (!object || !self->work->segments || !self->work->segment_count)
         return;
-    ListSegment& seg = self->segments[self->segment_count - 1];
+    ListSegment& seg = self->work->segments[self->work->segment_count - 1];
     for (u32 i = 0; i < seg.ref_count; i++)
         if (seg.refs[i] == object)
             return;
@@ -679,15 +679,15 @@ static bool list_note_table(ConsoleCommandList* self, ConsoleDescriptorHeap* hea
         if (e.heap == heap && e.first == first && e.count == count && e.desktop_first == desktop_first)
             return false;
     }
-    if (self->table_count == self->table_capacity) {
-        u32 capacity = self->table_capacity ? self->table_capacity * 2 : 256;
-        void* grown = realloc(self->tables, capacity * sizeof(*self->tables));
+    if (self->work->table_count == self->work->table_capacity) {
+        u32 capacity = self->work->table_capacity ? self->work->table_capacity * 2 : 256;
+        void* grown = realloc(self->work->tables, capacity * sizeof(*self->work->tables));
         if (!grown)
             return true;
-        self->tables = (ConsoleCommandList::TableUse*)grown;
-        self->table_capacity = capacity;
+        self->work->tables = (ListRecording::TableUse*)grown;
+        self->work->table_capacity = capacity;
     }
-    self->tables[self->table_count++] = {heap, first, count, desktop_first};
+    self->work->tables[self->work->table_count++] = {heap, first, count, desktop_first};
     if (desktop_first != first)
         self->has_relocated_tables = true;
     return true;
@@ -1270,19 +1270,20 @@ static HRESULT begin_segment(ConsoleCommandList* self, u32 index) {
     // dispatches) may write the records. Ended first, so a part that fails to start leaves no batch
     // whose pass is in a closed list.
     list_end_indirect_batch(self);
-    if (index == self->segment_capacity) {
-        u32 capacity = self->segment_capacity ? self->segment_capacity * 2 : 2;
-        ListSegment* grown = (ListSegment*)realloc(self->segments, capacity * sizeof(ListSegment));
+    if (index == self->work->segment_capacity) {
+        u32 capacity = self->work->segment_capacity ? self->work->segment_capacity * 2 : 2;
+        ListSegment* grown = (ListSegment*)realloc(self->work->segments, capacity * sizeof(ListSegment));
         if (!grown)
             return E_OUTOFMEMORY;
-        memset(grown + self->segment_capacity, 0, (capacity - self->segment_capacity) * sizeof(ListSegment));
-        self->segments = grown;
-        self->segment_capacity = capacity;
+        memset(grown + self->work->segment_capacity, 0,
+               (capacity - self->work->segment_capacity) * sizeof(ListSegment));
+        self->work->segments = grown;
+        self->work->segment_capacity = capacity;
     }
     ID3D12CommandAllocator* desktop_alloc = console_allocator_next_segment(self->allocator);
     if (!desktop_alloc)
         return E_OUTOFMEMORY;
-    ListSegment& seg = self->segments[index];
+    ListSegment& seg = self->work->segments[index];
     HRESULT hr;
     if (seg.list && self->type == D3D12_COMMAND_LIST_TYPE_BUNDLE && seg.captured) {
         // A parent segment already executed this recording: its baked commands must not be reset
@@ -1291,8 +1292,8 @@ static HRESULT begin_segment(ConsoleCommandList* self, u32 index) {
         gpu_retire(seg.list);
         seg.list = nullptr;
         seg.captured = false;
-        if (index > 0 && self->live_tail_lists)
-            self->live_tail_lists--;
+        if (index > 0 && self->work->live_tail_lists)
+            self->work->live_tail_lists--;
     }
     if (!seg.list) {
         if (index > 0)
@@ -1304,7 +1305,7 @@ static HRESULT begin_segment(ConsoleCommandList* self, u32 index) {
         if (seg.list) {
             gpu_set_name(seg.list, "title list %p part %u", (void*)self, index); // not its last owner's
             if (index > 0)
-                self->live_tail_lists++;
+                self->work->live_tail_lists++;
         }
     }
     if (seg.list) {
@@ -1314,7 +1315,7 @@ static HRESULT begin_segment(ConsoleCommandList* self, u32 index) {
         if (SUCCEEDED(hr)) {
             gpu_set_name(seg.list, "title list %p part %u", (void*)self, index);
             if (index > 0)
-                self->live_tail_lists++;
+                self->work->live_tail_lists++;
         }
     }
     if (SUCCEEDED(hr)) {
@@ -1329,16 +1330,16 @@ static HRESULT begin_segment(ConsoleCommandList* self, u32 index) {
     seg.closed = false;
     seg.signal_only = false;
     self->desktop = {seg.list, false};
-    self->segment_count = index + 1;
+    self->work->segment_count = index + 1;
     console_allocator_segment_recorded(self->allocator); // only successful segments count
     return S_OK;
 }
 
 // What the parts reference: their fences and deferred dispatches (queues holding them back keep their
 // own references).
-static void release_segment_refs(ConsoleCommandList* self, bool free_arrays = false) {
-    for (u32 i = 0; i < self->segment_count; i++) {
-        ListSegment& seg = self->segments[i];
+static void release_segment_refs(ListRecording* work, bool free_arrays = false) {
+    for (u32 i = 0; i < work->segment_count; i++) {
+        ListSegment& seg = work->segments[i];
         if (seg.fence)
             seg.fence->Release();
         if (seg.deferred)
@@ -1359,10 +1360,10 @@ static void release_segment_refs(ConsoleCommandList* self, bool free_arrays = fa
         }
     }
     if (free_arrays) {
-        for (u32 i = self->segment_count; i < self->segment_capacity; i++) {
-            free(self->segments[i].refs);
-            self->segments[i].refs = nullptr;
-            self->segments[i].ref_capacity = 0;
+        for (u32 i = work->segment_count; i < work->segment_capacity; i++) {
+            free(work->segments[i].refs);
+            work->segments[i].refs = nullptr;
+            work->segments[i].ref_capacity = 0;
         }
     }
 }
@@ -1370,7 +1371,7 @@ static void release_segment_refs(ConsoleCommandList* self, bool free_arrays = fa
 // Closes the part being recorded. A part that doesn't close holds an invalid command: it is left out of
 // submissions (see ListSegment::closed), logged with what desktop D3D12 said.
 static void close_segment(ConsoleCommandList* self) {
-    ListSegment& seg = self->segments[self->segment_count - 1];
+    ListSegment& seg = self->work->segments[self->work->segment_count - 1];
     seg.empty = !self->desktop.used;
     if (!seg.empty && self->type != D3D12_COMMAND_LIST_TYPE_COPY &&
         self->type != D3D12_COMMAND_LIST_TYPE_BUNDLE)
@@ -1384,7 +1385,7 @@ static void close_segment(ConsoleCommandList* self) {
             LOG_E("d3d12",
                   "part %u of a command list doesn't close (0x%08lx): it recorded an invalid command; "
                   "parts like it are left out of submissions (run with --gpu-debug to see which command)",
-                  self->segment_count - 1, (unsigned long)hr);
+                  self->work->segment_count - 1, (unsigned long)hr);
     }
 }
 
@@ -1392,13 +1393,13 @@ static void close_segment(ConsoleCommandList* self) {
 // it, and goes on recording a new part with the same state. Recording.
 static bool split(ConsoleCommandList* self, const ListSegment& between) {
     close_segment(self);
-    ListSegment& seg = self->segments[self->segment_count - 1];
+    ListSegment& seg = self->work->segments[self->work->segment_count - 1];
     seg.sync = between.sync;
     seg.fence = between.fence;
     seg.value = between.value;
     seg.counter = between.counter;
     seg.deferred = between.deferred;
-    if (FAILED(begin_segment(self, self->segment_count))) {
+    if (FAILED(begin_segment(self, self->work->segment_count))) {
         // Keep recording somewhere: the rest of the list goes nowhere, as after a failed Reset.
         self->recording = false;
         return false;
@@ -1436,29 +1437,75 @@ bool list_split_deferred(ConsoleCommandList* self, DeferredDispatch* work) {
 // Releases the pins the recording's built structures still hold (released ones are no-ops): a reset
 // discards the recording, a destroy its list, so neither may leave ranges pinned by a recording that
 // will never run.
-static void release_built_leases(ConsoleCommandList* self) {
-    for (u32 i = 0; i < self->built_structure_count; i++) {
-        rt_lease_release(&self->built_structures[i].lease);
-        rt_lease_release(&self->built_structures[i].source_lease);
+static void release_built_leases(ListRecording* work) {
+    for (u32 i = 0; i < work->built_structure_count; i++) {
+        rt_lease_release(&work->built_structures[i].lease);
+        rt_lease_release(&work->built_structures[i].source_lease);
     }
+}
+
+// Recordings whose list went on with another one while queue calls held them, by list type.
+static struct {
+    SRWLOCK lock;
+    ListRecording* free[4];
+} g_recordings = {SRWLOCK_INIT};
+static_assert(D3D12_COMMAND_LIST_TYPE_COPY < ARRAY_COUNT(g_recordings.free), "a pool per list type");
+
+// A recording for a list to start on: a free one, with its desktop lists, or a new one.
+static ListRecording* take_recording(D3D12_COMMAND_LIST_TYPE type) {
+    AcquireSRWLockExclusive(&g_recordings.lock);
+    ListRecording* work = g_recordings.free[type];
+    if (work)
+        g_recordings.free[type] = work->next;
+    ReleaseSRWLockExclusive(&g_recordings.lock);
+    if (!work) {
+        work = (ListRecording*)calloc(1, sizeof(ListRecording));
+        if (!work)
+            FATAL("out of memory for a command list");
+        work->type = type;
+        work->submitted_slot = GPU_NO_QUEUE;
+        work->held_back_slot = GPU_NO_QUEUE;
+    }
+    work->next = nullptr;
+    work->refs = 1;
+    return work;
+}
+
+void list_recording_release(ListRecording* work) {
+    if (InterlockedDecrement(&work->refs))
+        return;
+    release_built_leases(work);
+    work->built_structure_count = 0;
+    work->table_count = 0;
+    release_segment_refs(work);
+    AcquireSRWLockExclusive(&g_recordings.lock);
+    work->next = g_recordings.free[work->type];
+    g_recordings.free[work->type] = work;
+    ReleaseSRWLockExclusive(&g_recordings.lock);
 }
 
 static void list_destroy(void* object) {
     ConsoleCommandList* self = (ConsoleCommandList*)object;
-    release_built_leases(self);
     for (u32 k = 0; k < self->win_cache_count; k++) {
         if (self->win_cache[k].buffer) {
             gpu_retire(self->win_cache[k].buffer);
             self->win_cache[k].buffer = nullptr;
         }
     }
-    release_segment_refs(self, true);
-    for (u32 i = 0; i < self->segment_capacity; i++)
-        gpu_retire(self->segments[i].list);
-    free(self->segments);
-    free(self->tables);
-    free(self->built_structures);
     free(self->bundle_pt_pins);
+    ListRecording* work = self->work;
+    if (InterlockedCompareExchange(&work->refs, 1, 1) != 1) {
+        list_recording_release(work); // queue calls still hold it
+        return;
+    }
+    release_built_leases(work);
+    release_segment_refs(work, true);
+    for (u32 i = 0; i < work->segment_capacity; i++)
+        gpu_retire(work->segments[i].list);
+    free(work->segments);
+    free(work->tables);
+    free(work->built_structures);
+    free(work);
 }
 
 static D3D12_COMMAND_LIST_TYPE WINAPI list_get_type(ConsoleCommandList* self) {
@@ -1477,7 +1524,7 @@ HRESULT WINAPI list_close(ConsoleCommandList* self) {
     list_end_indirect_batch(self);
     close_segment(self);
     if (self->has_relocated_tables)
-        console_descriptor_mirror_relocated_tables(self->tables, self->table_count);
+        console_mirror_ahead(self);
     if (t0) {
         static const ProfStat k_cl_stats[CL_PROF_COUNT] = {
             PROF_CL_DRED_MARKER, PROF_CL_USER_DATA, PROF_CL_PIPELINE,  PROF_CL_BARRIER,
@@ -1509,94 +1556,101 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
     // allows once it's closed.
     if (self->recording)
         self->desktop->Close();
-    release_segment_refs(self);
+    // Queue calls that hold the last recording keep it: this one goes to another.
+    if (InterlockedCompareExchange(&self->work->refs, 1, 1) != 1) {
+        ListRecording* held = self->work;
+        self->work = take_recording(self->type);
+        list_recording_release(held);
+    }
+    release_segment_refs(self->work);
     // A queue may still hold the last recording back (it references the desktop lists itself); once that
     // submission has been handed to the desktop queue, resetting the old desktop lists in place is safe.
-    if (self->held_back) {
-        bool still_held =
-            self->held_back_slot == GPU_NO_QUEUE ||
-            !gpu_queue_executed(self->held_back_slot, self->held_back_generation, self->held_back_number);
+    if (self->work->held_back) {
+        bool still_held = self->work->held_back_slot == GPU_NO_QUEUE ||
+                          !gpu_queue_executed(self->work->held_back_slot, self->work->held_back_generation,
+                                              self->work->held_back_number);
         if (still_held) {
             bool can_pool =
-                self->type != D3D12_COMMAND_LIST_TYPE_BUNDLE && self->held_back_slot != GPU_NO_QUEUE;
+                self->type != D3D12_COMMAND_LIST_TYPE_BUNDLE && self->work->held_back_slot != GPU_NO_QUEUE;
             ID3D12GraphicsCommandList8* to_park[16];
             IUnknown* to_retire[16];
             u32 pn = 0, rn = 0;
-            for (u32 i = 0; i < self->segment_capacity; i++) {
-                if (self->segments[i].list) {
-                    if (can_pool && self->segments[i].closed) {
-                        to_park[pn++] = self->segments[i].list;
+            for (u32 i = 0; i < self->work->segment_capacity; i++) {
+                if (self->work->segments[i].list) {
+                    if (can_pool && self->work->segments[i].closed) {
+                        to_park[pn++] = self->work->segments[i].list;
                         if (pn == ARRAY_COUNT(to_park)) {
-                            held_list_pool_park(self->type, self->held_back_slot, self->held_back_generation,
-                                                self->held_back_number, to_park, pn);
+                            held_list_pool_park(self->type, self->work->held_back_slot,
+                                                self->work->held_back_generation,
+                                                self->work->held_back_number, to_park, pn);
                             pn = 0;
                         }
                     } else {
-                        to_retire[rn++] = self->segments[i].list;
+                        to_retire[rn++] = self->work->segments[i].list;
                         if (rn == ARRAY_COUNT(to_retire)) {
                             gpu_retire_batch(to_retire, rn);
                             rn = 0;
                         }
                     }
-                    self->segments[i].list = nullptr;
-                    self->segments[i].captured = false;
-                    self->segments[i].closed = false;
+                    self->work->segments[i].list = nullptr;
+                    self->work->segments[i].captured = false;
+                    self->work->segments[i].closed = false;
                 }
             }
             if (pn)
-                held_list_pool_park(self->type, self->held_back_slot, self->held_back_generation,
-                                    self->held_back_number, to_park, pn);
+                held_list_pool_park(self->type, self->work->held_back_slot, self->work->held_back_generation,
+                                    self->work->held_back_number, to_park, pn);
             if (rn)
                 gpu_retire_batch(to_retire, rn);
-            self->live_tail_lists = 0;
-            self->tail_trim = {};
+            self->work->live_tail_lists = 0;
+            self->work->tail_trim = {};
         }
-        self->held_back = false;
-        self->held_back_slot = GPU_NO_QUEUE;
+        self->work->held_back = false;
+        self->work->held_back_slot = GPU_NO_QUEUE;
     }
-    if (self->live_tail_lists) {
+    if (self->work->live_tail_lists) {
         if (self->type != D3D12_COMMAND_LIST_TYPE_BUNDLE) {
             ID3D12GraphicsCommandList8* to_pool[16];
             IUnknown* to_retire[16];
             u32 pn = 0, rn = 0;
-            for (u32 i = 1; i < self->segment_capacity; i++) {
-                if (self->segments[i].list) {
-                    if (self->segments[i].closed) {
-                        to_pool[pn++] = self->segments[i].list;
+            for (u32 i = 1; i < self->work->segment_capacity; i++) {
+                if (self->work->segments[i].list) {
+                    if (self->work->segments[i].closed) {
+                        to_pool[pn++] = self->work->segments[i].list;
                         if (pn == ARRAY_COUNT(to_pool)) {
                             tail_list_pool_return(self->type, to_pool, pn);
                             pn = 0;
                         }
                     } else {
-                        to_retire[rn++] = self->segments[i].list;
+                        to_retire[rn++] = self->work->segments[i].list;
                         if (rn == ARRAY_COUNT(to_retire)) {
                             gpu_retire_batch(to_retire, rn);
                             rn = 0;
                         }
                     }
-                    self->segments[i].list = nullptr;
-                    self->segments[i].captured = false;
-                    self->segments[i].closed = false;
+                    self->work->segments[i].list = nullptr;
+                    self->work->segments[i].captured = false;
+                    self->work->segments[i].closed = false;
                 }
             }
             if (pn)
                 tail_list_pool_return(self->type, to_pool, pn);
             if (rn)
                 gpu_retire_batch(to_retire, rn);
-            self->live_tail_lists = 0;
-            self->tail_trim = {};
+            self->work->live_tail_lists = 0;
+            self->work->tail_trim = {};
         } else {
-            u32 keep = list_tail_trim_on_reset(&self->tail_trim, self->segment_count);
-            if (keep && keep < self->segment_capacity) {
+            u32 keep = list_tail_trim_on_reset(&self->work->tail_trim, self->work->segment_count);
+            if (keep && keep < self->work->segment_capacity) {
                 IUnknown* to_retire[16];
                 u32 n = 0;
-                for (u32 i = keep; i < self->segment_capacity; i++) {
-                    if (self->segments[i].list) {
-                        to_retire[n++] = self->segments[i].list;
-                        self->segments[i].list = nullptr;
-                        self->segments[i].captured = false;
-                        if (self->live_tail_lists)
-                            self->live_tail_lists--;
+                for (u32 i = keep; i < self->work->segment_capacity; i++) {
+                    if (self->work->segments[i].list) {
+                        to_retire[n++] = self->work->segments[i].list;
+                        self->work->segments[i].list = nullptr;
+                        self->work->segments[i].captured = false;
+                        if (self->work->live_tail_lists)
+                            self->work->live_tail_lists--;
                         if (n == ARRAY_COUNT(to_retire)) {
                             gpu_retire_batch(to_retire, n);
                             n = 0;
@@ -1606,12 +1660,12 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
                 if (n)
                     gpu_retire_batch(to_retire, n);
             }
-            if (!self->live_tail_lists)
-                self->tail_trim = {};
+            if (!self->work->live_tail_lists)
+                self->work->tail_trim = {};
         }
     }
     // A new recording: desktop D3D12 lets it run while the last one still does.
-    self->submitted_slot = GPU_NO_QUEUE;
+    self->work->submitted_slot = GPU_NO_QUEUE;
     self->open_queries = 0;
     self->dump_event_depth = 0;
     self->dump_read_count = 0;
@@ -1623,10 +1677,11 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
         root_view_epoch_bump_all(
             &g_root_view_epochs); // periodic safety refresh (mapping changes bump buckets)
     reset_list_state(&self->state);
-    self->table_count = 0;
+    self->work->table_count = 0;
     self->has_relocated_tables = false;
-    release_built_leases(self);
-    self->built_structure_count = 0;
+    self->has_bundle_tables = false;
+    release_built_leases(self->work);
+    self->work->built_structure_count = 0;
     self->bundle_pt_pin_count = 0;
     if (++self->table_seen_gen == 0) {
         memset(self->table_seen, 0, sizeof(self->table_seen));
@@ -2157,8 +2212,8 @@ static void WINAPI list_end_render_pass(ConsoleCommandList* self) {
 // the caller's, and what the bundle sets doesn't carry over to the caller. Titles relying on either
 // draw differently (warned once).
 static void WINAPI list_execute_bundle(ConsoleCommandList* self, ConsoleCommandList* bundle) {
-    if (!bundle || bundle->type != D3D12_COMMAND_LIST_TYPE_BUNDLE || bundle->segment_count != 1 ||
-        !bundle->segments[0].closed || self->type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+    if (!bundle || bundle->type != D3D12_COMMAND_LIST_TYPE_BUNDLE || bundle->work->segment_count != 1 ||
+        !bundle->work->segments[0].closed || self->type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
         LOG_W_ONCE("d3d12", "ExecuteBundle with an unclosed or unsplittable bundle skipped");
         return;
     }
@@ -2167,10 +2222,10 @@ static void WINAPI list_execute_bundle(ConsoleCommandList* self, ConsoleCommandL
     list_end_indirect_batch(self); // its work may write memory
     // The parent segment retains the actual immutable bundle recording and every window backing
     // its baked addresses, across independent parents, backlog and later replay.
-    bundle->segments[0].captured = true;
-    list_segment_note_ref(self, bundle->segments[0].list);
-    for (u32 r = 0; r < bundle->segments[0].ref_count; r++)
-        list_segment_note_ref(self, bundle->segments[0].refs[r]);
+    bundle->work->segments[0].captured = true;
+    list_segment_note_ref(self, bundle->work->segments[0].list);
+    for (u32 r = 0; r < bundle->work->segments[0].ref_count; r++)
+        list_segment_note_ref(self, bundle->work->segments[0].refs[r]);
     if (self->allocator && bundle->bundle_pt_pin_count) {
         for (u32 p = 0; p < bundle->bundle_pt_pin_count; p++) {
             const PtPinSpan& pin = bundle->bundle_pt_pins[p];
@@ -2182,10 +2237,11 @@ static void WINAPI list_execute_bundle(ConsoleCommandList* self, ConsoleCommandL
     // Desktop bundles that set heaps need the calling list to have the same ones.
     if (bundle->state.heaps[0] || bundle->state.heaps[1])
         bind_heaps(self, bundle->state.heaps);
-    self->desktop->ExecuteBundle(bundle->segments[0].list);
+    self->desktop->ExecuteBundle(bundle->work->segments[0].list);
     // Its descriptor tables are mirrored again when this list is submitted.
-    for (u32 t = 0; t < bundle->table_count; t++) {
-        const ConsoleCommandList::TableUse& use = bundle->tables[t];
+    self->has_bundle_tables |= bundle->work->table_count != 0;
+    for (u32 t = 0; t < bundle->work->table_count; t++) {
+        const ListRecording::TableUse& use = bundle->work->tables[t];
         list_note_table(self, use.heap, use.first, use.count, use.desktop_first);
     }
     // Its acceleration structures likewise: this parent takes its own references on their leases and
@@ -2194,21 +2250,23 @@ static void WINAPI list_execute_bundle(ConsoleCommandList* self, ConsoleCommandL
     // releases only the bundle's references (and retires its captured segment instance into the
     // parents' refs above), never a parent's. The notes are indispensable (the bundle is recorded
     // naming the ranges), hence FATAL on OOM like Array growth itself.
-    for (u32 b = 0; b < bundle->built_structure_count; b++) {
-        const ConsoleCommandList::BuiltStructure& bs = bundle->built_structures[b];
-        ConsoleCommandList::BuiltStructure copy = {bs.address, bs.location, bs.nodes, 0, bs.top,
-                                                   bs.lease, bs.source_lease};
+    for (u32 b = 0; b < bundle->work->built_structure_count; b++) {
+        const ListRecording::BuiltStructure& bs = bundle->work->built_structures[b];
+        ListRecording::BuiltStructure copy = {bs.address, bs.location, bs.nodes,       0,
+                                              bs.top,     bs.lease,    bs.source_lease};
         rt_lease_acquire(&copy.lease);
         rt_lease_acquire(&copy.source_lease);
-        if (self->built_structure_count == self->built_structure_capacity) {
-            u32 capacity = self->built_structure_capacity ? self->built_structure_capacity * 2 : 16;
-            void* grown = realloc(self->built_structures, capacity * sizeof(*self->built_structures));
+        if (self->work->built_structure_count == self->work->built_structure_capacity) {
+            u32 capacity =
+                self->work->built_structure_capacity ? self->work->built_structure_capacity * 2 : 16;
+            void* grown =
+                realloc(self->work->built_structures, capacity * sizeof(*self->work->built_structures));
             if (!grown)
                 FATAL("out of memory noting a bundle's acceleration structures");
-            self->built_structures = (ConsoleCommandList::BuiltStructure*)grown;
-            self->built_structure_capacity = capacity;
+            self->work->built_structures = (ListRecording::BuiltStructure*)grown;
+            self->work->built_structure_capacity = capacity;
         }
-        self->built_structures[self->built_structure_count++] = copy;
+        self->work->built_structures[self->work->built_structure_count++] = copy;
     }
     apply_state(self);
 }
@@ -2335,8 +2393,7 @@ static ConsoleCommandList* alloc_list(ConsoleDevice* device, D3D12_COMMAND_LIST_
                                            dma ? g_dma_list_table : g_list_table, nullptr);
     list->type = console_desktop_list_type(type);
     list->device = device->desktop;
-    list->submitted_slot = GPU_NO_QUEUE;
-    list->held_back_slot = GPU_NO_QUEUE;
+    list->work = take_recording(list->type);
     return list;
 }
 

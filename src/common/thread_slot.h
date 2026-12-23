@@ -17,6 +17,7 @@ public:
     }
     uptr get() const { return (uptr)TlsGetValue(m_index); }
     void set(uptr value) const { TlsSetValue(m_index, (void*)value); }
+    u32 index() const { return m_index; }
 
 private:
     DWORD m_index = 0;
