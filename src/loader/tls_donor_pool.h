@@ -19,14 +19,15 @@ class TlsDonorPool {
 public:
     // Enough for the console DLLs a title ships with TLS, and bounded so a malformed image cannot
     // make us load an unbounded number of modules.
-    static constexpr u32 k_max_slots = 8;
+    static constexpr u32 k_max_slots = 9;
 
     // exe_dir: directory holding sludgemu.exe and the staged sludgemu_tls_donor_<n>.dll copies.
     // Loads the copies now, so later acquires never call the native loader.
     void init(const wchar_t* exe_dir);
 
-    // Next loaded donor: its static TLS slot and the reserve size the caller may fill.
-    bool acquire(u32* slot, u32* capacity);
+    // The first free donor whose reserve holds a template of this size: its static TLS slot and the
+    // reserve size the caller may fill.
+    bool acquire(u32 tmpl_size, u32 zero_fill, u32* slot, u32* capacity);
 
     // Copies a title DLL's TLS template into the calling thread's block of `slot`, as the native
     // loader would. False when this thread has no block for that slot.
@@ -40,12 +41,12 @@ private:
         HMODULE module;
         u32 slot;
         u32 capacity;
+        bool taken;
     };
 
     wchar_t m_dir[MAX_PATH] = {};
     Donor m_donors[k_max_slots] = {};
     u32 m_count = 0;
-    u32 m_next = 0;
 };
 
 // Whether a TLS template plus its zero fill fits in `capacity` bytes without the sum wrapping.

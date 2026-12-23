@@ -464,9 +464,9 @@ u64 list_translate_address(ConsoleCommandList* self, u64 address, u64 size, GpuA
 // of its memory range (gpu_translate_reach stops there, at the end of the segment, at windowed pages and
 // at pages windows would serve), capped so a view at the start of a large pool doesn't route all of it.
 // The cap is a few MiB: every page in reach gets a tile (and, for unordered views, is written back to the
-// CPU when it touches the page), so a larger one waits for measured tile and copy-back counts.
-#define ROOT_CBV_REACH  KiB(64)
-#define ROOT_VIEW_REACH MiB(4)
+// CPU when it touches the page), so a larger one waits for measured tile and copy-back counts:
+// ROOT_VIEW_REACH.
+#define ROOT_CBV_REACH KiB(64)
 
 // Root views resolved lately. Once resolved, pages stay served while pinned, so a later binding in the
 // same bucket epoch avoids walking mem_query_range / prefers_window: the entry records the exact page count

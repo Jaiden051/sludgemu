@@ -64,10 +64,15 @@ struct ClassTable {
 };
 
 static const ClassTable k_tables[] = {
-    {g_core_classes, &g_core_class_count},       {g_user_classes, &g_user_class_count},
-    {g_input_classes, &g_input_class_count},     {g_package_classes, &g_package_class_count},
-    {g_chat_classes, &g_chat_class_count},       {g_smart_glass_classes, &g_smart_glass_class_count},
-    {g_storage_classes, &g_storage_class_count}, {g_party_classes, &g_party_class_count},
+    {g_core_classes, &g_core_class_count},
+    {g_user_classes, &g_user_class_count},
+    {g_input_classes, &g_input_class_count},
+    {g_package_classes, &g_package_class_count},
+    {g_chat_classes, &g_chat_class_count},
+    {g_smart_glass_classes, &g_smart_glass_class_count},
+    {g_storage_classes, &g_storage_class_count},
+    {g_party_classes, &g_party_class_count},
+    {g_application_data_classes, &g_application_data_class_count},
 };
 
 // The C++/CX runtime asks for IActivationFactory first, keeps it, and queries it for a class's statics.

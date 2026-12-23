@@ -1,6 +1,6 @@
 #include "hle/d3d11/d3d11_tables.h"
 
-const char* const k_d3d11_device_entries[84] = {
+const char* const k_d3d11_device_entries[86] = {
     "QueryInterface",
     "AddRef",
     "Release",
@@ -85,9 +85,12 @@ const char* const k_d3d11_device_entries[84] = {
     "GetDebugFlags",
     "SetHangCallbacks",
     "ReportGpuHang",
+    // Of version 2 only:
+    "SetGpuMemoryPriority",
+    "GetGpuHardwareConfiguration",
 };
 
-const char* const k_d3d11_context_entries[261] = {
+const char* const k_d3d11_context_entries[273] = {
     "QueryInterface",
     "AddRef",
     "Release",
@@ -349,9 +352,22 @@ const char* const k_d3d11_context_entries[261] = {
     "ConfigureQuery",
     "SetShaderUserData",
     "SetPixelShaderDepthForceZOrder",
+    // Of version 2 only:
+    "SetName",
+    "PIXBeginEventEx",
+    "PIXSetMarkerEx",
+    "SetPredicationFromQuery",
+    "SetBorderColorPalette",
+    "WriteValueEndOfPipe64",
+    "InsertWaitOnMemory64",
+    "LoadConstantRamImmediate",
+    "SetScreenExtentsQuery",
+    "CollectScreenExtents",
+    "FillResourceWithValue",
+    "SetDrawBalancing",
 };
 
-const char* const k_d3d11_dma_context_entries[30] = {
+const char* const k_d3d11_dma_context_entries[38] = {
     "QueryInterface",
     "AddRef",
     "Release",
@@ -382,9 +398,18 @@ const char* const k_d3d11_dma_context_entries[30] = {
     "WriteTimestampToBuffer",
     "WriteValueBottomOfPipe",
     "InsertWaitOnMemory",
+    // Of version 2 only:
+    "SetName",
+    "WriteValueEndOfPipe64",
+    "PIXBeginEvent",
+    "PIXBeginEventEx",
+    "PIXEndEvent",
+    "PIXSetMarker",
+    "PIXSetMarkerEx",
+    "InsertWaitOnPresent",
 };
 
-const char* const k_d3d11_compute_context_entries[53] = {
+const char* const k_d3d11_compute_context_entries[60] = {
     "QueryInterface",
     "AddRef",
     "Release",
@@ -438,9 +463,17 @@ const char* const k_d3d11_compute_context_entries[53] = {
     "WriteGDS",
     "ReadGDS",
     "InsertWaitOnMemory",
+    // Of version 2 only:
+    "SetName",
+    "PIXBeginEventEx",
+    "PIXSetMarkerEx",
+    "CSSetShaderUserData",
+    "WriteValueEndOfPipe64",
+    "InsertWaitOnMemory64",
+    "InsertWaitOnPresent",
 };
 
-const char* const k_d3d11_resource_entries[13] = {
+const char* const k_d3d11_resource_entries[14] = {
     "QueryInterface",
     "AddRef",
     "Release",
@@ -454,9 +487,11 @@ const char* const k_d3d11_resource_entries[13] = {
     "GetEvictionPriority",
     "GetDescriptor",
     "GetDesc",
+    // Of version 2 only:
+    "SetName",
 };
 
-const char* const k_d3d11_shader_resource_view_entries[12] = {
+const char* const k_d3d11_shader_resource_view_entries[13] = {
     "QueryInterface",
     "AddRef",
     "Release",
@@ -469,9 +504,11 @@ const char* const k_d3d11_shader_resource_view_entries[12] = {
     "GetDesc",
     "GetFormatX",
     "SetFormatX",
+    // Of version 2 only:
+    "SetName",
 };
 
-const char* const k_d3d11_view_entries[10] = {
+const char* const k_d3d11_view_entries[11] = {
     "QueryInterface",
     "AddRef",
     "Release",
@@ -482,9 +519,11 @@ const char* const k_d3d11_view_entries[10] = {
     "SetPrivateDataInterfaceGraphics",
     "GetResource",
     "GetDesc",
+    // Of version 2 only:
+    "SetName",
 };
 
-const char* const k_d3d11_state_entries[10] = {
+const char* const k_d3d11_state_entries[11] = {
     "QueryInterface",
     "AddRef",
     "Release",
@@ -495,9 +534,11 @@ const char* const k_d3d11_state_entries[10] = {
     "SetPrivateDataInterfaceGraphics",
     "GetDesc",
     "GetDesc1",
+    // Of version 2 only:
+    "SetName",
 };
 
-const char* const k_d3d11_query_entries[10] = {
+const char* const k_d3d11_query_entries[11] = {
     "QueryInterface",
     "AddRef",
     "Release",
@@ -508,9 +549,11 @@ const char* const k_d3d11_query_entries[10] = {
     "SetPrivateDataInterfaceGraphics",
     "GetDataSize",
     "GetDesc",
+    // Of version 2 only:
+    "SetName",
 };
 
-const char* const k_d3d11_shader_entries[8] = {
+const char* const k_d3d11_shader_entries[9] = {
     "QueryInterface",
     "AddRef",
     "Release",
@@ -519,6 +562,8 @@ const char* const k_d3d11_shader_entries[8] = {
     "SetPrivateData",
     "SetPrivateDataInterface",
     "SetPrivateDataInterfaceGraphics",
+    // Of version 2 only:
+    "SetName",
 };
 
 const char* const k_d3d11_dxgi_device_entries[18] = {
@@ -614,7 +659,7 @@ const char* const k_d3d11_dxgi_factory_entries[26] = {
     "CreateSwapChainForComposition",
 };
 
-const char* const k_d3d11_swap_chain_entries[30] = {
+const char* const k_d3d11_swap_chain_entries[31] = {
     "QueryInterface",
     "AddRef",
     "Release",
@@ -645,4 +690,65 @@ const char* const k_d3d11_swap_chain_entries[30] = {
     "GetBackgroundColor",
     "SetRotation",
     "GetRotation",
+    // Of version 2 only:
+    "SetHDRToneMapper",
 };
+
+// Runs of entries in the order version 2 of the runtime has them.
+struct TableRun {
+    u16 first;
+    u16 count;
+};
+
+static const TableRun k_context_2[] = {{0, 8},   {261, 1}, {8, 133},   {262, 1},
+                                       {141, 2}, {263, 1}, {143, 118}, {264, 9}};
+static const TableRun k_dma_context_2[] = {{0, 8}, {30, 1}, {8, 22}, {31, 7}};
+static const TableRun k_compute_context_2[] = {{0, 8},  {53, 1}, {8, 26},  {54, 1},
+                                               {34, 2}, {55, 1}, {36, 17}, {56, 4}};
+static const TableRun k_resource_2[] = {{0, 8}, {13, 1}, {8, 5}};
+static const TableRun k_shader_resource_view_2[] = {{0, 8}, {12, 1}, {8, 4}};
+static const TableRun k_view_2[] = {{0, 8}, {10, 1}, {8, 2}};
+static const TableRun k_state_2[] = {{0, 8}, {10, 1}, {8, 2}};
+static const TableRun k_query_2[] = {{0, 8}, {10, 1}, {8, 2}};
+static const TableRun k_dxgi_device_2[] = {{0, 5}, {6, 12}};
+static const TableRun k_dxgi_adapter_2[] = {{0, 5}, {6, 7}};
+static const TableRun k_dxgi_output_2[] = {{0, 5}, {6, 14}};
+static const TableRun k_dxgi_factory_2[] = {{0, 5}, {6, 20}};
+static const TableRun k_swap_chain_2[] = {{0, 5}, {6, 25}};
+
+u32 d3d11_table_layout(const char* const* names, u32 count, u32 version, u16* out) {
+    static const struct {
+        const char* const* names;
+        const TableRun* runs;
+        u32 run_count;
+    } k_version_2[] = {
+        {k_d3d11_context_entries, k_context_2, ARRAY_COUNT(k_context_2)},
+        {k_d3d11_dma_context_entries, k_dma_context_2, ARRAY_COUNT(k_dma_context_2)},
+        {k_d3d11_compute_context_entries, k_compute_context_2, ARRAY_COUNT(k_compute_context_2)},
+        {k_d3d11_resource_entries, k_resource_2, ARRAY_COUNT(k_resource_2)},
+        {k_d3d11_shader_resource_view_entries, k_shader_resource_view_2,
+         ARRAY_COUNT(k_shader_resource_view_2)},
+        {k_d3d11_view_entries, k_view_2, ARRAY_COUNT(k_view_2)},
+        {k_d3d11_state_entries, k_state_2, ARRAY_COUNT(k_state_2)},
+        {k_d3d11_query_entries, k_query_2, ARRAY_COUNT(k_query_2)},
+        {k_d3d11_dxgi_device_entries, k_dxgi_device_2, ARRAY_COUNT(k_dxgi_device_2)},
+        {k_d3d11_dxgi_adapter_entries, k_dxgi_adapter_2, ARRAY_COUNT(k_dxgi_adapter_2)},
+        {k_d3d11_dxgi_output_entries, k_dxgi_output_2, ARRAY_COUNT(k_dxgi_output_2)},
+        {k_d3d11_dxgi_factory_entries, k_dxgi_factory_2, ARRAY_COUNT(k_dxgi_factory_2)},
+        {k_d3d11_swap_chain_entries, k_swap_chain_2, ARRAY_COUNT(k_swap_chain_2)},
+    };
+    const TableRun all = {0, (u16)count};
+    const TableRun* runs = &all;
+    u32 run_count = 1;
+    for (const auto& t : k_version_2) {
+        if (version >> 16 == 2 && t.names == names) {
+            runs = t.runs;
+            run_count = t.run_count;
+        }
+    }
+    u32 n = 0;
+    for (u32 r = 0; r < run_count; r++)
+        for (u32 i = 0; i < runs[r].count; i++)
+            out[n++] = (u16)(runs[r].first + i);
+    return n;
+}

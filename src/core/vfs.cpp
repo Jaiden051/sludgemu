@@ -35,6 +35,8 @@ static bool starts_with(const wchar_t* path, const wchar_t* prefix, usize length
 
 // The host folder behind the console drive `path` starts with, or null where it names none.
 static const wchar_t* drive_root(const wchar_t* path) {
+    if (is_separator(path[0]) && !is_separator(path[1]))
+        return g_title.dir; // on the current drive, which is the package's
     if (!path[0] || path[1] != L':' || (path[2] && !is_separator(path[2])))
         return nullptr;
     switch (path[0] | 0x20) {
@@ -71,7 +73,7 @@ bool vfs_translate(const wchar_t* path, wchar_t* out, usize cap) {
     if (n && is_separator(out[n - 1]))
         n--;
 
-    for (const wchar_t* p = path + 2; *p; p++) {
+    for (const wchar_t* p = path + (is_separator(path[0]) ? 0 : 2); *p; p++) {
         wchar_t c = is_separator(*p) ? L'\\' : *p;
         if (c == L'\\' && n && out[n - 1] == L'\\')
             continue;

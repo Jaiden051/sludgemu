@@ -366,6 +366,10 @@ static inline u32 frame_at_range_locked(const RangeSlot* s, u32 page, bool backe
 // The canonical address of title address `va` in range `s`, or 0 if no memory is there (an unmapped
 // page; with `backed`, also a frame not backed yet). Range lock held, phys lock not held.
 static u64 canonical(const RangeSlot* s, u64 va, bool backed) {
+    if (s->info.flags & MEM_RANGE_SHIFTED) {
+        va += s->shift;
+        s = find_range_locked((const void*)va);
+    }
     if (!(s->info.flags & MEM_RANGE_PLACEHOLDER))
         return va;
     u32 page = (u32)((va - (u64)s->info.base) >> MEM_PAGE_SHIFT);
@@ -387,6 +391,11 @@ static void canonical_spans(const RangeSlot* s, u64 start, u64 end, SpanList* ou
     end = ALIGN_UP(end, (u64)HOST_PAGE);
     if (start >= end)
         return;
+    if (s->info.flags & MEM_RANGE_SHIFTED) {
+        start += s->shift;
+        end += s->shift;
+        s = find_range_locked((const void*)start);
+    }
     bool placeholder = (s->info.flags & MEM_RANGE_PLACEHOLDER) != 0;
     if (!placeholder) {
         if (start < end) {
@@ -1846,12 +1855,13 @@ void mem_watch_and_take_batch(const MemWatchTakeOp* ops, u32 count, u32 watch_cl
 
         u64 aligned_start = start & ~(u64)(HOST_PAGE - 1);
         u64 aligned_end = ALIGN_UP(end, (u64)HOST_PAGE);
-        if (!(s->info.flags & MEM_RANGE_PLACEHOLDER)) {
+        if (!(s->info.flags & (MEM_RANGE_PLACEHOLDER | MEM_RANGE_SHIFTED))) {
             spans.push({aligned_start, aligned_end});
             prep[i].span_count = 1;
             continue;
         }
-        if ((aligned_start >> MEM_PAGE_SHIFT) == ((aligned_end - 1) >> MEM_PAGE_SHIFT)) {
+        if ((s->info.flags & MEM_RANGE_PLACEHOLDER) &&
+            (aligned_start >> MEM_PAGE_SHIFT) == ((aligned_end - 1) >> MEM_PAGE_SHIFT)) {
             u32 page = (u32)((aligned_start - (u64)s->info.base) >> MEM_PAGE_SHIFT);
             u32 id = frame_at_range_locked(s, page, false);
             if (id != MEM_INVALID_PFN) {

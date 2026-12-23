@@ -6,17 +6,87 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "common/str.h"
 #include "core/title.h"
 
+#include <appmodel.h>
 #include <windows.applicationmodel.h>
 
 using namespace ABI::Windows::ApplicationModel;
 
 typedef __FIVectorView_1_Windows__CApplicationModel__CPackage PackageList;
 
+struct TitlePackageId : WinRtObject<IPackageId> {
+    TitlePackageId() : WinRtObject(L"Windows.ApplicationModel.PackageId") {}
+    HRESULT STDMETHODCALLTYPE get_Name(HSTRING* value) override {
+        return winrt_string(g_title.package_name, value);
+    }
+    HRESULT STDMETHODCALLTYPE get_Version(PackageVersion* value) override {
+        *value = {g_title.version_major, g_title.version_minor, g_title.version_build,
+                  g_title.version_revision};
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_Architecture(ABI::Windows::System::ProcessorArchitecture* value) override {
+        *value = ABI::Windows::System::ProcessorArchitecture_X64;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_ResourceId(HSTRING* value) override {
+        return winrt_string(g_title.resource_id, value);
+    }
+    HRESULT STDMETHODCALLTYPE get_Publisher(HSTRING* value) override {
+        wchar_t publisher[ARRAY_COUNT(g_title.package_publisher)];
+        str_to_wide(publisher, ARRAY_COUNT(publisher), g_title.package_publisher);
+        return WindowsCreateString(publisher, (UINT32)wcslen(publisher), value);
+    }
+    HRESULT STDMETHODCALLTYPE get_PublisherId(HSTRING* value) override {
+        wchar_t name[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+        HRESULT hr = make_name(PackageFamilyNameFromId, name);
+        const wchar_t* id = SUCCEEDED(hr) ? wcsrchr(name, L'_') + 1 : nullptr; // ends the family name
+        return id ? WindowsCreateString(id, (UINT32)wcslen(id), value) : hr;
+    }
+    HRESULT STDMETHODCALLTYPE get_FullName(HSTRING* value) override {
+        wchar_t name[PACKAGE_FULL_NAME_MAX_LENGTH + 1];
+        HRESULT hr = make_name(PackageFullNameFromId, name);
+        return SUCCEEDED(hr) ? WindowsCreateString(name, (UINT32)wcslen(name), value) : hr;
+    }
+    HRESULT STDMETHODCALLTYPE get_FamilyName(HSTRING* value) override {
+        wchar_t name[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1];
+        HRESULT hr = make_name(PackageFamilyNameFromId, name);
+        return SUCCEEDED(hr) ? WindowsCreateString(name, (UINT32)wcslen(name), value) : hr;
+    }
+
+    // A name the system derives from the title's identity.
+    template <u32 N>
+    static HRESULT make_name(LONG(WINAPI* make)(const PACKAGE_ID*, UINT32*, PWSTR), wchar_t (&name)[N]) {
+        wchar_t text[ARRAY_COUNT(g_title.package_name)];
+        wchar_t publisher[ARRAY_COUNT(g_title.package_publisher)];
+        wchar_t resource[ARRAY_COUNT(g_title.resource_id)];
+        str_to_wide(text, ARRAY_COUNT(text), g_title.package_name);
+        str_to_wide(publisher, ARRAY_COUNT(publisher), g_title.package_publisher);
+        str_to_wide(resource, ARRAY_COUNT(resource), g_title.resource_id);
+        PACKAGE_ID id = {};
+        id.processorArchitecture = PROCESSOR_ARCHITECTURE_AMD64;
+        id.version.Major = g_title.version_major;
+        id.version.Minor = g_title.version_minor;
+        id.version.Build = g_title.version_build;
+        id.version.Revision = g_title.version_revision;
+        id.name = text;
+        id.publisher = publisher;
+        id.resourceId = resource;
+        UINT32 length = N;
+        return HRESULT_FROM_WIN32(make(&id, &length, name));
+    }
+};
+
+static TitlePackageId g_package_id;
+
 struct TitlePackage : WinRtObject<IPackage> {
     TitlePackage() : WinRtObject(L"Windows.ApplicationModel.Package") {}
-    HRESULT STDMETHODCALLTYPE get_Id(IPackageId**) override { return WINRT_NOT_IMPLEMENTED(); }
+    HRESULT STDMETHODCALLTYPE get_Id(IPackageId** value) override {
+        g_package_id.AddRef();
+        *value = &g_package_id;
+        return S_OK;
+    }
     HRESULT STDMETHODCALLTYPE get_InstalledLocation(ABI::Windows::Storage::IStorageFolder**) override {
         return WINRT_NOT_IMPLEMENTED();
     }
@@ -203,6 +273,36 @@ static IInspectable* live_configuration_statics(REFIID iid) {
     return iid == __uuidof(LiveConfigurationInterface) ? &g_live_configuration : nullptr;
 }
 
+// Windows.Xbox.ApplicationModel.Store.Product: nothing is ever bought.
+MIDL_INTERFACE("76efb705-bdd4-4f6a-8d89-a9511d40afe7")
+ProductStaticsInterface : public IInspectable {
+    UNKNOWN_SLOT(6);
+    UNKNOWN_SLOT(7);
+    UNKNOWN_SLOT(8);
+    UNKNOWN_SLOT(9);
+    UNKNOWN_SLOT(10);
+    UNKNOWN_SLOT(11);
+    UNKNOWN_SLOT(12);
+    WINRT_EVENT_SLOTS(ProductPurchased);
+};
+
+struct ProductStatics : WinRtObject<ProductStaticsInterface> {
+    ProductStatics() : WinRtObject(L"Windows.Xbox.ApplicationModel.Store.Product") {}
+    UNKNOWN(6)
+    UNKNOWN(7)
+    UNKNOWN(8)
+    UNKNOWN(9)
+    UNKNOWN(10)
+    UNKNOWN(11)
+    UNKNOWN(12)
+    WINRT_EVENT(ProductPurchased)
+};
+
+static IInspectable* product_statics(REFIID iid) {
+    static ProductStatics s_statics;
+    return iid == __uuidof(ProductStaticsInterface) ? &s_statics : nullptr;
+}
+
 static PackageStatics g_package_statics;
 static TransferWatcherStatics g_watcher_statics;
 static TransferManagerStatics g_manager_statics;
@@ -226,5 +326,6 @@ const WinRtClass g_package_classes[] = {
     {L"Windows.Xbox.Management.Deployment.DownloadableContentPackageManager", nullptr,
      content_manager_activate},
     {L"Windows.Xbox.Services.XboxLiveConfiguration", live_configuration_statics, nullptr},
+    {L"Windows.Xbox.ApplicationModel.Store.Product", product_statics, nullptr},
 };
 const u32 g_package_class_count = ARRAY_COUNT(g_package_classes);

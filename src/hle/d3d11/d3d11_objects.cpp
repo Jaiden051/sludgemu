@@ -64,25 +64,47 @@ static void WINAPI child_get_device(D3d11DeviceChild* self, D3d11Device** out) {
     *out = self->device;
 }
 
+static u32 g_version;
+
+void d3d11_set_version(u32 version) {
+    g_version = version;
+}
+
+u32 d3d11_version() {
+    return g_version;
+}
+
+u32 d3d11_table_place(const char* const* entry_names, u32 count, u32 index) {
+    u16 order[D3D11_TABLE_MAX_ENTRIES];
+    u32 place = 0;
+    while (d3d11_table_layout(entry_names, count, g_version, order) > place && order[place] != index)
+        place++;
+    return place;
+}
+
 void* const* d3d11_build_table(const char* interface_name, const char* const* entry_names, u32 count,
                                const ConsoleEntry* impl, u32 impl_count) {
+    u16 order[D3D11_TABLE_MAX_ENTRIES];
+    u32 used = d3d11_table_layout(entry_names, count, g_version, order);
+    void* entries[D3D11_TABLE_MAX_ENTRIES] = {};
     void** table = (void**)calloc(count, sizeof(void*));
     if (!table)
         FATAL("out of memory building the %s function table", interface_name);
-    table[0] = (void*)&object_query_interface;
-    table[1] = (void*)&object_add_ref;
-    table[2] = (void*)&object_release;
+    entries[0] = (void*)&object_query_interface;
+    entries[1] = (void*)&object_add_ref;
+    entries[2] = (void*)&object_release;
     if (strcmp(entry_names[3], "GetDevice") == 0)
-        table[3] = (void*)&child_get_device;
+        entries[3] = (void*)&child_get_device;
     for (u32 i = 0; i < impl_count; i++) {
         SLUDGE_ASSERT(impl[i].index < count);
-        table[impl[i].index] = impl[i].fn;
+        entries[impl[i].index] = impl[i].fn;
     }
-    for (u32 i = 0; i < count; i++) {
+    for (u32 i = 0; i < used; i++) {
+        table[i] = entries[order[i]];
         if (table[i])
             continue;
         char name[128];
-        snprintf(name, sizeof(name), "%s::%s", interface_name, entry_names[i]);
+        snprintf(name, sizeof(name), "%s::%s", interface_name, entry_names[order[i]]);
         table[i] = stub_create_ex("d3d11_x.dll", name, 0, (u64)(u32)E_NOTIMPL);
     }
     return table;

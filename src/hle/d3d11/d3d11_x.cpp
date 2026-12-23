@@ -34,6 +34,8 @@ static const D3d11Class k_device_class = {"ID3D11Device", k_device_iids, ARRAY_C
 static HRESULT WINAPI device_query_interface(D3d11Device* self, REFIID iid, void** out) {
     if (iid == __uuidof(IDXGIDevice) || iid == __uuidof(IDXGIDevice1) || iid == __uuidof(IDXGIDevice2))
         return d3d11_query(g_d3d11_dxgi_device, iid, out);
+    if (SUCCEEDED(d3d11_query_private(nullptr, iid, out)))
+        return S_OK;
     return d3d11_query(self, iid, out);
 }
 
@@ -59,6 +61,17 @@ static void WINAPI device_get_immediate_context(D3d11Device*, D3d11Context** out
     d3d11_add_ref(g_d3d11_context);
     *out = g_d3d11_context;
 }
+
+// The GPU's clock and the processor's at one time.
+static void WINAPI device_get_timestamps(D3d11Device*, u64* gpu, u64* cpu) {
+    u64 counter;
+    *gpu = 0;
+    g_d3d11_context->queue->desktop->GetClockCalibration(gpu, &counter);
+    *cpu = __rdtsc();
+}
+
+// The desktop resets a GPU that hangs by itself.
+static void WINAPI device_set_hang_callbacks(D3d11Device*, void*, void*, void*) {}
 
 static const ConsoleEntry k_device_impl[] = {
     CONSOLE_ENTRY(0, device_query_interface),
@@ -95,24 +108,27 @@ static const ConsoleEntry k_device_impl[] = {
     CONSOLE_ENTRY(59, d3d11_create_dma_context),
     CONSOLE_ENTRY(60, device_is_fence_pending),
     CONSOLE_ENTRY(62, d3d11_create_placement_buffer),
+    CONSOLE_ENTRY(63, d3d11_create_placement_texture_1d),
     CONSOLE_ENTRY(64, d3d11_create_placement_texture_2d),
     CONSOLE_ENTRY(65, d3d11_create_placement_texture_3d),
+    CONSOLE_ENTRY(66, device_get_timestamps),
     CONSOLE_ENTRY(67, d3d11_create_sampler_state_x),
     CONSOLE_ENTRY(68, d3d11_create_deferred_context),
     CONSOLE_ENTRY(69, d3d11_garbage_collect),
     CONSOLE_ENTRY(70, d3d11_create_depth_stencil_state_x),
+    CONSOLE_ENTRY(71, d3d11_create_placement_renderable_texture_2d),
     CONSOLE_ENTRY(74, d3d11_compose_view), // shader resource
     CONSOLE_ENTRY(75, d3d11_compose_view), // unordered access
+    CONSOLE_ENTRY(76, d3d11_compose_view), // constant buffer
+    CONSOLE_ENTRY(82, device_set_hang_callbacks),
 };
 
-static HRESULT WINAPI D3D11XCreateDeviceX(const D3d11CreateDeviceParams* params, D3d11Device** device,
-                                          D3d11Context** context) {
-    if (!params)
-        return E_INVALIDARG;
-    LOG_I("d3d11", "D3D11XCreateDeviceX(version 0x%x, flags 0x%x)", params->version, params->flags);
+static HRESULT create_device(u32 version, u32 flags, D3d11Device** device, D3d11Context** context) {
+    LOG_I("d3d11", "device for version 0x%x, flags 0x%x", version, flags);
     if (!g_d3d11_device) {
+        d3d11_set_version(version);
         ConsoleDeviceParams p = {};
-        p.version = params->version;
+        p.version = version;
         ConsoleDevice* d3d12;
         HRESULT hr = console_create_device(nullptr, &p, __uuidof(ID3D12Device), (void**)&d3d12);
         if (FAILED(hr))
@@ -121,7 +137,7 @@ static HRESULT WINAPI D3D11XCreateDeviceX(const D3d11CreateDeviceParams* params,
             d3d11_build_table("ID3D11Device", k_d3d11_device_entries, ARRAY_COUNT(k_d3d11_device_entries),
                               k_device_impl, ARRAY_COUNT(k_device_impl));
         g_d3d11_device = (D3d11Device*)d3d11_alloc(sizeof(D3d11Device), &k_device_class, table);
-        g_d3d11_device->creation_flags = params->flags;
+        g_d3d11_device->creation_flags = flags;
         g_d3d11_device->d3d12 = d3d12;
         d3d11_resource_init();
         d3d11_state_init();
@@ -140,6 +156,20 @@ static HRESULT WINAPI D3D11XCreateDeviceX(const D3d11CreateDeviceParams* params,
         *context = g_d3d11_context;
     }
     return S_OK;
+}
+
+static HRESULT WINAPI D3D11XCreateDeviceX(const D3d11CreateDeviceParams* params, D3d11Device** device,
+                                          D3d11Context** context) {
+    return params ? create_device(params->version, params->flags, device, context) : E_INVALIDARG;
+}
+
+static HRESULT WINAPI create_device_desktop(void*, D3D_DRIVER_TYPE, HMODULE, UINT flags,
+                                            const D3D_FEATURE_LEVEL*, UINT, UINT version,
+                                            D3d11Device** device, D3D_FEATURE_LEVEL* level,
+                                            D3d11Context** context) {
+    if (level)
+        *level = D3D_FEATURE_LEVEL_11_0;
+    return create_device(version, flags, device, context);
 }
 
 #define MAP_ESRAM_64K_PAGES 0x1
@@ -164,10 +194,12 @@ static HRESULT WINAPI D3DMapEsramMemory(UINT flags, void* address, UINT page_cou
 }
 
 static const HleExport k_exports[] = {
+    HLE_EXPORT_AS(create_device_desktop, "D3D11CreateDevice"),
     HLE_EXPORT(D3D11XCreateDeviceX),
     HLE_EXPORT(D3DMapEsramMemory),
     HLE_EXPORT(DXGIXPresentArray),
     HLE_EXPORT(DXGIXGetFrameStatistics),
+    HLE_EXPORT(DXGIXSetVLineNotification),
 };
 
 extern const HleModule g_hle_module_d3d11_x = {"d3d11_x.dll", k_exports, ARRAY_COUNT(k_exports)};

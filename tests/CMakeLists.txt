@@ -108,6 +108,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/gpu/depth_plane_pass.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/command_args.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/command_fixups.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/d3d11/d3d11_tables.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/d3d12_tables.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/console_object.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/root_deserializer.cpp
@@ -125,6 +126,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/package.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/launcher_profile.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xapu.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/audio/shape.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xdsp.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xma.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xma_decoder.cpp

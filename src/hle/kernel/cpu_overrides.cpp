@@ -520,7 +520,22 @@ static DWORD WINAPI hk_WaitForMultipleObjects(DWORD count, const HANDLE* handles
     return rc;
 }
 
+#define CONSOLE_PROCESS_DISABLE_ANTI_STARVATION 60 // Windows has other information under this number
+
+// shortcut: Windows can't be told to leave a starved thread alone (about 60 ms of every 5 s are its), so a
+// title that keeps ready threads off a processor by priority alone must cope with that; suspend those
+// threads instead if one doesn't.
+static LONG NTAPI hk_NtSetInformationProcess(HANDLE process, ULONG info_class, void* info, ULONG size) {
+    if (info_class == CONSOLE_PROCESS_DISABLE_ANTI_STARVATION)
+        return 0;
+    using SetFn = LONG(NTAPI*)(HANDLE, ULONG, void*, ULONG);
+    static const SetFn s_set =
+        (SetFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetInformationProcess");
+    return s_set(process, info_class, info, size);
+}
+
 const HleExport g_cpu_overrides[] = {
+    HLE_EXPORT_AS(hk_NtSetInformationProcess, "NtSetInformationProcess"),
     HLE_EXPORT_AS(hk_GetLogicalProcessorInformation, "GetLogicalProcessorInformation"),
     HLE_EXPORT_AS(hk_SetThreadGroupAffinity, "SetThreadGroupAffinity"),
     HLE_EXPORT_AS(hk_GetThreadGroupAffinity, "GetThreadGroupAffinity"),

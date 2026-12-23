@@ -3,10 +3,12 @@
 // our loader to find HLE modules and mapped title DLLs.
 
 #include <windows.h>
+#include <shellapi.h>
 #include <stdio.h>
 
 #include "common/log.h"
 #include "common/str.h"
+#include "core/title.h"
 #include "hle/hle.h"
 #include "hle/kernel/overrides.h"
 #include "hle/winrt/winrt.h"
@@ -230,7 +232,58 @@ static void* WINAPI hk_RtlPcToFileHeader(void* pc, void** base) {
     return g_real_rtl_pc_to_file_header(pc, base);
 }
 
+// Starts a program of the title's package in a process of its own, which runs it like this one the title
+// (title_process in main.cpp). It ends with this one.
+static BOOL WINAPI hk_CreateProcessW(const wchar_t* application, wchar_t* command_line,
+                                     SECURITY_ATTRIBUTES* process_security,
+                                     SECURITY_ATTRIBUTES* thread_security, BOOL inherit, DWORD flags,
+                                     void* environment, const wchar_t* directory, STARTUPINFOW*,
+                                     PROCESS_INFORMATION* out) {
+    int argc = 0;
+    wchar_t** argv = CommandLineToArgvW(command_line ? command_line : application, &argc);
+    if (!argv)
+        return FALSE;
+    const wchar_t* name = application ? application : argv[0];
+    wchar_t path[MAX_PATH], self[MAX_PATH], package[MAX_PATH];
+    path_dir_w(package, ARRAY_COUNT(package), g_title.exe_path);
+    bool found = SearchPathW(package, name, L".exe", ARRAY_COUNT(path), path, nullptr) != 0;
+    LocalFree(argv);
+    if (!found || _wcsicmp(path, g_title.exe_path) == 0) {
+        LOG_W("kernel", "CreateProcessW: a title starts %s", found ? "itself again" : "a program it lacks");
+        SetLastError(found ? ERROR_NOT_SUPPORTED : ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+
+    static HANDLE s_job = [] {
+        HANDLE job = CreateJobObjectW(nullptr, nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+        return job;
+    }();
+    GetModuleFileNameW(nullptr, self, ARRAY_COUNT(self));
+    wchar_t command[3 * MAX_PATH];
+    _snwprintf(command, ARRAY_COUNT(command), L"\"%s\" --title-process \"%s\"", self, path);
+    STARTUPINFOW si = {sizeof(si)};
+    if (!CreateProcessW(self, command, process_security, thread_security, inherit, flags | CREATE_SUSPENDED,
+                        environment, directory, &si, out))
+        return FALSE;
+    if (!AssignProcessToJobObject(s_job, out->hProcess)) {
+        DWORD error = GetLastError();
+        TerminateProcess(out->hProcess, 1);
+        CloseHandle(out->hThread);
+        CloseHandle(out->hProcess);
+        SetLastError(error);
+        return FALSE;
+    }
+    if (!(flags & CREATE_SUSPENDED))
+        ResumeThread(out->hThread);
+    LOG_I("kernel", "started a program of the package (process %lu)", out->dwProcessId);
+    return TRUE;
+}
+
 const HleExport g_module_overrides[] = {
+    HLE_EXPORT_AS(hk_CreateProcessW, "CreateProcessW"),
     HLE_EXPORT_AS(hk_LoadLibraryExW, "LoadLibraryExW"),
     HLE_EXPORT_AS(hk_LoadLibraryExA, "LoadLibraryExA"),
     HLE_EXPORT_AS(hk_LoadLibraryW, "LoadLibraryW"),

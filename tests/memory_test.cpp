@@ -3235,6 +3235,36 @@ static void test_nonmonotonic_frame_watch() {
     mem_remove_write_listener(on_write);
 }
 
+// The same frames at two addresses a page (4 KiB) apart in alignment: both see the same bytes, and a write
+// through the shifted one ends a watch armed at the other.
+static void test_shifted_view() {
+    mem_add_write_listener(on_write);
+    u64 frames[4];
+    CHECK(mem_physical_alloc(4, frames));
+    u8* a = (u8*)mem_reserve_placeholder(4 * PAGE, {}, MEM_RANGE_CPU_ACCESS, PAGE_READWRITE, 0);
+    u8* v = (u8*)VirtualAlloc(nullptr, 4 * PAGE, MEM_RESERVE, PAGE_NOACCESS); // an address that is free
+    CHECK(a && v && VirtualFree(v, 0, MEM_RELEASE));
+    u64 split[4] = {frames[0], frames[1], frames[3], frames[2]}; // several views
+    CHECK(mem_map_physical(a, 4, split));
+    CHECK(mem_map_shifted(v, a + 0x1000, 4 * PAGE - 0x1000));
+    for (u64 at = 0x1000; at < 4 * PAGE; at += 0x1000)
+        *(volatile u64*)(a + at) = at;
+    bool same = true;
+    for (u64 at = 0x1000; at < 4 * PAGE; at += 0x1000)
+        same &= *(volatile u64*)(v + at - 0x1000) == at;
+    CHECK(same);
+    g_write_reports = 0;
+    mem_watch_writes(a + PAGE, 2 * PAGE);
+    CHECK(page_readonly(a + PAGE) && page_readonly(v + PAGE - 0x1000) &&
+          page_readonly(v + 3 * PAGE - 0x2000));
+    CHECK(page_writable(v + PAGE - 0x2000) && page_writable(v + 3 * PAGE - 0x1000));
+    ((volatile u8*)v)[2 * PAGE] = 7;
+    CHECK(g_write_reports == 1 && a[2 * PAGE + 0x1000] == 7);
+    CHECK(page_writable(a + PAGE) && page_writable(v + PAGE - 0x1000) &&
+          page_writable(v + 3 * PAGE - 0x2000));
+    mem_remove_write_listener(on_write);
+}
+
 static void test_backing_host_ptr() {
     MemAddressLimits limits = {};
 
@@ -4913,6 +4943,7 @@ int main(int argc, char** argv) {
     test_tile_pool_compaction();
     test_tile_find_run();
     test_nonmonotonic_frame_watch();
+    test_shifted_view();
     test_backing_host_ptr();
     test_frame_aliases_many();
     test_watch_hash_and_va_index();

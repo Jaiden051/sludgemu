@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "core/console_profile.h"
 #include "core/memory.h"
 #include "hle/d3d12/barriers.h"
 #include "hle/xmem/xmem.h"
@@ -423,6 +424,17 @@ static void WINAPI context_clear_render_target_view(D3d11Context* self, D3d11Vie
     d3d11_draw_state_unbound(self);
 }
 
+static void WINAPI context_clear_render_target_view_x(D3d11Context* self, D3d11View* view, UINT,
+                                                      const FLOAT color[4]) {
+    static const FLOAT k_black[4] = {};
+    context_clear_render_target_view(self, view, color ? color : k_black);
+}
+
+// The desktop keeps to itself what is compressed: for titles nothing is.
+static UINT WINAPI context_get_resource_compression(D3d11Context*, D3d11Resource*) {
+    return 0;
+}
+
 static void WINAPI context_clear_depth_stencil_view(D3d11Context* self, D3d11View* view, UINT flags,
                                                     FLOAT depth, UINT8 stencil) {
     if (!view)
@@ -458,6 +470,56 @@ static void WINAPI context_insert_wait_on_fence(D3d11Context* self, UINT, UINT64
 static void WINAPI context_write_value_bottom_of_pipe(D3d11Context* self, void* destination, UINT value) {
     list_write_32bit_bottom_of_pipe_x(self->list, (u64)destination, value, 0, 0);
     d3d11_draw_state_unbound(self);
+}
+
+static void WINAPI context_write_value_end_of_pipe_64(D3d11Context* self, void* destination, UINT64 value,
+                                                      UINT) {
+    list_write_64bit_bottom_of_pipe_x(self->list, (u64)destination, value, 0, 0);
+    d3d11_draw_state_unbound(self);
+}
+
+// Every depth unit of the hardware keeps an occlusion count of its own, all of which titles add up.
+#define OCCLUSION_COUNT_VALID   0x8000000000000000ull
+#define QUERY_USE_LAST_SETTINGS 0x100
+
+// shortcut: whatever was drawn counts as visible (each write is higher than any before it), so titles draw
+// what they could have skipped; to do with desktop queries once a title needs the counts themselves.
+static void WINAPI context_write_query(D3d11Context* self, UINT type, UINT, UINT flags, D3d11Resource* buffer,
+                                       UINT offset, UINT stride) {
+    static volatile LONG64 s_count;
+    if (type != D3D11_QUERY_OCCLUSION || !buffer) {
+        LOG_W_ONCE("d3d11", "queries of type %u aren't written", type);
+        return;
+    }
+    if (flags & QUERY_USE_LAST_SETTINGS)
+        LOG_W_ONCE("d3d11", "queries written with the settings of the last one aren't supported");
+    u64 value = (u64)InterlockedIncrement64(&s_count) << 12 | OCCLUSION_COUNT_VALID;
+    u64 address = d3d11_buffer_address(self, buffer) + offset;
+    u32 units = console_profile().model == CONSOLE_ONE_X ? 8 : 4;
+    for (u32 i = 0; i < units; i++)
+        if (!(flags & 0xFF) || flags & 1u << i)
+            list_write_64bit_bottom_of_pipe_x(self->list, address + (u64)i * stride, value, 0, 0);
+    d3d11_draw_state_unbound(self);
+}
+static void WINAPI context_reset_query(D3d11Context*, UINT, UINT, UINT) {}
+static void WINAPI context_configure_query(D3d11Context*, UINT, const void*, UINT) {}
+static void WINAPI context_set_predication_from_query(D3d11Context*, UINT, D3d11Resource*, UINT, UINT) {}
+
+// shortcut: waits for this context's own earlier work, which writes the values titles wait for. To do for
+// those the CPU or a DMA engine writes once a title waits for one.
+static void WINAPI context_insert_wait_on_memory(D3d11Context* self, const void*, UINT, D3D11_COMPARISON_FUNC,
+                                                 UINT, UINT) {
+    d3d11_full_barrier(self);
+}
+
+// Presents are done with a back buffer before later work of the same queue writes it.
+static void WINAPI context_insert_wait_on_present(D3d11Context*, UINT, D3d11Resource*) {}
+
+// How the console's shader engines share the work.
+static void WINAPI context_set_draw_balancing(D3d11Context*, UINT, UINT) {}
+
+static HRESULT WINAPI context_query_interface(D3d11Context* self, REFIID iid, void** out) {
+    return SUCCEEDED(d3d11_query_private(self, iid, out)) ? S_OK : d3d11_query(self, iid, out);
 }
 
 static void WINAPI context_write_timestamp_to_memory(D3d11Context* self, void* destination) {
@@ -515,6 +577,7 @@ static BOOL WINAPI context_pix_get_status(D3d11Context*) {
 }
 
 static const ConsoleEntry k_context_impl[] = {
+    CONSOLE_ENTRY(0, context_query_interface),
     CONSOLE_ENTRY(15, d3d11_map),
     CONSOLE_ENTRY(16, d3d11_unmap),
     CONSOLE_ENTRY(50, context_clear_render_target_view),
@@ -534,6 +597,16 @@ static const ConsoleEntry k_context_impl[] = {
     CONSOLE_ENTRY(155, context_insert_wait_on_fence),
     CONSOLE_ENTRY(214, context_write_value_bottom_of_pipe),
     CONSOLE_ENTRY(215, context_copy_memory_to_memory),
+    CONSOLE_ENTRY(224, context_insert_wait_on_present),
+    CONSOLE_ENTRY(225, context_clear_render_target_view_x),
+    CONSOLE_ENTRY(226, context_get_resource_compression),
+    CONSOLE_ENTRY(251, context_insert_wait_on_memory),
+    CONSOLE_ENTRY(256, context_write_query),
+    CONSOLE_ENTRY(257, context_reset_query),
+    CONSOLE_ENTRY(258, context_configure_query),
+    CONSOLE_ENTRY(264, context_set_predication_from_query),
+    CONSOLE_ENTRY(266, context_write_value_end_of_pipe_64),
+    CONSOLE_ENTRY(272, context_set_draw_balancing),
     CONSOLE_ENTRY(216, context_fill_memory_with_value),
     CONSOLE_ENTRY(252, context_write_timestamp_to_memory),
 };
@@ -594,11 +667,17 @@ static bool take_index(unsigned long* index) {
     return true;
 }
 
-#define CREATE_DRAW_BUNDLES 0x20000
+#define CREATE_DRAW_BUNDLES             0x20000
+#define CREATE_FAST_SEMANTICS           0x80000
+#define CREATE_IMMEDIATE_FAST_SEMANTICS 0x02000000 // of the device
 
 // Entries that record other work than draws, by number: none of it goes into draw bundles.
 static const u8 k_not_in_bundles[] = {27, 28,  46,  47,  48,  49,  50,  51,  52,  53,  54,  57,
                                       58, 111, 151, 152, 153, 154, 155, 197, 214, 215, 216, 252};
+
+static u32 context_place(u32 entry) {
+    return d3d11_table_place(k_d3d11_context_entries, ARRAY_COUNT(k_d3d11_context_entries), entry);
+}
 
 static u64 WINAPI context_not_in_bundles() {
     LOG_W_ONCE("d3d11", "work other than draws in a draw bundle isn't supported");
@@ -614,10 +693,11 @@ HRESULT WINAPI d3d11_create_deferred_context(D3d11Device*, UINT flags, D3d11Cont
     *out = new_context(true, &k_context_class, g_context_table);
     (*out)->index = index;
     (*out)->bundles = flags & CREATE_DRAW_BUNDLES;
+    (*out)->fast_semantics = flags & CREATE_FAST_SEMANTICS;
     start_batch(*out);
     if ((*out)->bundles) {
         for (u8 entry : k_not_in_bundles)
-            (*out)->functions[entry] = (void*)context_not_in_bundles;
+            (*out)->functions[context_place(entry)] = (void*)context_not_in_bundles;
         (*out)->batch->bundle = d3d11_bundle_start(*out, false);
     }
     return S_OK;
@@ -627,7 +707,8 @@ HRESULT WINAPI d3d11_create_deferred_context(D3d11Device*, UINT flags, D3d11Cont
 static HRESULT make_submitting(D3d11Context* c, D3d11Device* device) {
     D3D12_COMMAND_QUEUE_DESC queue = {};
     queue.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    c->submitted = (u64)c->index << D3D11_SUBMISSION_INDEX_SHIFT;
+    // From 1: titles take a fence of 0 for one that couldn't be inserted.
+    c->submitted = (u64)c->index << D3D11_SUBMISSION_INDEX_SHIFT | 1;
     HRESULT hr =
         console_create_command_queue(device->d3d12, &queue, __uuidof(ID3D12CommandQueue), (void**)&c->queue);
     if (SUCCEEDED(hr))
@@ -664,8 +745,8 @@ HRESULT d3d11_context_init(D3d11Device* device) {
     g_command_list_table = d3d11_build_table("ID3D11CommandList", k_d3d11_shader_entries,
                                              ARRAY_COUNT(k_d3d11_shader_entries), nullptr, 0);
     const ConsoleEntry dma[] = {
-        {9, g_context_table[47]},  // CopyResource
-        {10, g_context_table[46]}, // CopySubresourceRegion
+        {9, g_context_table[context_place(47)]},  // CopyResource
+        {10, g_context_table[context_place(46)]}, // CopySubresourceRegion
         CONSOLE_ENTRY(16, context_insert_fence),
         CONSOLE_ENTRY(17, context_insert_wait_on_fence),
         CONSOLE_ENTRY(18, context_flush),
@@ -677,6 +758,7 @@ HRESULT d3d11_context_init(D3d11Device* device) {
     g_dma_context_table = d3d11_build_table("ID3D11DmaEngineContextX", k_d3d11_dma_context_entries,
                                             ARRAY_COUNT(k_d3d11_dma_context_entries), dma, ARRAY_COUNT(dma));
     D3d11Context* c = new_context(false, &k_context_class, g_context_table);
+    c->fast_semantics = device->creation_flags & CREATE_IMMEDIATE_FAST_SEMANTICS;
     HRESULT hr = make_submitting(c, device);
     if (SUCCEEDED(hr))
         g_d3d11_context = c;

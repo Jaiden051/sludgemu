@@ -13,6 +13,9 @@ extern const u32 g_window_override_count;
 extern const HleExport g_memory_overrides[];
 extern const u32 g_memory_override_count;
 
+// Sets aside the address space NtEnable32BitProcess gives the title, before anything else is put there.
+bool reserve_32bit_space();
+
 extern const HleExport g_file_overrides[];
 extern const u32 g_file_override_count;
 
@@ -21,6 +24,8 @@ extern const u32 g_copy_override_count;
 
 extern const HleExport g_registry_overrides[];
 extern const u32 g_registry_override_count;
+extern const HleExport g_media_overrides[];
+extern const u32 g_media_override_count;
 
 extern const HleExport g_audio_overrides[];
 extern const u32 g_audio_override_count;

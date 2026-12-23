@@ -7,14 +7,14 @@
 //
 // The APU heap and the context arrays are real. The ACP keeps time (frame messages every 256
 // samples at 48 kHz), completes commands and drives the XMA decoder (xma.cpp), which decodes into
-// the titles' output rings as they drain them. SHAPE flowgraphs complete without processing; titles
-// seen so far use the hardware only for XMA and mix on the CPU.
+// the titles' output rings as they drain them, and SHAPE's flowgraphs (shape.cpp).
 
 #include <windows.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "common/log.h"
+#include "core/title.h"
 #include "hle/audio/apu.h"
 #include "hle/hle.h"
 
@@ -201,6 +201,7 @@ static_assert(sizeof(ShapeContexts) == 96, "SHAPE context request layout");
 #define ACP_E_ALREADY_ALLOCATED (FACILITY_ACP | 0x001)
 #define ACP_E_NOT_ALLOCATED     (FACILITY_ACP | 0x002)
 #define ACP_E_NOT_CONNECTED     (FACILITY_ACP | 0x00a)
+#define ACP_E_NOT_SUPPORTED     (FACILITY_ACP | 0x00e)
 #define ACP_E_STILL_CONNECTED   (FACILITY_ACP | 0x010)
 
 static void* g_context_arrays[SHAPE_KINDS];
@@ -236,6 +237,8 @@ static HRESULT WINAPI AcpHalAllocateShapeContexts(ShapeContexts* request) {
         g_context_arrays[k] = request->arrays[k];
     }
     xma_set_contexts(request->arrays[SHAPE_XMA], request->count[SHAPE_XMA]);
+    shape_set_contexts(request->arrays[SHAPE_SRC], request->count[SHAPE_SRC], request->arrays[SHAPE_DMA],
+                       request->count[SHAPE_DMA], request->count[SHAPE_XMA]);
     LOG_I("apu", "SHAPE contexts: %u SRC, %u EQ/comp, %u filter/volume, %u DMA, %u XMA, %u PCM",
           request->count[0], request->count[1], request->count[2], request->count[3], request->count[4],
           request->count[5]);
@@ -246,6 +249,7 @@ static HRESULT WINAPI AcpHalReleaseShapeContexts() {
     if (g_connections)
         return ACP_E_STILL_CONNECTED;
     xma_set_contexts(nullptr, 0);
+    shape_set_contexts(nullptr, 0, nullptr, 0, 0);
     bool any = false;
     for (u32 k = 0; k < SHAPE_KINDS; k++) {
         if (g_context_arrays[k]) {
@@ -298,6 +302,8 @@ static HRESULT WINAPI ApuCreateHeap(u32 cached_size, u32 noncached_size) {
 #define ACP_COMMAND_DISABLE_XMA_CONTEXT                    7
 #define ACP_COMMAND_DISABLE_XMA_CONTEXTS                   8
 #define ACP_COMMAND_UPDATE_XMA_CONTEXT                     14
+#define ACP_COMMAND_INCREMENT_DMA_WRITE_POINTER            15
+#define ACP_COMMAND_INCREMENT_DMA_READ_POINTER             16
 #define ACP_COMMAND_INCREMENT_XMA_WRITE_BUFFER_OFFSET_READ 18
 #define ACP_COMMAND_UPDATE_XMA_READ_BUFFER                 19
 #define ACP_COMMAND_UPDATE_ALL_CONTEXTS                    20
@@ -337,10 +343,12 @@ struct AcpLoadFlowgraph {
 };
 #pragma pack(pop)
 static_assert(sizeof(AcpMessage) == 28, "ACP message layout");
+#define ACP_MESSAGE_HEAD offsetof(AcpMessage, usec) // the first Xbox One system's messages have no time
 
 struct Acp;
 
-// The console interface has no IUnknown: six methods taking the instance first.
+// The console interface has no IUnknown: methods taking the instance first. The last five are only in the
+// first Xbox One system's, and only the last of them does anything there.
 struct AcpVtable {
     HRESULT(STDMETHODCALLTYPE* connect)(Acp* self, u32 command_count, u32 message_count);
     HRESULT(STDMETHODCALLTYPE* disconnect)(Acp* self);
@@ -349,6 +357,8 @@ struct AcpVtable {
     bool(STDMETHODCALLTYPE* pop_message)(Acp* self, AcpMessage* message);
     u32(STDMETHODCALLTYPE* get_message_count)(Acp* self);
     void(STDMETHODCALLTYPE* release)(Acp* self);
+    HRESULT(STDMETHODCALLTYPE* unsupported[4])();
+    HRESULT(STDMETHODCALLTYPE* get_xma_register_base)(Acp* self, const u32** registers);
 };
 
 struct Acp {
@@ -363,6 +373,7 @@ struct Acp {
     u32 dropped;
     u32 frame;            // current audio frame
     ApuAddress flowgraph; // loaded flowgraph, 0 if none
+    u32 flowgraph_commands;
     bool flowgraph_persist;
     bool flowgraph_running;
     HANDLE thread;
@@ -491,18 +502,22 @@ static void post_message(Acp* self, u32 type, const void* data, u32 size) {
     self->message_count++;
 }
 
-// One audio frame: the frame message, the flowgraph's run (completed instantly, as SHAPE doesn't
-// process audio), then XMA decoding, which fills the output rings titles drained since the last
-// frame.
+// Processes the loaded flowgraph once. Instance lock held.
+static void run_flowgraph(Acp* self) {
+    shape_run_flowgraph(self->flowgraph, self->flowgraph_commands);
+    post_message(self, ACP_MESSAGE_FLOWGRAPH_COMPLETED, &self->flowgraph, sizeof(self->flowgraph));
+    if (!self->flowgraph_persist)
+        self->flowgraph = 0;
+}
+
+// One audio frame: the frame message, the flowgraph's run if one persists, then XMA decoding, which fills the
+// output rings titles drained since the last frame.
 static void run_frame(Acp* self) {
     AcquireSRWLockExclusive(&self->lock);
     self->frame++;
     post_message(self, ACP_MESSAGE_AUDIO_FRAME_START, &self->frame, sizeof(self->frame));
-    if (self->flowgraph && self->flowgraph_running) {
-        post_message(self, ACP_MESSAGE_FLOWGRAPH_COMPLETED, &self->flowgraph, sizeof(self->flowgraph));
-        if (!self->flowgraph_persist)
-            self->flowgraph = 0;
-    }
+    if (self->flowgraph && self->flowgraph_running)
+        run_flowgraph(self);
     ReleaseSRWLockExclusive(&self->lock);
     xma_run();
 }
@@ -617,17 +632,28 @@ static HRESULT STDMETHODCALLTYPE acp_submit_command(Acp* self, u32 type, u64 id,
             const AcpLoadFlowgraph* f = (const AcpLoadFlowgraph*)data;
             self->flowgraph = f->flowgraph;
             self->flowgraph_persist = f->persist != 0;
+            self->flowgraph_commands = f->command_count;
             self->flowgraph_running = !f->wait_for_start;
+            // Titles load several in a row, each to be processed once.
+            if (self->flowgraph && self->flowgraph_running && !self->flowgraph_persist)
+                run_flowgraph(self);
         }
         break;
     case ACP_COMMAND_START_FLOWGRAPH:
         self->flowgraph_running = true;
         break;
+    case ACP_COMMAND_INCREMENT_DMA_WRITE_POINTER:
+    case ACP_COMMAND_INCREMENT_DMA_READ_POINTER:
+        if (data) {
+            const u32* u = (const u32*)data; // context index, increment
+            shape_increment_dma(u[0], u[1], type == ACP_COMMAND_INCREMENT_DMA_READ_POINTER);
+        }
+        break;
     default:
         // XMA commands update the contexts; decoding follows on the next audio frame, as on the
-        // hardware. Other context updates only matter to SHAPE processing.
-        if (data)
-            run_xma_command(type, data);
+        // hardware.
+        if (data && !run_xma_command(type, data))
+            LOG_W_ONCE("apu", "audio processor command %u isn't supported", type);
         break;
     }
     if (id) {
@@ -650,7 +676,13 @@ static bool STDMETHODCALLTYPE acp_pop_message(Acp* self, AcpMessage* message) {
     AcquireSRWLockExclusive(&self->lock);
     bool any = self->message_count != 0;
     if (any) {
-        *message = self->messages[self->message_head];
+        const AcpMessage* m = &self->messages[self->message_head];
+        if (g_title.kernelx) {
+            memcpy(message, m, ACP_MESSAGE_HEAD);
+            memcpy((u8*)message + ACP_MESSAGE_HEAD, m->raw, sizeof(m->raw));
+        } else {
+            *message = *m;
+        }
         self->message_head = (self->message_head + 1) % self->message_capacity;
         self->message_count--;
     }
@@ -669,8 +701,27 @@ static void STDMETHODCALLTYPE acp_release(Acp* self) {
     free(self);
 }
 
-static const AcpVtable k_acp_vtable = {acp_connect,     acp_disconnect,        acp_submit_command,
-                                       acp_pop_message, acp_get_message_count, acp_release};
+static HRESULT STDMETHODCALLTYPE acp_unsupported() {
+    return ACP_E_NOT_SUPPORTED;
+}
+
+static HRESULT STDMETHODCALLTYPE acp_get_xma_register_base(Acp*, const u32** registers) {
+    if (!registers)
+        return E_INVALIDARG;
+    *registers = xma_registers();
+    return *registers ? S_OK : E_OUTOFMEMORY;
+}
+
+static const AcpVtable k_acp_vtable = {
+    acp_connect,
+    acp_disconnect,
+    acp_submit_command,
+    acp_pop_message,
+    acp_get_message_count,
+    acp_release,
+    {acp_unsupported, acp_unsupported, acp_unsupported, acp_unsupported},
+    acp_get_xma_register_base,
+};
 
 static HRESULT WINAPI AcpHalCreate(Acp** out) {
     if (!out)

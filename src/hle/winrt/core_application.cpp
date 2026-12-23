@@ -451,7 +451,28 @@ static IInspectable* window_statics(REFIID iid) {
     return iid == __uuidof(WindowStaticsInterface) ? &g_window_statics : nullptr;
 }
 
+// Windows.Xbox.Graphics.Display.DisplayConfiguration: the mode of the display.
+MIDL_INTERFACE("081b331e-db52-49ed-ba5f-2c656b14b232")
+DisplayStaticsInterface : public IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE TrySetHdrModeAsync(WinRtAsyncInterface * *operation) = 0;
+};
+struct DisplayStatics : WinRtObject<DisplayStaticsInterface> {
+    DisplayStatics() : WinRtObject(L"Windows.Xbox.Graphics.Display.DisplayConfiguration") {}
+    // The swap chains of these titles are presented in SDR only, as on a display without HDR.
+    HRESULT STDMETHODCALLTYPE TrySetHdrModeAsync(WinRtAsyncInterface** operation) override {
+        *operation =
+            new WinRtAsync(new WinRtValue<boolean>(L"Windows.Xbox.Graphics.Display.HdrModeResult", false));
+        return S_OK;
+    }
+};
+
+static IInspectable* display_statics(REFIID iid) {
+    static DisplayStatics s_statics;
+    return iid == __uuidof(DisplayStaticsInterface) ? &s_statics : nullptr;
+}
+
 const WinRtClass g_core_classes[] = {
+    {L"Windows.Xbox.Graphics.Display.DisplayConfiguration", display_statics, nullptr},
     {L"Windows.ApplicationModel.Core.CoreApplication", application_statics, nullptr},
     {L"Windows.UI.Core.CoreWindow", window_statics, nullptr},
 };

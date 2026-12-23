@@ -123,8 +123,9 @@ void WINAPI list_copy_resource(ConsoleCommandList* self, void* dst, void* src);
 void WINAPI list_resolve_subresource(ConsoleCommandList* self, void* dst, UINT dst_subresource, void* src,
                                      UINT src_subresource, DXGI_FORMAT format);
 // The desktop address of title memory at `address` for a view that states no size, such as root descriptors:
-// it reaches as far as the title's memory goes, up to a constant buffer's largest size (`constants`) or a few
-// MiB. 0 (logged) outside of GPU-visible memory.
+// it reaches as far as the title's memory goes, up to a constant buffer's largest size (`constants`) or
+// ROOT_VIEW_REACH. 0 (logged) outside of GPU-visible memory.
+#define ROOT_VIEW_REACH MiB(4)
 u64 list_root_view_address(ConsoleCommandList* self, u64 address, GpuAccess access, bool constants = false);
 
 extern const ConsoleEntry k_list_work_entries[];

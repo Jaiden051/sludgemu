@@ -4,7 +4,7 @@
 // pair of buffers of 2 KB packets; each packet starts with a 32-bit header (frames beginning in it,
 // bit offset of the first one, metadata, packets of other streams to skip to reach this stream's
 // next packet). Frames start with a 15-bit length in bits, run on across packet boundaries (past the
-// next packet's header), never across buffers, and decode to 512 samples: four subframes of 128.
+// next packet's header), also into the other buffer, and decode to 512 samples: four subframes of 128.
 // A length of all ones marks the end of the data.
 //
 // Output is 16-bit samples, interleaved for stereo, into a ring of 256-byte blocks that titles drain
@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "core/x86_length.h"
 #include "hle/audio/apu.h"
 #include "hle/audio/xma_decoder.h"
 
@@ -85,6 +86,13 @@ struct Stream {
     u8 skip;                        // subframes to drop from the next frame
     u8 restart;                     // the next frame starts a new stream
     u8 warned;
+    u8 cut[XMA_FRAME_MAX_BYTES + XMA_FRAME_PADDING]; // start of a frame that goes on in the next buffer
+    u32 cut_bytes;
+    u32 cut_bits; // from bit cut_shift of its first byte; 0 if there is none
+    u8 cut_shift;
+    u16 taken;    // samples xma_take took from the output ring's read block
+    bool stopped; // by its register, at this position of the context:
+    u32 stopped_at[2];
 };
 
 static struct {
@@ -93,6 +101,8 @@ static struct {
     u32 count;
     Stream* streams; // one per context
     u32 enabled[MAX_CONTEXTS / 32];
+    bool halted;          // by the control register
+    const u32* registers; // nullptr until a title asks for them
 } g_xma = {SRWLOCK_INIT};
 
 static u32* context(u32 index) {
@@ -110,6 +120,13 @@ static void set_bit(u32* set, u32 i, bool on) {
         set[i / 32] |= 1u << (i % 32);
     else
         set[i / 32] &= ~(1u << (i % 32));
+}
+
+static void restart(u32 index) {
+    g_xma.streams[index].restart = 1;
+    g_xma.streams[index].taken = 0;
+    g_xma.streams[index].cut_bits = 0;
+    g_xma.streams[index].stopped = false;
 }
 
 // Host pointer for `bytes` of APU memory at `address`, or nullptr if any of it is outside.
@@ -143,7 +160,7 @@ void xma_enable(u32 index, bool enable) {
     AcquireSRWLockExclusive(&g_xma.lock);
     if (context(index)) {
         if (enable && !bit(g_xma.enabled, index))
-            g_xma.streams[index].restart = 1;
+            restart(index);
         set_bit(g_xma.enabled, index, enable);
     }
     ReleaseSRWLockExclusive(&g_xma.lock);
@@ -158,7 +175,7 @@ void xma_update(u32 index, u32 mask, const void* source) {
             if (mask & (1u << b))
                 set(c, k_update_fields[b], get(src, k_update_fields[b]));
         if (mask & UPDATE_RESTART)
-            g_xma.streams[index].restart = 1;
+            restart(index);
     }
     ReleaseSRWLockExclusive(&g_xma.lock);
 }
@@ -195,6 +212,7 @@ void xma_update_read_buffer(u32 index, u32 buffer, u32 size, bool change_size, b
             set(c, buffer ? SIZE_READ1 : SIZE_READ0, size);
         if (change_address)
             set(c, buffer ? PTR_READ1 : PTR_READ0, address);
+        set(c, VALID_BUFFER, get(c, VALID_BUFFER) | 1u << (buffer & 1)); // it was refilled
     }
     ReleaseSRWLockExclusive(&g_xma.lock);
 }
@@ -268,10 +286,13 @@ static bool frame_starts(const InputBuffer& in, u32 pos) {
 }
 
 // The stream's next frame at or after `pos`, or in.bits if there is none. Packets end in padding when
-// the next frame starts a new block; the stream goes on in its next packet.
-static u32 find_frame(const InputBuffer& in, u32 pos) {
+// the next frame starts a new block; the stream goes on in its next packet. `tail`, if given, is set to
+// where the buffer ends in bits too few for a length: they are padding or the start of a frame.
+static u32 find_frame(const InputBuffer& in, u32 pos, u32* tail = nullptr) {
     for (u32 skip = 0; pos < in.bits && !frame_starts(in, pos) && skip < in.bits / PACKET_BITS; skip++) {
         u32 next = next_packet(in, pos);
+        if (tail && next >= in.bits && PACKET_BITS - pos % PACKET_BITS < 15)
+            *tail = pos;
         pos = next < in.bits ? first_frame(in, next) : in.bits;
     }
     return pos;
@@ -279,8 +300,8 @@ static u32 find_frame(const InputBuffer& in, u32 pos) {
 
 // Copies the frame at `pos` (`length` bits) into `out`, its pieces joined across packets, starting
 // at bit pos & 7 of the first byte. Pieces after the first start right after a packet header, so
-// they join byte-aligned. False if the frame runs past the buffer.
-static bool gather_frame(const InputBuffer& in, u32 pos, u32 length, u8* out) {
+// they join byte-aligned. Returns the bytes copied and, in `missing`, the bits past the end of the buffer.
+static u32 gather_bits(const InputBuffer& in, u32 pos, u32 length, u8* out, u32* missing) {
     u32 size = 0;
     while (length) {
         u32 piece = (pos / PACKET_BITS + 1) * PACKET_BITS - pos;
@@ -293,11 +314,41 @@ static bool gather_frame(const InputBuffer& in, u32 pos, u32 length, u8* out) {
         if (length) {
             pos = next_packet(in, pos);
             if (pos >= in.bits)
-                return false;
+                break;
         }
     }
+    *missing = length;
+    return size;
+}
+
+// The whole frame, padded for the decoder. False if it runs past the buffer.
+static bool gather_frame(const InputBuffer& in, u32 pos, u32 length, u8* out) {
+    u32 missing;
+    u32 size = gather_bits(in, pos, length, out, &missing);
     memset(out + size, 0, XMA_FRAME_PADDING);
-    return true;
+    return !missing;
+}
+
+// Keeps the start of the frame at `pos`, which goes on in the next buffer.
+static void keep_cut(Stream* st, const InputBuffer& in, u32 pos, u32 length) {
+    u32 missing;
+    st->cut_bytes = gather_bits(in, pos, length, st->cut, &missing);
+    st->cut_bits = length - missing;
+    st->cut_shift = pos & 7;
+}
+
+// Completes the kept frame with what goes on after the first header of the next buffer. Returns the
+// length of the frame, or 0 if that isn't the rest of it.
+static u32 join_cut(Stream* st, const InputBuffer& in) {
+    u32 rest = first_frame(in, HEADER_BITS) - HEADER_BITS, length = st->cut_bits + rest, missing;
+    st->cut_bits = 0;
+    if (!rest || st->cut_bytes + rest / 8 + rest / PACKET_BITS + 2 > XMA_FRAME_MAX_BYTES)
+        return 0;
+    u32 bytes = st->cut_bytes + gather_bits(in, HEADER_BITS, rest, st->cut + st->cut_bytes, &missing);
+    memset(st->cut + bytes, 0, XMA_FRAME_PADDING);
+    // The pieces join at a byte, so the frame reads like a buffer of its own.
+    const InputBuffer joined = {st->cut, PACKET_BITS};
+    return !missing && read_bits15(joined, st->cut_shift) == length ? length : 0;
 }
 
 // --- decoding ------------------------------------------------------------------------------------
@@ -328,32 +379,48 @@ static bool decode_next(u32* c, u32 index, Stream* st, u32 channels) {
             finish_buffer(c);
             continue;
         }
-        u32 pos = get(c, OFFSET_READ);
-        if (pos < HEADER_BITS)
+        u32 pos = get(c, OFFSET_READ), length = 0, next;
+        alignas(8) u8 whole[XMA_FRAME_MAX_BYTES + XMA_FRAME_PADDING];
+        const u8* frame = whole;
+        u32 shift;
+        if (pos < HEADER_BITS) {
+            length = st->cut_bits ? join_cut(st, in) : 0;
             pos = first_frame(in, HEADER_BITS);
-        pos = find_frame(in, pos);
-        if (pos >= in.bits) {
-            finish_buffer(c);
-            continue;
         }
-        u32 length = read_bits15(in, pos);
-        if (length <= 15) {
-            parser_error(c, index, 4, pos); // bitstream corruption
-            return false;
-        }
-        u32 next = advance(in, pos, length);
-
-        alignas(8) u8 frame[XMA_FRAME_MAX_BYTES + XMA_FRAME_PADDING];
-        if (!gather_frame(in, pos, length, frame)) {
-            finish_buffer(c); // a frame never continues in the other buffer
-            continue;
+        if (length) {
+            frame = st->cut;
+            shift = st->cut_shift;
+            next = pos;
+            pos = HEADER_BITS;
+        } else {
+            st->cut_bits = 0;
+            u32 tail = in.bits;
+            pos = find_frame(in, pos, &tail);
+            if (pos >= in.bits) {
+                if (tail < in.bits)
+                    keep_cut(st, in, tail, PACKET_BITS - tail % PACKET_BITS);
+                finish_buffer(c);
+                continue;
+            }
+            length = read_bits15(in, pos);
+            if (length <= 15) {
+                parser_error(c, index, 4, pos); // bitstream corruption
+                return false;
+            }
+            next = advance(in, pos, length);
+            if (!gather_frame(in, pos, length, whole)) {
+                keep_cut(st, in, pos, length);
+                finish_buffer(c);
+                continue;
+            }
+            shift = pos & 7;
         }
         if (st->restart) {
             xma_decoder_reset(&st->decoder, channels, get(c, SAMPLE_RATE));
             st->skip = (u8)get(c, SUBFRAMES_TO_SKIP);
             st->restart = 0;
         }
-        if (!xma_decoder_frame(&st->decoder, frame, pos & 7, length, st->pcm) && !st->warned) {
+        if (!xma_decoder_frame(&st->decoder, frame, shift, length, st->pcm) && !st->warned) {
             LOG_W("apu", "XMA context %u: corrupt frame at bit %u (%u bits), played as silence", index, pos,
                   length);
             st->warned = 1;
@@ -430,11 +497,144 @@ void xma_run() {
             u32 index = w * 32 + b;
             // One context at a time under the lock, so commands never wait long.
             AcquireSRWLockExclusive(&g_xma.lock);
-            if (bit(g_xma.enabled, index) && context(index))
+            if (!g_xma.halted && bit(g_xma.enabled, index) && context(index))
                 run_context(index);
             ReleaseSRWLockExclusive(&g_xma.lock);
         }
     }
+}
+
+u32 xma_take(u32 index, u32 count, s16 (*out)[2], u32* channels) {
+    u32 got = 0;
+    *channels = 1;
+    AcquireSRWLockExclusive(&g_xma.lock);
+    u32* c = context(index);
+    if (c && !bit(g_xma.enabled, index) && !get(c, PARSER_ERROR_SET)) {
+        restart(index);
+        set_bit(g_xma.enabled, index, true);
+    }
+    u32 blocks = c ? get(c, SIZE_WRITE) : 0;
+    const u8* ring = blocks ? apu_range(get(c, PTR_WRITE), blocks * BLOCK_BYTES) : nullptr;
+    if (ring) {
+        Stream* st = &g_xma.streams[index];
+        u32 n = *channels = get(c, NUM_CHANNELS) + 1;
+        u32 block_samples = BLOCK_BYTES / (sizeof(s16) * n);
+        for (; got <= count; got++) {
+            u32 read = get(c, WRITE_BUFFER_OFFSET_READ) % blocks;
+            if (read == get(c, OFFSET_WRITE) % blocks) {
+                if (bit(g_xma.enabled, index))
+                    run_context(index);
+                if (read == get(c, OFFSET_WRITE) % blocks)
+                    break;
+            }
+            const s16* s = (const s16*)(ring + (usize)read * BLOCK_BYTES) + st->taken * n;
+            out[got][0] = s[0];
+            out[got][1] = s[n - 1];
+            if (got < count && ++st->taken == block_samples) {
+                st->taken = 0;
+                set(c, WRITE_BUFFER_OFFSET_READ, (read + 1) % blocks);
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_xma.lock);
+    return got < count ? got : count;
+}
+
+// --- registers -----------------------------------------------------------------------------------
+//
+// Writes act at once, so the registers are a page that can't be written and each write to it traps.
+// Everything reads as 0: no context is ever seen being decoded.
+
+#define REGISTER_BYTES   4096u
+#define REGISTER_CONTROL 0x004u // bit 0: decode
+#define REGISTER_ENABLE  0x140u // from here on a bit per context, which act where they are 1
+#define REGISTER_DISABLE 0x240u
+#define REGISTER_CLEAR   0x280u
+
+// Titles stop a context to look at it and start it again where it was: the decoder goes on then. The
+// context's fields that name the position, and the format.
+static void stream_position(const u32* c, u32 position[2]) {
+    position[0] = get(c, OFFSET_READ) | get(c, CURRENT_BUFFER) << 31;
+    position[1] = get(c, SUBFRAMES_TO_SKIP) | get(c, SAMPLE_RATE) << 8 | get(c, NUM_CHANNELS) << 16;
+}
+
+static void write_context_register(u32 group, u32 index) {
+    const u32* c = context(index);
+    if (!c)
+        return;
+    Stream* st = &g_xma.streams[index];
+    u32 position[2];
+    stream_position(c, position);
+    switch (group) {
+    case REGISTER_ENABLE:
+        if (!bit(g_xma.enabled, index) &&
+            (!st->stopped || memcmp(position, st->stopped_at, sizeof(position)) != 0))
+            restart(index);
+        set_bit(g_xma.enabled, index, true);
+        break;
+    case REGISTER_DISABLE:
+        memcpy(st->stopped_at, position, sizeof(position));
+        st->stopped = true;
+        set_bit(g_xma.enabled, index, false);
+        break;
+    case REGISTER_CLEAR:
+        restart(index);
+        break;
+    }
+}
+
+static void write_register(u32 offset, u32 value) {
+    AcquireSRWLockExclusive(&g_xma.lock);
+    if (offset == REGISTER_CONTROL)
+        g_xma.halted = !(value & 1);
+    static const u32 k_groups[] = {REGISTER_ENABLE, REGISTER_DISABLE, REGISTER_CLEAR};
+    for (u32 group : k_groups)
+        if (offset >= group && offset < group + MAX_CONTEXTS / 8)
+            for (u32 b = 0; b < 32; b++)
+                if (value >> b & 1)
+                    write_context_register(group, (offset - group) * 8 + b);
+    ReleaseSRWLockExclusive(&g_xma.lock);
+}
+
+// The value a 32-bit MOV stores in memory, and its length: 0 for any other instruction.
+static u32 decode_store(const CONTEXT* thread, u32* value) {
+    const u8* code = (const u8*)thread->Rip;
+    X86Insn insn;
+    if (!x86_decode(code, code + 15, &insn) || insn.map || insn.opsize16 || (insn.rex & 8) ||
+        !insn.mem_operand)
+        return 0;
+    if (insn.opcode == 0xC7)
+        memcpy(value, code + insn.imm_offset, sizeof(*value));
+    else if (insn.opcode == 0x89)
+        *value = (u32)(&thread->Rax)[(insn.modrm >> 3 & 7) | (insn.rex & 4) << 1];
+    else
+        return 0;
+    return insn.length;
+}
+
+static LONG CALLBACK on_register_write(EXCEPTION_POINTERS* ep) {
+    const EXCEPTION_RECORD* e = ep->ExceptionRecord;
+    if (e->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || e->ExceptionInformation[0] != 1)
+        return EXCEPTION_CONTINUE_SEARCH;
+    u64 offset = e->ExceptionInformation[1] - (u64)g_xma.registers;
+    u32 value, length = offset < REGISTER_BYTES ? decode_store(ep->ContextRecord, &value) : 0;
+    if (!length)
+        return EXCEPTION_CONTINUE_SEARCH;
+    write_register((u32)offset, value);
+    ep->ContextRecord->Rip += length;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+const u32* xma_registers() {
+    AcquireSRWLockExclusive(&g_xma.lock);
+    if (!g_xma.registers) {
+        g_xma.registers =
+            (const u32*)VirtualAlloc(nullptr, REGISTER_BYTES, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
+        if (g_xma.registers)
+            AddVectoredExceptionHandler(1, on_register_write);
+    }
+    ReleaseSRWLockExclusive(&g_xma.lock);
+    return g_xma.registers;
 }
 
 // --- whole buffers -------------------------------------------------------------------------------

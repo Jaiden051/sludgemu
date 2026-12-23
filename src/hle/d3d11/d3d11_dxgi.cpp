@@ -7,6 +7,9 @@
 
 #include "common/log.h"
 
+#define DISPLAY_WIDTH  1920.0f
+#define DISPLAY_HEIGHT 1080.0f
+
 struct D3d11DxgiObject {
     D3d11Object object;
     void* private_data;
@@ -69,6 +72,15 @@ static HRESULT WINAPI adapter_enum_outputs(void*, UINT index, void** out) {
     return index ? DXGI_ERROR_NOT_FOUND : d3d11_query(g_output, __uuidof(IDXGIOutput), out);
 }
 
+static HRESULT WINAPI output_get_gamma_control_capabilities(void*, DXGI_GAMMA_CONTROL_CAPABILITIES* out) {
+    *out = {};
+    out->MaxConvertedValue = 1.0f;
+    out->NumGammaControlPoints = ARRAY_COUNT(out->ControlPointPositions);
+    for (u32 i = 0; i < out->NumGammaControlPoints; i++)
+        out->ControlPointPositions[i] = (f32)i / (f32)(out->NumGammaControlPoints - 1);
+    return S_OK;
+}
+
 static HRESULT WINAPI factory_create_swap_chain_for_core_window(void*, void*, void*,
                                                                 const DXGI_SWAP_CHAIN_DESC1* desc, void*,
                                                                 D3d11SwapChain** out) {
@@ -99,9 +111,30 @@ static HRESULT WINAPI swap_chain_get_buffer(D3d11SwapChain* self, UINT, REFIID i
     return d3d11_query(self->buffer, iid, out);
 }
 
+static HRESULT WINAPI swap_chain_get_desc(D3d11SwapChain* self, DXGI_SWAP_CHAIN_DESC* out) {
+    *out = {};
+    out->BufferDesc.Width = self->desc.Width;
+    out->BufferDesc.Height = self->desc.Height;
+    out->BufferDesc.Format = self->desc.Format;
+    out->SampleDesc = self->desc.SampleDesc;
+    out->BufferUsage = self->desc.BufferUsage;
+    out->BufferCount = self->desc.BufferCount;
+    out->SwapEffect = self->desc.SwapEffect;
+    out->Flags = self->desc.Flags;
+    return S_OK;
+}
+
 static HRESULT WINAPI swap_chain_get_desc1(D3d11SwapChain* self, DXGI_SWAP_CHAIN_DESC1* out) {
     *out = self->desc;
     return S_OK;
+}
+
+static HRESULT WINAPI swap_chain_present(D3d11SwapChain* self, UINT interval, UINT) {
+    D3d11PresentParameters p = {};
+    p.source = {0, 0, (LONG)self->desc.Width, (LONG)self->desc.Height};
+    p.scale_horizontal = DISPLAY_WIDTH / (f32)self->desc.Width;
+    p.scale_vertical = DISPLAY_HEIGHT / (f32)self->desc.Height;
+    return DXGIXPresentArray(interval, 0, 0, 1, &self, &p);
 }
 
 static const ConsoleEntry k_device_impl[] = {
@@ -115,8 +148,13 @@ static const ConsoleEntry k_adapter_impl[] = {
 static const ConsoleEntry k_factory_impl[] = {
     CONSOLE_ENTRY(17, factory_create_swap_chain_for_core_window),
 };
+static const ConsoleEntry k_output_impl[] = {
+    CONSOLE_ENTRY(14, output_get_gamma_control_capabilities),
+};
 static const ConsoleEntry k_swap_chain_impl[] = {
+    CONSOLE_ENTRY(9, swap_chain_present),
     CONSOLE_ENTRY(10, swap_chain_get_buffer),
+    CONSOLE_ENTRY(13, swap_chain_get_desc),
     CONSOLE_ENTRY(19, swap_chain_get_desc1),
 };
 
@@ -130,7 +168,8 @@ void d3d11_dxgi_init() {
                               ARRAY_COUNT(k_adapter_impl));
     g_adapter = d3d11_alloc(sizeof(D3d11DxgiObject), &k_adapter_class, table);
     table = d3d11_build_table("IDXGIOutput", k_d3d11_dxgi_output_entries,
-                              ARRAY_COUNT(k_d3d11_dxgi_output_entries), nullptr, 0);
+                              ARRAY_COUNT(k_d3d11_dxgi_output_entries), k_output_impl,
+                              ARRAY_COUNT(k_output_impl));
     g_output = d3d11_alloc(sizeof(D3d11DxgiObject), &k_output_class, table);
     table = d3d11_build_table("IDXGIFactory", k_d3d11_dxgi_factory_entries,
                               ARRAY_COUNT(k_d3d11_dxgi_factory_entries), k_factory_impl,
@@ -145,8 +184,6 @@ void d3d11_dxgi_init() {
 
 #define VBLANK_US          16667
 #define FRAMES_IN_FLIGHT   2 // one on its way to the display while the next is made
-#define DISPLAY_WIDTH      1920.0f
-#define DISPLAY_HEIGHT     1080.0f
 #define PRESENT_MAX_CHAINS 2 // planes the presenter takes
 
 // The frame being made, and the vblanks each frame is shown for.
@@ -204,11 +241,90 @@ HRESULT WINAPI DXGIXPresentArray(UINT interval, UINT, UINT, UINT count, D3d11Swa
 
 struct D3d11FrameStatistics {
     u64 values[12]; // times of a present from its call to its flip, then its cookies
+    u64 version_2[3];
 };
-static_assert(sizeof(D3d11FrameStatistics) == 0x60, "frame statistics layout");
+static_assert(offsetof(D3d11FrameStatistics, version_2) == 0x60, "frame statistics layout");
 
 // No statistics are kept: titles read zero times, as before their first present.
 HRESULT WINAPI DXGIXGetFrameStatistics(UINT count, void* statistics) {
-    memset(statistics, 0, count * sizeof(D3d11FrameStatistics));
+    bool longer = d3d11_version() >> 16 == 2;
+    memset(statistics, 0,
+           count * (longer ? sizeof(D3d11FrameStatistics) : offsetof(D3d11FrameStatistics, version_2)));
+    return S_OK;
+}
+
+// --- vertical line notifications -----------------------------------------------------------------------
+
+#define LINE_COUNTERS 2
+#define DISPLAY_LINES 1125 // of 1080p, with those between frames
+
+// The events to set each time the display gets to a line. shortcut: the lines are of a display of their own,
+// not of the one presents are paced for, until a title counts on when they come after its presents.
+struct LineCounter {
+    HANDLE event; // null: off
+    u64 due;      // in microseconds, as display_time has it
+};
+static LineCounter g_lines[LINE_COUNTERS];
+static SRWLOCK g_line_lock = SRWLOCK_INIT;
+static HANDLE g_line_change; // auto-reset
+
+static u64 display_time() {
+    LARGE_INTEGER now, frequency;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&frequency);
+    return (u64)now.QuadPart / frequency.QuadPart * 1000000 +
+           (u64)now.QuadPart % frequency.QuadPart * 1000000 / frequency.QuadPart;
+}
+
+static DWORD WINAPI line_thread(void* timer) {
+    HANDLE handles[] = {g_line_change, timer};
+    for (;;) {
+        u64 now = display_time(), next = ~0ull;
+        AcquireSRWLockExclusive(&g_line_lock);
+        for (LineCounter& c : g_lines) {
+            if (!c.event)
+                continue;
+            if (now >= c.due) {
+                SetEvent(c.event);
+                c.due += ((now - c.due) / VBLANK_US + 1) * VBLANK_US;
+            }
+            next = c.due < next ? c.due : next;
+        }
+        ReleaseSRWLockExclusive(&g_line_lock);
+        if (next != ~0ull) {
+            LARGE_INTEGER wait;
+            wait.QuadPart = -(s64)((next - now) * 10); // relative, 100 ns
+            SetWaitableTimer(timer, &wait, 0, nullptr, nullptr, FALSE);
+        }
+        WaitForMultipleObjects(next != ~0ull ? 2 : 1, handles, FALSE, INFINITE);
+    }
+}
+
+HRESULT WINAPI DXGIXSetVLineNotification(UINT counter, UINT line, HANDLE event) {
+    if (counter >= LINE_COUNTERS || line >= DISPLAY_LINES)
+        return E_INVALIDARG;
+    static INIT_ONCE s_once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(
+        &s_once,
+        [](PINIT_ONCE, void*, void**) -> BOOL {
+            g_line_change = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                                  TIMER_ALL_ACCESS);
+            HANDLE thread = CreateThread(nullptr, 0, line_thread, timer, 0, nullptr);
+            if (!g_line_change || !timer || !thread)
+                FATAL("cannot create the display line thread (%lu)", GetLastError());
+            SetThreadPriority(thread, THREAD_PRIORITY_TIME_CRITICAL);
+            SetThreadDescription(thread, L"sludgemu display lines");
+            CloseHandle(thread);
+            return TRUE;
+        },
+        nullptr, nullptr);
+    u64 now = display_time();
+    AcquireSRWLockExclusive(&g_line_lock);
+    g_lines[counter] = {event, now - now % VBLANK_US + (u64)line * VBLANK_US / DISPLAY_LINES};
+    if (g_lines[counter].due <= now)
+        g_lines[counter].due += VBLANK_US;
+    ReleaseSRWLockExclusive(&g_line_lock);
+    SetEvent(g_line_change);
     return S_OK;
 }

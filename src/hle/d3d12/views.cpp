@@ -711,7 +711,7 @@ static bool is_array(const D3D12_RESOURCE_DESC1& r) {
 }
 
 // Whole-texture descriptions, in the texture's own format (UNKNOWN until texture_view_format).
-static D3D12_SHADER_RESOURCE_VIEW_DESC whole_texture_srv(const D3D12_RESOURCE_DESC1& r) {
+D3D12_SHADER_RESOURCE_VIEW_DESC whole_texture_srv(const D3D12_RESOURCE_DESC1& r) {
     D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
     d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     const UINT all = (UINT)-1;
@@ -1272,9 +1272,20 @@ static ID3D12Resource* texture_srv(ConsoleDevice* self, const ConsoleResource* r
 }
 
 void write_texture_srv(ConsoleDevice* self, ConsoleResource* resource,
-                       const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+                       const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, f32 min_lod,
+                       D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     const ConsoleResource* r = console_resource_backing(resource);
     D3D12_SHADER_RESOURCE_VIEW_DESC d = desc ? *desc : whole_texture_srv(r->desc);
+    if (d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D)
+        d.Texture2D.ResourceMinLODClamp = min_lod;
+    else if (d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY)
+        d.Texture2DArray.ResourceMinLODClamp = min_lod;
+    else if (d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE3D)
+        d.Texture3D.ResourceMinLODClamp = min_lod;
+    else if (d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE)
+        d.TextureCube.ResourceMinLODClamp = min_lod;
+    else if (d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY)
+        d.TextureCubeArray.ResourceMinLODClamp = min_lod;
     bool cube = d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE;
     srv_cube_as_array(&d); // what cubes are checked as
     ID3D12Resource* desktop = texture_srv(self, r, &d);

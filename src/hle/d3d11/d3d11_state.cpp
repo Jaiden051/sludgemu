@@ -26,8 +26,12 @@ static const GUID* const k_query_iids[] = {&__uuidof(ID3D11DeviceChild), &__uuid
 static const GUID* const k_child_iids[] = {&__uuidof(ID3D11DeviceChild)};
 static const D3d11Class k_blend_class = {"ID3D11BlendState", k_blend_iids, ARRAY_COUNT(k_blend_iids),
                                          nullptr};
+
+static void rasterizer_destroy(void* object) {
+    d3d11_release(((D3d11State*)object)->next_bias);
+}
 static const D3d11Class k_rasterizer_class = {"ID3D11RasterizerState", k_rasterizer_iids,
-                                              ARRAY_COUNT(k_rasterizer_iids), nullptr};
+                                              ARRAY_COUNT(k_rasterizer_iids), rasterizer_destroy};
 static const D3d11Class k_depth_stencil_class = {"ID3D11DepthStencilState", k_depth_stencil_iids,
                                                  ARRAY_COUNT(k_depth_stencil_iids), nullptr};
 static const D3d11Class k_sampler_class = {"ID3D11SamplerState", k_sampler_iids, ARRAY_COUNT(k_sampler_iids),
@@ -107,6 +111,23 @@ HRESULT WINAPI d3d11_create_rasterizer_state(D3d11Device*, const D3D11_RASTERIZE
     memcpy(&s->rasterizer, desc, sizeof(*desc)); // the newer description's first members
     *out = s;
     return S_OK;
+}
+
+D3d11State* d3d11_rasterizer_with_bias(D3d11State* state, s32 depth_bias, f32 slope) {
+    if (!state)
+        return nullptr;
+    D3d11State** place = &state;
+    for (; *place; place = &(*place)->next_bias) {
+        const D3D11_RASTERIZER_DESC1& d = (*place)->rasterizer;
+        if (d.DepthBias == depth_bias && d.SlopeScaledDepthBias == slope)
+            return *place;
+    }
+    D3d11State* s = new_state(&k_rasterizer_class, g_state_table);
+    s->rasterizer = state->rasterizer;
+    s->rasterizer.DepthBias = depth_bias;
+    s->rasterizer.SlopeScaledDepthBias = slope;
+    *place = s;
+    return s;
 }
 
 HRESULT WINAPI d3d11_create_depth_stencil_state_x(D3d11Device*, const D3d11DepthStencilDesc* desc,
@@ -193,6 +214,7 @@ HRESULT WINAPI d3d11_create_sampler_state(D3d11Device*, const D3D11_SAMPLER_DESC
 #define TOKEN_LENGTH(t)           ((t) >> 24 & 0x7F)
 #define TOKEN_DIMENSION(t)        ((t) >> 11 & 0x1F)
 #define TOKEN_CUSTOM_DATA         53
+#define TOKEN_RETURN              62
 #define TOKEN_DCL_RESOURCE        88
 #define TOKEN_DCL_CONSTANT_BUFFER 89
 #define TOKEN_DCL_SAMPLER         90
@@ -203,7 +225,8 @@ HRESULT WINAPI d3d11_create_sampler_state(D3d11Device*, const D3D11_SAMPLER_DESC
 #define TOKEN_DCL_RESOURCE_STRUCT 162
 #define TOKEN_ATOMIC_ALLOC        178
 #define TOKEN_ATOMIC_CONSUME      179
-#define TOKEN_SAMPLER_COMPARISON  1
+#define TOKEN_FIRST_CONSOLE 235 // of the console compiler's own opcodes, which the desktop runtime aborts on
+#define TOKEN_SAMPLER_COMPARISON 1
 
 // The registers the shader in container `code` declares.
 static void read_slots(D3d11Shader* s) {
@@ -224,9 +247,14 @@ static void read_slots(D3d11Shader* s) {
         }
     }
     u32 capacity = 0;
-    for (usize i = 2; i + 1 < count;) {
+    bool returns = false, console_code = false;
+    for (usize i = 2; i < count;) {
         u32 t = tokens[i];
-        u32 length = TOKEN_OPCODE(t) == TOKEN_CUSTOM_DATA ? tokens[i + 1] : TOKEN_LENGTH(t);
+        returns |= TOKEN_OPCODE(t) == TOKEN_RETURN;
+        console_code |= TOKEN_OPCODE(t) >= TOKEN_FIRST_CONSOLE;
+        u32 length = TOKEN_OPCODE(t) != TOKEN_CUSTOM_DATA ? TOKEN_LENGTH(t)
+                     : i + 1 < count                      ? tokens[i + 1]
+                                                          : 0;
         if (!length || i + length > count)
             break;
         const u32* d = &tokens[i];
@@ -283,6 +311,7 @@ static void read_slots(D3d11Shader* s) {
         }
         s->slots[s->slot_count++] = slot;
     }
+    s->machine_code_only = tokens && (!returns || console_code);
 }
 
 HRESULT WINAPI d3d11_create_shader(D3d11Device*, const void* code, SIZE_T size, void*, D3d11Shader** out) {

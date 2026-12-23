@@ -75,6 +75,24 @@ template <usize N> static void load_resource(const wchar_t* dir, char (&text)[N]
     }
 }
 
+static bool read_identity(IXmlReader* xml, TitleInfo* out) {
+    char version[32] = {};
+    if (!attribute(xml, L"Name", out->package_name) ||
+        !attribute(xml, L"Publisher", out->package_publisher) ||
+        !attribute(xml, L"ResourceId", out->resource_id) || !attribute(xml, L"Version", version))
+        return false;
+    unsigned a = 1, b = 0, c = 0, d = 0;
+    char extra;
+    if (version[0] &&
+        (sscanf(version, "%5u.%5u.%5u.%5u%c", &a, &b, &c, &d, &extra) != 4 || (a | b | c | d) > 65535))
+        return false;
+    out->version_major = (u16)a;
+    out->version_minor = (u16)b;
+    out->version_build = (u16)c;
+    out->version_revision = (u16)d;
+    return true;
+}
+
 static bool read_config(IStream* file, TitleInfo* out, const wchar_t* selected) {
     STATSTG stat = {};
     ComPtr<IXmlReader> xml;
@@ -109,22 +127,9 @@ static bool read_config(IStream* file, TitleInfo* out, const wchar_t* selected) 
         if (depth == 1) {
             parent = Other;
             if (!wcscmp(name, L"Identity")) {
-                char version[32] = {};
-                if (identity || !attribute(xml.Get(), L"Name", out->package_name) ||
-                    !attribute(xml.Get(), L"Publisher", out->package_publisher) ||
-                    !attribute(xml.Get(), L"ResourceId", out->resource_id) ||
-                    !attribute(xml.Get(), L"Version", version))
+                if (identity || !read_identity(xml.Get(), out))
                     return false;
                 identity = true;
-                unsigned a = 1, b = 0, c = 0, d = 0;
-                char extra;
-                if (version[0] && (sscanf(version, "%5u.%5u.%5u.%5u%c", &a, &b, &c, &d, &extra) != 4 ||
-                                   (a | b | c | d) > 65535))
-                    return false;
-                out->version_major = (u16)a;
-                out->version_minor = (u16)b;
-                out->version_build = (u16)c;
-                out->version_revision = (u16)d;
             } else if (!wcscmp(name, L"TitleId")) {
                 char id[64] = {};
                 if (title || !scalar(xml.Get(), id))
@@ -192,6 +197,30 @@ static bool read_config(IStream* file, TitleInfo* out, const wchar_t* selected) 
     load_resource(out->dir, out->publisher_display_name);
     str_to_wide(out->display_name, ARRAY_COUNT(out->display_name), name);
     return hr == S_FALSE;
+}
+
+// What an AppxManifest.xml says of the title, for those from before MicrosoftGame.Config. It may be missing.
+static void read_manifest(TitleInfo* out) {
+    wchar_t path[MAX_PATH];
+    ComPtr<IStream> file;
+    ComPtr<IXmlReader> xml;
+    if (_snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\AppxManifest.xml", out->dir) < 0 ||
+        FAILED(SHCreateStreamOnFileEx(path, STGM_READ | STGM_SHARE_DENY_WRITE, 0, FALSE, nullptr, &file)) ||
+        FAILED(CreateXmlReader(IID_PPV_ARGS(&xml), nullptr)) ||
+        FAILED(xml->SetProperty(XmlReaderProperty_DtdProcessing, DtdProcessing_Prohibit)) ||
+        FAILED(xml->SetInput(file.Get())))
+        return;
+    XmlNodeType type;
+    while (xml->Read(&type) == S_OK) {
+        const wchar_t* name = nullptr;
+        if (type != XmlNodeType_Element || FAILED(xml->GetLocalName(&name, nullptr)))
+            continue;
+        char fission[8] = {};
+        if (!wcscmp(name, L"Identity") && !read_identity(xml.Get(), out))
+            LOG_W("title", "the package manifest's identity isn't valid");
+        else if (!wcscmp(name, L"XboxFission") && attribute(xml.Get(), L"IsFissionApp", fission))
+            out->fission = !strcmp(fission, "true");
+    }
 }
 
 static void set_error(wchar_t* error, usize cap, const wchar_t* fmt, const wchar_t* arg) {
@@ -264,6 +293,8 @@ bool title_resolve(const wchar_t* path, TitleInfo* out, wchar_t* error, usize er
         for (u32 i = 0; i < import_count; i++)
             out->kernelx |= str_ieq(imports[i], "kernelx.dll");
     out->xbox_one |= out->kernelx;
+    if (out->kernelx)
+        read_manifest(out);
 
     if (!out->display_name[0])
         str_copy_w(out->display_name, ARRAY_COUNT(out->display_name), path_file_name_w(out->exe_path));

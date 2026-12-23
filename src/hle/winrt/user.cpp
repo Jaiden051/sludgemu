@@ -227,7 +227,68 @@ static IInspectable* user_statics(REFIID iid) {
     return iid == __uuidof(UserStaticsInterface) ? &g_user_statics : nullptr;
 }
 
+// Windows.Xbox.ApplicationModel.Core.CoreApplicationContext: the user the title was started by, who stays.
+MIDL_INTERFACE("d8d4c59f-b9ac-4d41-842d-a01c59b617e7")
+ContextStaticsInterface : public IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_CurrentUser(IInspectable * *value) = 0;
+    WINRT_EVENT_SLOTS(CurrentUserChanged);
+};
+
+struct ContextStatics : WinRtObject<ContextStaticsInterface> {
+    ContextStatics() : WinRtObject(L"Windows.Xbox.ApplicationModel.Core.CoreApplicationContext") {}
+    HRESULT STDMETHODCALLTYPE get_CurrentUser(IInspectable** value) override {
+        g_user.AddRef();
+        *value = &g_user;
+        return S_OK;
+    }
+    WINRT_EVENT(CurrentUserChanged)
+};
+
+static IInspectable* context_statics(REFIID iid) {
+    static ContextStatics s_statics;
+    return iid == __uuidof(ContextStaticsInterface) ? &s_statics : nullptr;
+}
+
+// Windows.Networking.XboxLive.XboxLiveDeviceAddress: this console's address, which other consoles reach it at
+// with Xbox Live's help. It never changes.
+struct DeviceAddressInterface : public IInspectable {
+    WINRT_EVENT_SLOTS(SnapshotChanged);
+};
+
+struct DeviceAddress : WinRtObject<DeviceAddressInterface> {
+    DeviceAddress() : WinRtObject(L"Windows.Networking.XboxLive.XboxLiveDeviceAddress") {}
+    WINRT_EVENT(SnapshotChanged)
+};
+
+MIDL_INTERFACE("5954a819-4a79-4931-827c-7f503e963263")
+DeviceAddressStaticsInterface : public IInspectable {
+    UNKNOWN_SLOT(6);
+    UNKNOWN_SLOT(7);
+    UNKNOWN_SLOT(8);
+    virtual HRESULT STDMETHODCALLTYPE GetLocal(DeviceAddressInterface * *address) = 0;
+};
+
+struct DeviceAddressStatics : WinRtObject<DeviceAddressStaticsInterface> {
+    DeviceAddress m_local;
+    DeviceAddressStatics() : WinRtObject(L"Windows.Networking.XboxLive.XboxLiveDeviceAddress") {}
+    UNKNOWN(6)
+    UNKNOWN(7)
+    UNKNOWN(8)
+    HRESULT STDMETHODCALLTYPE GetLocal(DeviceAddressInterface** address) override {
+        m_local.AddRef();
+        *address = &m_local;
+        return S_OK;
+    }
+};
+
+static IInspectable* device_address_statics(REFIID iid) {
+    static DeviceAddressStatics s_statics;
+    return iid == __uuidof(DeviceAddressStaticsInterface) ? &s_statics : nullptr;
+}
+
 const WinRtClass g_user_classes[] = {
+    {L"Windows.Xbox.ApplicationModel.Core.CoreApplicationContext", context_statics, nullptr},
+    {L"Windows.Networking.XboxLive.XboxLiveDeviceAddress", device_address_statics, nullptr},
     {L"Windows.Xbox.System.User", user_statics, nullptr},
 };
 const u32 g_user_class_count = ARRAY_COUNT(g_user_classes);

@@ -3,7 +3,7 @@
 // Title DLLs that import console modules are mapped by our loader, which cannot register their
 // TLS with the Windows loader. This ordinary DLL is loaded natively once per such title DLL: the
 // Windows loader gives each copy its own static TLS slot and manages its per-thread blocks. Its
-// reserve starts at the block's beginning and is large enough for any title template; the loader
+// reserve starts at the block's beginning; for a title template that fits in it, the loader
 // writes the title DLL's TLS index as this copy's slot and copies the template into the block
 // (see loader.cpp setup_dll_tls).
 //
@@ -15,7 +15,7 @@
 extern "C" ULONG _tls_index;
 extern "C" IMAGE_DOS_HEADER __ImageBase;
 
-#define TLS_DONOR_RESERVE (16 * 1024)
+// TLS_DONOR_RESERVE comes from the build, which makes donors of two sizes.
 #define TLS_DONOR_SLACK 256
 
 // sludgemu's only thread-local variable in this DLL. It must be the start of the TLS block.

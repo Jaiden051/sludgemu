@@ -133,6 +133,47 @@ void test_engine() {
     xma_set_contexts(nullptr, 0);
 }
 
+// The decoder run through its registers: writes to them act at once, and a stopped context goes on where it
+// was.
+void test_registers() {
+    memset(g_arena, 0, sizeof(g_arena));
+    u8* in = g_arena + kInput;
+    put_header(in, 3, 0);
+    put15(in, 32, 4000);
+    put15(in, 4032, 5000);
+    put15(in, 9032, 6000);
+    put15(in, 15032, 0x7FFF);
+    u32* contexts = (u32*)(g_arena + kContexts);
+    u32* c = contexts + 33 * 16;
+    set(c, kPtrRead0, kInput);
+    set(c, kSizeRead0, 1);
+    set(c, kValidBuffer, 1);
+    set(c, kPtrWrite, kRing);
+    set(c, kSizeWrite, 6); // room for a frame and a subframe
+    set(c, kValidWrite, 1);
+    xma_set_contexts(contexts, 40);
+
+    volatile u32* registers = (volatile u32*)xma_registers();
+    const u32 context = 33;
+    registers[1] = 2; // stopped
+    registers[0x140 / 4 + context / 32] = 1u << context % 32;
+    xma_run();
+    CHECK(get(c, kOffsetWrite) == 0);
+    registers[1] = 3;
+    xma_run();
+    CHECK(get(c, kOffsetWrite) == 5);
+    CHECK((registers[6] & 0x200) == 0); // idle
+
+    registers[0x240 / 4 + context / 32] = 1u << context % 32;
+    set(c, kWriteRead, 5);
+    xma_run();
+    CHECK(get(c, kOffsetWrite) == 5);
+    registers[0x140 / 4 + context / 32] = 1u << context % 32;
+    xma_run();
+    CHECK(get(c, kOffsetWrite) == 4); // the frame's other three subframes, then two of the next
+    xma_set_contexts(nullptr, 0);
+}
+
 // The fast inverse MDCT against the definition: output i of the half transform is the middle half
 // of the full one, scaled by 2/n for 16-bit range.
 void test_imdct() {
@@ -262,6 +303,106 @@ void test_buffer() {
     CHECK(same);
 }
 
+// Frames that begin at the end of one input buffer and go on in the other, one of them cut within its length.
+void test_cut_frame() {
+    static TestFrame frames[2];
+    CHECK(make_frame(&frames[0], 1, false) && make_frame(&frames[1], 1, false));
+    const u32 cuts[] = {1000, 10};
+    for (u32 kept : cuts) {
+        memset(g_arena, 0, sizeof(g_arena));
+        u8 *first = g_arena + kInput, *second = first + 2048;
+        const u32 bits = frames[1].bits, start = 2048 * 8 - kept;
+        put_header(first, 1, 0);
+        put_header(second, 0, bits - kept);
+        memcpy(first + 4, frames[0].data, 256);
+        // Padding between them would end the packet: a frame of silence up to the second one.
+        put15(first, 32 + frames[0].bits, start - 32 - frames[0].bits);
+        for (u32 i = 0; i < bits; i++) {
+            u32 to = i < kept ? start + i : 2048 * 8 + 32 + i - kept;
+            if (frames[1].data[i >> 3] >> (7 - (i & 7)) & 1)
+                first[to >> 3] |= 0x80 >> (to & 7);
+        }
+        put15(second, 32 + bits - kept, 0x7FFF);
+
+        u32* c = (u32*)(g_arena + kContexts);
+        set(c, kPtrRead0, kInput);
+        set(c, {6, 0, 32}, kInput + 2048);
+        set(c, kSizeRead0, 1);
+        set(c, {1, 0, 12}, 1);
+        set(c, kValidBuffer, 3);
+        set(c, kPtrWrite, kRing);
+        set(c, kSizeWrite, 31);
+        set(c, kValidWrite, 1);
+        set(c, {1, 27, 2}, 3); // 48 kHz
+        xma_set_contexts(c, 1);
+        xma_enable(0, true);
+        xma_run();
+        CHECK(get(c, kOffsetWrite) == 12); // three frames
+        CHECK(get(c, kValidBuffer) == 0);
+
+        static XmaDecoder d;
+        static s16 out[XMA_FRAME_SAMPLES];
+        static u8 gap[2048 + XMA_FRAME_PADDING];
+        const u32 gap_bits = start - 32 - frames[0].bits;
+        memset(gap, 0, sizeof(gap));
+        put15(gap, 0, gap_bits);
+        xma_decoder_reset(&d, 1, 3);
+        xma_decoder_frame(&d, frames[0].data, 0, bits, out);
+        xma_decoder_frame(&d, gap, 0, gap_bits, out);
+        xma_decoder_frame(&d, frames[1].data, 0, bits, out);
+        CHECK(memcmp(out, g_arena + kRing + 8 * 256, sizeof(out)) == 0);
+        xma_set_contexts(nullptr, 0);
+    }
+}
+
+// A flowgraph playing a context's output ring into a DMA ring of floats, at its own pitch and at half.
+void test_flowgraph() {
+    memset(g_arena, 0, sizeof(g_arena));
+    u32* c = (u32*)(g_arena + kContexts);
+    set(c, kPtrWrite, kRing);
+    set(c, kSizeWrite, 31);
+    set(c, kValidWrite, 1);
+    set(c, kOffsetWrite, 3); // mono: 384 samples
+    for (s32 i = 0; i < 384; i++)
+        ((s16*)(g_arena + kRing))[i] = (s16)(i * 64);
+    u32* src = (u32*)(g_arena + 0x200);
+    u32* dma = (u32*)(g_arena + 0x300);
+    src[1] = 1u << 18 | 1u << 22; // increment, start
+    src[4] = 1u << 18;
+    dma[2] = 0x400;
+    dma[3] = 3 | 1u << 8; // four frames of floats, one channel
+    u64* graph = (u64*)(g_arena + 0x100);
+    graph[0] = 0x01 | 5ull << 33; // mix buffer 5
+    graph[1] = 0x02 | 5ull << 25; // from SRC context 0
+    graph[2] = 0x10 | 5ull << 14; // to DMA context 0
+    const f32* out = (const f32*)(g_arena + 0x400);
+
+    xma_set_contexts(c, 1);
+    shape_set_contexts(src, 1, dma, 1, 1);
+    shape_run_flowgraph(0x100, 3);
+    CHECK(get(c, kWriteRead) == 1);
+    src[4] = 1u << 17;
+    src[1] = 1u << 17 | 1u << 22;
+    shape_run_flowgraph(0x100, 3);
+    bool same = true;
+    for (u32 i = 0; i < 128; i++)
+        same &= out[i] == i * 64 / 32768.0f && out[128 + i] == (128 + i * 0.5f) * 64 / 32768.0f;
+    CHECK(same);
+    CHECK(get(c, kWriteRead) == 1); // half of the second block is left
+    shape_run_flowgraph(0x100, 3);
+    CHECK(get(c, kWriteRead) == 2);
+    shape_run_flowgraph(0x100, 3);
+    CHECK(dma[1] >> 16 == 1); // full
+    shape_increment_dma(0, 2, true);
+    CHECK(dma[1] == 2);
+
+    set(c, kValidBuffer, 0);
+    xma_update_read_buffer(0, 1, 0, false, false, 0);
+    CHECK(get(c, kValidBuffer) == 2); // refilled
+    shape_set_contexts(nullptr, 0, nullptr, 0, 0);
+    xma_set_contexts(nullptr, 0);
+}
+
 } // namespace
 
 void* apu_ptr(u32 address) {
@@ -271,8 +412,11 @@ void* apu_ptr(u32 address) {
 void test_xma() {
     xma_decoder_init();
     test_engine();
+    test_registers();
     test_imdct();
     test_decoder_fuzz();
     test_frame_overlap();
     test_buffer();
+    test_cut_frame();
+    test_flowgraph();
 }

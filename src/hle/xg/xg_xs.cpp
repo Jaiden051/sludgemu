@@ -12,6 +12,7 @@
 #include "gpu/console_layout.h"
 #include "gpu/formats.h"
 #include "gpu/tile_mode_layout.h"
+#include "hle/d3d11/d3d11_objects.h"
 #include "hle/hle.h"
 
 // The texture computer is a C++ object: a virtual function table and the computed layout. Its
@@ -541,7 +542,12 @@ static const HleExport k_xbox_one_exports[] = {
 // --- Xbox One, first system layer --------------------------------------------------------------------
 //
 // The library as its first titles (those of kernelx.dll) know it: smaller layout structs, fewer computer
-// methods and parameters, and functions that lay a texture out without a computer.
+// methods and parameters, and functions that lay a texture out without a computer. Titles of the second
+// Direct3D 11 interface have those functions with the later structs and parameters.
+
+static bool later_structs() {
+    return d3d11_version() >> 16 == 2;
+}
 
 struct KernelxMipLayout {
     u64 size;
@@ -659,7 +665,7 @@ static HRESULT __cdecl kernelx_create_texture_2d_computer(const XboxOneTexture2D
     ConsoleTextureDesc d;
     if (!out || !desc_from_2d(desc, &d))
         return E_INVALIDARG;
-    return create_computer(d, k_kernelx_computer_vtable, out);
+    return create_computer(d, later_structs() ? k_xbox_one_computer_vtable : k_kernelx_computer_vtable, out);
 }
 
 static HRESULT __cdecl kernelx_create_texture_3d_computer(const KernelxTexture3DDesc* desc,
@@ -667,51 +673,62 @@ static HRESULT __cdecl kernelx_create_texture_3d_computer(const KernelxTexture3D
     ConsoleTextureDesc d;
     if (!out || !desc_from_3d(desc, &d))
         return E_INVALIDARG;
-    return create_computer(d, k_kernelx_computer_vtable, out);
+    return create_computer(d, later_structs() ? k_xbox_one_computer_vtable : k_kernelx_computer_vtable, out);
 }
 
-static HRESULT compute_layout(const ConsoleTextureDesc& d, KernelxResourceLayout* out) {
+static HRESULT compute_layout(const ConsoleTextureDesc& d, void* out) {
     TextureComputer c = {};
     c.desc = d;
     if (!console_texture_layout(d, &c.layout))
         return E_INVALIDARG;
-    return kernelx_get_resource_layout(&c, out);
+    return later_structs() ? xbox_one_get_resource_layout(&c, (XboxOneTextureLayout*)out)
+                           : kernelx_get_resource_layout(&c, (KernelxResourceLayout*)out);
 }
 
-static HRESULT __cdecl XGComputeTexture2DLayout(const XboxOneTexture2DDesc* desc,
-                                                KernelxResourceLayout* out) {
+static HRESULT __cdecl XGComputeTexture2DLayout(const XboxOneTexture2DDesc* desc, void* out) {
     ConsoleTextureDesc d;
     return desc_from_2d(desc, &d) ? compute_layout(d, out) : E_INVALIDARG;
 }
 
-static HRESULT __cdecl XGComputeTexture3DLayout(const KernelxTexture3DDesc* desc,
-                                                KernelxResourceLayout* out) {
+static HRESULT __cdecl XGComputeTexture3DLayout(const KernelxTexture3DDesc* desc, void* out) {
     ConsoleTextureDesc d;
     return desc_from_3d(desc, &d) ? compute_layout(d, out) : E_INVALIDARG;
 }
 
 #define BUFFER_ALIGNMENT 256 // what the strictest use, as a constant buffer, needs
 
-static HRESULT __cdecl XGComputeBufferLayout(const u32* byte_width, KernelxResourceLayout* out) {
-    if (!byte_width || !out) // the description's first member
-        return E_INVALIDARG;
+template <typename Layout> static void buffer_layout(u32 byte_width, Layout* out) {
     *out = {};
-    out->size = ALIGN_UP((u64)*byte_width, (u64)BUFFER_ALIGNMENT);
+    out->size = ALIGN_UP((u64)byte_width, (u64)BUFFER_ALIGNMENT);
     out->base_alignment = BUFFER_ALIGNMENT;
     out->mip_levels = 1;
     out->plane_count = 1;
     out->planes[0].size = out->size;
     out->planes[0].base_alignment = BUFFER_ALIGNMENT;
     out->dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+}
+
+static HRESULT __cdecl XGComputeBufferLayout(const u32* byte_width, void* out) {
+    if (!byte_width || !out) // the description's first member
+        return E_INVALIDARG;
+    if (later_structs())
+        buffer_layout(*byte_width, (XboxOneTextureLayout*)out);
+    else
+        buffer_layout(*byte_width, (KernelxResourceLayout*)out);
     return S_OK;
 }
 
+// The later form has two flags ahead of the results, which the first one has in their place.
 static void __cdecl kernelx_optimal_depth_stencil_tile_modes(DXGI_FORMAT format, UINT32 width, UINT32 height,
                                                              UINT32 array_size, UINT32 sample_count,
-                                                             BOOL compressed, UINT32* depth_mode,
-                                                             UINT32* stencil_mode) {
-    XGComputeOptimalDepthStencilTileModes(format, width, height, array_size, sample_count, compressed, FALSE,
-                                          FALSE, depth_mode, stencil_mode);
+                                                             BOOL compressed, UINT32* tiled_or_depth_mode,
+                                                             UINT32* compatible_or_stencil_mode,
+                                                             UINT32* depth_mode, UINT32* stencil_mode) {
+    bool later = later_structs();
+    XGComputeOptimalDepthStencilTileModes(
+        format, width, height, array_size, sample_count, compressed,
+        later && (UINT32)(uptr)tiled_or_depth_mode, later && (UINT32)(uptr)compatible_or_stencil_mode,
+        later ? depth_mode : tiled_or_depth_mode, later ? stencil_mode : compatible_or_stencil_mode);
 }
 
 static const HleExport k_kernelx_exports[] = {

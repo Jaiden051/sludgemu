@@ -14,7 +14,6 @@ static HRESULT offline(IInspectable** operation) {
     virtual HRESULT STDMETHODCALLTYPE Operation##slot(void* a, IInspectable** operation) = 0
 #define OPERATION_2_SLOT(slot)                                                                               \
     virtual HRESULT STDMETHODCALLTYPE Operation##slot(void* a, void* b, IInspectable** operation) = 0
-#define UNKNOWN_SLOT(slot) virtual HRESULT STDMETHODCALLTYPE Unknown##slot() = 0
 #define OPERATION_1(slot)                                                                                    \
     HRESULT STDMETHODCALLTYPE Operation##slot(void*, IInspectable** operation) override {                    \
         return offline(operation);                                                                           \
@@ -22,10 +21,6 @@ static HRESULT offline(IInspectable** operation) {
 #define OPERATION_2(slot)                                                                                    \
     HRESULT STDMETHODCALLTYPE Operation##slot(void*, void*, IInspectable** operation) override {             \
         return offline(operation);                                                                           \
-    }
-#define UNKNOWN(slot)                                                                                        \
-    HRESULT STDMETHODCALLTYPE Unknown##slot() override {                                                     \
-        return WINRT_NOT_IMPLEMENTED();                                                                      \
     }
 
 MIDL_INTERFACE("e6110c4c-3660-4230-9880-208b149a3ca4")

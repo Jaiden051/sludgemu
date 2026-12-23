@@ -131,6 +131,13 @@ template <typename T> struct WinRtValue : WinRtObject<WinRtValueInterface<T>> {
 
 #define WINRT_NOT_IMPLEMENTED() (LOG_E("winrt", "%ls: %s isn't implemented", m_name, __FUNCTION__), E_NOTIMPL)
 
+// A method no title is known to call, by its slot in the interface: only its place matters.
+#define UNKNOWN_SLOT(slot) virtual HRESULT STDMETHODCALLTYPE Unknown##slot() = 0
+#define UNKNOWN(slot)                                                                                        \
+    HRESULT STDMETHODCALLTYPE Unknown##slot() override {                                                     \
+        return WINRT_NOT_IMPLEMENTED();                                                                      \
+    }
+
 // A read-only list (IVectorView). `iid`: its interface ID, which goes by the element type.
 struct WinRtListInterface : public IInspectable {
     virtual HRESULT STDMETHODCALLTYPE GetAt(u32 index, IInspectable** item) = 0;
@@ -270,6 +277,8 @@ extern const WinRtClass g_storage_classes[];
 extern const u32 g_storage_class_count;
 extern const WinRtClass g_party_classes[];
 extern const u32 g_party_class_count;
+extern const WinRtClass g_application_data_classes[];
+extern const u32 g_application_data_class_count;
 
 // The one user and the one controller; borrowed references.
 IInspectable* winrt_user();

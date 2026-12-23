@@ -53,6 +53,8 @@ static void check_scratch_drive(const wchar_t* data_dir) {
     const wchar_t* file = L"D:\\Games\\Title\\a.bin";
     CHECK(vfs_translate(file, out, MAX_PATH) && !wcscmp(out, file));
     CHECK(vfs_translate(L"G:/a.bin", out, MAX_PATH) && !wcscmp(out, file));
+    CHECK(vfs_translate(L"/a.bin", out, MAX_PATH) && !wcscmp(out, file));
+    CHECK(vfs_translate(L"//a.bin", out, MAX_PATH) && !wcscmp(out, L"//a.bin")); // a server
     SetEnvironmentVariableW(L"LOCALAPPDATA", previous[0] ? previous : nullptr);
     const wchar_t* levels[] = {L"\\sludgemu\\00ABCDEF\\scratch", L"\\sludgemu\\00ABCDEF", L"\\sludgemu"};
     for (const wchar_t* level : levels) {

@@ -55,7 +55,7 @@ static BOOL WINAPI kx_VirtualFree(LPVOID base, SIZE_T size, DWORD type) {
 static BOOL WINAPI AllocateTitlePhysicalPages(HANDLE process, DWORD type, PULONG_PTR count,
                                               PULONG_PTR pages) {
     u64 n = *count;
-    if (type != KERNELX_MEM_64K_PAGES) {
+    if (type != KERNELX_MEM_64K_PAGES && type != KERNELX_MEM_4M_PAGES) {
         LOG_E("kernel", "AllocateTitlePhysicalPages: page type 0x%lx isn't supported", type);
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -71,7 +71,9 @@ static BOOL WINAPI AllocateTitlePhysicalPages(HANDLE process, DWORD type, PULONG
 
 static PVOID WINAPI MapTitlePhysicalPages(PVOID va, ULONG_PTR count, DWORD type, DWORD protect,
                                           PULONG_PTR pages) {
-    if (!mem_map_physical(va, count, (const u64*)pages)) {
+    if (!va)
+        va = kx_VirtualAlloc(nullptr, count << MEM_PAGE_SHIFT, MEM_RESERVE | type, protect);
+    if (!va || !mem_map_physical(va, count, (const u64*)pages)) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
@@ -120,6 +122,12 @@ static BOOL WINAPI kx_GetVersionExW(LPOSVERSIONINFOW info) {
 }
 #pragma clang diagnostic pop
 
+#define CONSOLE_TYPE_ONE   1 // also what the console reports where it doesn't know the hardware
+#define CONSOLE_TYPE_ONE_X 3
+static u32 WINAPI GetConsoleType() {
+    return console_profile().model == CONSOLE_ONE_X ? CONSOLE_TYPE_ONE_X : CONSOLE_TYPE_ONE;
+}
+
 static const HleExport k_exports[] = {
     HLE_EXPORT_AS(kx_VirtualAlloc, "VirtualAlloc"),
     HLE_EXPORT_AS(kx_VirtualFree, "VirtualFree"),
@@ -127,12 +135,24 @@ static const HleExport k_exports[] = {
     HLE_EXPORT(MapTitlePhysicalPages),
     HLE_EXPORT_AS(kx_TitleMemoryStatus, "TitleMemoryStatus"),
     HLE_EXPORT_AS(kx_GetVersionExW, "GetVersionExW"),
+    HLE_EXPORT(GetConsoleType),
     HLE_EXPORT_AS(xmem_set_allocation_hooks, "XMemSetAllocationHooks"),
     HLE_EXPORT_AS(xmem_alloc, "XMemAlloc"),
     HLE_EXPORT_AS(xmem_free, "XMemFree"),
     HLE_EXPORT_AS(xmem_alloc_default, "XMemAllocDefault"),
     HLE_EXPORT_AS(xmem_free_default, "XMemFreeDefault"),
 };
+
+// The network store service, which a title may run in its own process: the host already runs its own, so it
+// is ready at once.
+static void WINAPI ServiceMain(HANDLE ready) {
+    SetEvent(ready);
+}
+
+static const HleExport k_nsisvc_exports[] = {
+    HLE_EXPORT(ServiceMain),
+};
+extern const HleModule g_hle_module_nsisvc = {"nsisvc.dll", k_nsisvc_exports, ARRAY_COUNT(k_nsisvc_exports)};
 
 extern const HleModule g_hle_module_kernelx = {"kernelx.dll", k_exports, ARRAY_COUNT(k_exports),
                                                L"kernel32.dll"};

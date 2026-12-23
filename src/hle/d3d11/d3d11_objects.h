@@ -35,8 +35,18 @@ struct D3d11DeviceChild {
 };
 static_assert(sizeof(D3d11DeviceChild) == 0x20, "Direct3D 11 device child layout");
 
-// Builds a function table: `impl`, the common entries of IUnknown and device children, and for all others a
-// stub that logs its name and returns E_NOTIMPL. Tables live for the lifetime of the process.
+// The version of the runtime the title was built for, set before the first table is built.
+void d3d11_set_version(u32 version);
+u32 d3d11_version();
+
+#define D3D11_TABLE_MAX_ENTRIES 288
+
+// Where the title's table has the entry `entry_names` has at `index`.
+u32 d3d11_table_place(const char* const* entry_names, u32 count, u32 index);
+
+// Builds a function table in the title's order: `impl`, the common entries of IUnknown and device children,
+// and for all others a stub that logs its name and returns E_NOTIMPL. Tables live for the lifetime of the
+// process.
 void* const* d3d11_build_table(const char* interface_name, const char* const* entry_names, u32 count,
                                const ConsoleEntry* impl, u32 impl_count);
 // A zeroed object of `size` bytes (public layout and state) with one reference.
@@ -69,6 +79,12 @@ struct D3d11Texture2dDesc {
     u32 esram_bytes;
 };
 static_assert(sizeof(D3d11Texture2dDesc) == 0x34, "2D texture description layout");
+struct D3d11Texture1dDesc {
+    D3D11_TEXTURE1D_DESC desktop;
+    u32 esram_offset;
+    u32 esram_bytes;
+};
+static_assert(sizeof(D3d11Texture1dDesc) == 0x28, "1D texture description layout");
 struct D3d11Texture3dDesc {
     D3D11_TEXTURE3D_DESC desktop;
     u32 esram_offset;
@@ -95,21 +111,23 @@ struct D3d11Rename {
 struct D3d11Resource {
     D3d11DeviceChild child;
     u64 descriptor[2]; // the hardware's buffer descriptor; title code offsets it and binds the result
-    void* memory;      // dynamic buffers: where the immediate context has them
+    void* memory;      // dynamic resources: where the immediate context has them
     u64 reserved;
 
     D3D11_RESOURCE_DIMENSION dimension;
     union {
         D3d11BufferDesc buffer;
+        D3d11Texture1dDesc texture1d;
         D3d11Texture2dDesc texture2d;
         D3d11Texture3dDesc texture3d;
     };
     ConsoleResource* d3d12;        // textures
     u32 state;                     // textures: the D3D12_RESOURCE_STATES the immediate context left it in
+    u32 views;                     // textures: what d3d11_texture_view knows one of its views by, plus one
     u32 use_hint;                  // textures: where a deferred context's list last had it among its own
     u64 owned_attributes;          // buffers whose memory the runtime allocated
     u64 submission;                // staging buffers: the last one that uses it, or D3D11_SUBMISSION_UNKNOWN
-    D3d11Block* block;             // dynamic buffers: that of `memory`
+    D3d11Block* block;             // dynamic resources: that of `memory`
     u64 first_memory;              // dynamic buffers: where the descriptors of their views have them
     D3d11Rename* volatile renames; // dynamic buffers: by D3d11Context::index, null until one is needed
 };
@@ -134,8 +152,9 @@ struct D3d11HardwareViewDesc {
     u32 reserved1[5];
 };
 static_assert(sizeof(D3d11HardwareViewDesc) == 0x50, "hardware view description layout");
-#define HARDWARE_VIEW_SET_ADDRESS      0x1
-#define HARDWARE_VIEW_DIMENSION_BUFFER 1
+#define HARDWARE_VIEW_SET_ADDRESS         0x1
+#define HARDWARE_VIEW_DIMENSION_BUFFER    1
+#define HARDWARE_VIEW_DIMENSION_TEXTURE1D 2
 
 struct D3d11View {
     D3d11DeviceChild child;
@@ -159,9 +178,13 @@ static_assert(offsetof(D3d11View, target) == 0x60, "Direct3D 11 view layout");
 // they name what they view by themselves:
 // - buffers: the hardware's address, stride and record count, then the DXGI format of typed views and the
 //   number of the view's append counter (0: none);
-// - textures: 0, 0, D3D11_TEXTURE_DESCRIPTOR and a number d3d11_texture_view knows the view by.
+// - textures: 0, the channels each component is read from where the hardware has them,
+// D3D11_TEXTURE_DESCRIPTOR
+//   and a number d3d11_texture_view knows the view by. Title code changes the channels. They are good for as
+//   long as the texture is there, whether or not the view is;
+// - 1D textures in memory: the hardware's, whose address title code sets by itself.
 #define D3D11_TEXTURE_DESCRIPTOR       0x5445585455524521ull
-#define D3D11_DESCRIPTOR_ADDRESS_MASK  0xFFFFFFFFFFFFull
+#define D3D11_DESCRIPTOR_ADDRESS_MASK  0xFFFFFFFFFFull // the bits above are the memory's type
 #define D3D11_DESCRIPTOR_COUNTER_SHIFT 32
 
 struct D3d11TextureView {
@@ -169,8 +192,12 @@ struct D3d11TextureView {
     ID3D12Resource* written; // unordered access views: the desktop texture
     D3D12_CPU_DESCRIPTOR_HANDLE desktop;
 };
-// False for descriptors of anything but a live view of a texture.
+// The format with the hardware's data and number formats, DXGI_FORMAT_UNKNOWN for those the desktop lacks.
+DXGI_FORMAT d3d11_hardware_format(u32 data_format, u32 number_format);
+// False for descriptors of anything but a view of a live texture.
 bool d3d11_texture_view(const u64 descriptor[4], D3d11TextureView* out);
+// The most detailed mip shaders read through a shader resource view, from its next binding on.
+void d3d11_set_view_min_lod(D3d11View* view, f32 min_lod);
 // The console descriptor of a render target view of nothing, for gaps between bound targets.
 D3D12_CPU_DESCRIPTOR_HANDLE d3d11_null_target();
 
@@ -187,6 +214,12 @@ u64 d3d11_buffer_address(const struct D3d11Context* context, const D3d11Resource
 HRESULT WINAPI d3d11_map(struct D3d11Context* self, D3d11Resource* resource, UINT subresource, D3D11_MAP type,
                          UINT flags, D3D11_MAPPED_SUBRESOURCE* out);
 void WINAPI d3d11_unmap(struct D3d11Context* self, D3d11Resource* resource, UINT subresource);
+// How title code finds a dynamic texture in memory.
+struct D3d11MappedLayout {
+    u32 row_pitch;
+    u32 size;
+};
+D3d11MappedLayout d3d11_mapped_layout(const D3D11_TEXTURE2D_DESC& desc);
 // Gives back blocks the GPU is done with.
 void d3d11_give_blocks(D3d11Block* first);
 HRESULT WINAPI d3d11_create_buffer(D3d11Device* self, const D3d11BufferDesc* desc,
@@ -197,10 +230,16 @@ HRESULT WINAPI d3d11_create_texture_2d(D3d11Device* self, const D3d11Texture2dDe
                                        const D3D11_SUBRESOURCE_DATA* data, D3d11Resource** out);
 HRESULT WINAPI d3d11_create_texture_3d(D3d11Device* self, const D3d11Texture3dDesc* desc,
                                        const D3D11_SUBRESOURCE_DATA* data, D3d11Resource** out);
+HRESULT WINAPI d3d11_create_placement_texture_1d(D3d11Device* self, const D3d11Texture1dDesc* desc,
+                                                 u32 tile_mode, u32 pitch, void* memory, D3d11Resource** out);
 HRESULT WINAPI d3d11_create_placement_texture_2d(D3d11Device* self, const D3d11Texture2dDesc* desc,
                                                  u32 tile_mode, u32 pitch, void* memory, D3d11Resource** out);
 HRESULT WINAPI d3d11_create_placement_texture_3d(D3d11Device* self, const D3d11Texture3dDesc* desc,
                                                  u32 tile_mode, u32 pitch, void* memory, D3d11Resource** out);
+// `planes`: where a render target's or depth buffer's samples are, then its metadata.
+HRESULT WINAPI d3d11_create_placement_renderable_texture_2d(D3d11Device* self, const D3d11Texture2dDesc* desc,
+                                                            u32 tile_mode, u32 pitch, void* const planes[4],
+                                                            D3d11Resource** out);
 HRESULT WINAPI d3d11_create_render_target_view(D3d11Device* self, D3d11Resource* resource,
                                                const D3D11_RENDER_TARGET_VIEW_DESC* desc, D3d11View** out);
 HRESULT WINAPI d3d11_create_depth_stencil_view(D3d11Device* self, D3d11Resource* resource,
@@ -242,7 +281,8 @@ struct D3d11State {
         D3d11DepthStencilDesc depth_stencil;
         D3D11_SAMPLER_DESC sampler;
     };
-    u32 id; // of all state objects, shaders and input layouts; from 1
+    D3d11State* next_bias; // rasterizers: the same with other depth biases (d3d11_rasterizer_with_bias)
+    u32 id;                // of all state objects, shaders and input layouts; from 1
 };
 
 enum D3d11SlotKind : u8 {
@@ -267,6 +307,7 @@ struct D3d11Shader {
     void* code; // its container
     usize size;
     u32 id;
+    bool machine_code_only; // its container has no portable bytecode, or some that isn't
     u32 slot_count;
     D3d11ShaderSlot* slots;
 };
@@ -309,9 +350,15 @@ HRESULT WINAPI d3d11_create_query(D3d11Device* self, const D3D11_QUERY_DESC* des
 
 struct D3d11Context {
     D3d11DeviceChild child;
-    // Title code writes hardware commands here itself while there is room. There never is: it calls the
-    // table.
-    u8 command_buffer[0x148];
+    u8 reserved2[0x20];
+    // Where title code writes hardware commands itself while there is room. There never is: it calls the
+    // table. Fast resources that don't ask whether to (see out_of_line) get some (see make_ce_space).
+    u32* batch_at;
+    u32* batch_end;
+    u32* packets_at;
+    u32* packets_low; // no room for a small packet from here on
+    u32* packets_end;
+    u8 reserved3[0x100];
     // Shader state title code sets without a call.
     u32 dirty_flags;
     u32 reserved0;
@@ -329,6 +376,7 @@ struct D3d11Context {
     struct D3d11Allocator* allocator; // the batch's, and maybe the next one's
     ConsoleCommandList* list;         // the batch's
     bool deferred;
+    bool fast_semantics;         // bindings are addresses, and stay as they are when a buffer moves
     bool bundles;                // deferred contexts: its lists are draw bundles, and `list` is null
     u32 index;                   // among all contexts; the immediate one's is 0
     u64 list_number;             // deferred contexts: of the list being recorded, unique
@@ -341,10 +389,10 @@ struct D3d11Context {
     bool waits;          // the queue waits for another context's work, and no submission follows yet
     UINT lz_error;       // DMA contexts: of the last decompression
 };
+static_assert(offsetof(D3d11Context, packets_at) == 0x50, "Direct3D 11 context layout");
 static_assert(offsetof(D3d11Context, dirty_flags) == 0x168, "Direct3D 11 context layout");
 static_assert(offsetof(D3d11Context, out_of_line) == 0x390, "Direct3D 11 context layout");
 static_assert(offsetof(D3d11Context, functions) == 0x3D0, "Direct3D 11 context layout");
-static_assert(offsetof(D3d11Context, batch) == 0xBF8, "Direct3D 11 context layout");
 
 // Inlined setters call the function table instead of writing hardware commands.
 #define D3D11_OUT_OF_LINE_FAST_RESOURCES 0x1
@@ -384,11 +432,17 @@ D3d11Query** d3d11_batch_queries(D3d11Context* context);
 // The blocks to give back when what the context is recording is done.
 D3d11Block** d3d11_batch_blocks(D3d11Context* context);
 
+// `state` with other depth biases, which it keeps.
+D3d11State* d3d11_rasterizer_with_bias(D3d11State* state, s32 depth_bias, f32 slope);
+
 // --- draws and dispatches (d3d11_draw.cpp) -----------------------------------------------------------
 
 extern const ConsoleEntry k_d3d11_draw_entries[];
 extern const u32 k_d3d11_draw_entry_count;
 void d3d11_draw_init();
+// Puts `data` into a texture's subresource.
+void d3d11_update_texture(D3d11Context* context, D3d11Resource* texture, u32 subresource, const void* data,
+                          u32 row_pitch, u32 slice_pitch);
 struct D3d11Bundle;
 D3d11Bundle* d3d11_bundle_start(D3d11Context* context, bool keep);
 void d3d11_bundle_run(D3d11Context* context, const D3d11Bundle* bundle);
@@ -396,12 +450,26 @@ void d3d11_bundle_free(D3d11Bundle* bundle);
 struct D3d11DrawState* d3d11_draw_state_new();
 // Everything bound back to the default (ClearState).
 void d3d11_draw_state_clear(D3d11Context* context);
+// Moves what is bound of `buffer`, whose memory was at `from`, to where it is now.
+void d3d11_buffer_moved(D3d11Context* context, const D3d11Resource* buffer, u64 from);
 // Other work was recorded on the context's list: the next draw or dispatch binds everything again.
 void d3d11_draw_state_unbound(D3d11Context* context);
 // Gives back blocks the GPU is done with.
 void d3d11_give_descriptors(D3d11DescriptorBlock* first);
 bool d3d11_query_take(u32* index);
 void d3d11_query_give(u32 index);
+
+// `format` and `swap` are the hardware's numbers.
+void d3d11_set_index_buffer(D3d11Context* context, u32 format, u32 swap, u64 address);
+// Sets a register of the graphics hardware by its number.
+void d3d11_set_register(D3d11Context* context, u32 number, u32 value);
+void d3d11_use_window_offset(D3d11Context* c, bool use);
+void d3d11_set_rasterizer(D3d11Context* context, D3d11State* state);
+
+// --- interfaces for the console's own software (d3d11_private.cpp) ------------------------------------
+
+// Of the context, or with null of the device. Fails without logging for all other interfaces.
+HRESULT d3d11_query_private(D3d11Context* context, REFIID iid, void** out);
 
 // --- DXGI (d3d11_dxgi.cpp) ---------------------------------------------------------------------------
 
@@ -425,3 +493,4 @@ HRESULT WINAPI DXGIXPresentArray(UINT interval, UINT immediate_threshold, UINT f
                                  D3d11SwapChain* const* swap_chains,
                                  const D3d11PresentParameters* parameters);
 HRESULT WINAPI DXGIXGetFrameStatistics(UINT count, void* statistics);
+HRESULT WINAPI DXGIXSetVLineNotification(UINT counter, UINT line, HANDLE event);

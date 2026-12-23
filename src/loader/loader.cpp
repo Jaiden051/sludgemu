@@ -340,13 +340,9 @@ bool Loader::setup_dll_tls(PeImage* image, IMAGE_TLS_DIRECTORY64* tls, const u8*
         return false;
     }
     u32 slot = 0, capacity = 0;
-    if (!m_tls_donors.acquire(&slot, &capacity)) {
-        LOG_E("loader", "%s has implicit TLS, but no staged TLS donor slot is left", image->name);
-        return false;
-    }
-    if (!tls_template_fits(tmpl_size, zero_fill, capacity)) {
-        LOG_E("loader", "%s needs 0x%x+0x%x bytes of TLS, a donor slot holds 0x%x", image->name, tmpl_size,
-              zero_fill, capacity);
+    if (!m_tls_donors.acquire(tmpl_size, zero_fill, &slot, &capacity)) {
+        LOG_E("loader", "%s needs 0x%x+0x%x bytes of TLS, which no staged TLS donor slot left holds",
+              image->name, tmpl_size, zero_fill);
         return false;
     }
     // The DLL's TLS code reads its slot from AddressOfIndex, so point it at the donor's slot and

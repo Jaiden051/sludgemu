@@ -522,6 +522,9 @@ MIDL_INTERFACE("07020414-b3e9-47c8-a36f-f24e2dc65573")
 SpaceStaticsInterface : public IInspectable {
     virtual HRESULT STDMETHODCALLTYPE GetForUserAsync(IInspectable * user,
                                                       WinRtAsyncInterface * *operation) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetSyncOnDemandForUserAsync(IInspectable * user,
+                                                                  WinRtAsyncInterface * *operation) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetForMachineAsync(WinRtAsyncInterface * *operation) = 0;
 };
 
 struct SpaceStatics : WinRtObject<SpaceStaticsInterface> {
@@ -529,25 +532,35 @@ struct SpaceStatics : WinRtObject<SpaceStaticsInterface> {
     HRESULT STDMETHODCALLTYPE GetForUserAsync(IInspectable* user, WinRtAsyncInterface** operation) override {
         if (!user)
             return E_INVALIDARG;
-        Folder folder;
-        bool opened = open(&folder);
-        *operation =
-            new WinRtAsync(opened ? new Space(folder, user) : nullptr, opened ? S_OK : E_SAVE_NO_ACCESS);
+        SaveOwner owner = {};
+        *operation = FAILED(xuser_save_owner(nullptr, &owner)) ? new WinRtAsync(nullptr, E_SAVE_NO_ACCESS)
+                                                               : open(owner.folder, user);
+        return S_OK;
+    }
+    // There is no other device to sync with.
+    HRESULT STDMETHODCALLTYPE GetSyncOnDemandForUserAsync(IInspectable* user,
+                                                          WinRtAsyncInterface** operation) override {
+        return GetForUserAsync(user, operation);
+    }
+    HRESULT STDMETHODCALLTYPE GetForMachineAsync(WinRtAsyncInterface** operation) override {
+        *operation = open(L"machine", nullptr);
         return S_OK;
     }
 
   private:
-    static bool open(Folder* out);
+    static WinRtAsync* open(const wchar_t* owner, IInspectable* user);
 };
 
-bool SpaceStatics::open(Folder* out) {
+WinRtAsync* SpaceStatics::open(const wchar_t* owner, IInspectable* user) {
     wchar_t saves[MAX_PATH], prefixed[SAVE_PATH_MAX];
-    SaveOwner owner = {};
-    if (!title_data_dir(L"saves", saves, MAX_PATH) || FAILED(xuser_save_owner(nullptr, &owner)))
-        return false;
+    Folder folder;
+    if (!title_data_dir(L"saves", saves, MAX_PATH))
+        return new WinRtAsync(nullptr, E_SAVE_NO_ACCESS);
     swprintf_s(prefixed, L"\\\\?\\%s", saves); // no MAX_PATH limit below
     StoreLock lock;
-    return save_open_provider(prefixed, owner.folder, nullptr, out->root, SAVE_PATH_MAX);
+    if (!save_open_provider(prefixed, owner, nullptr, folder.root, SAVE_PATH_MAX))
+        return new WinRtAsync(nullptr, E_SAVE_NO_ACCESS);
+    return new WinRtAsync(new Space(folder, user));
 }
 
 static SpaceStatics g_space_statics;

@@ -30,8 +30,23 @@ void xma_increment_write_read(u32 index, u32 increment);
 void xma_update_read_buffer(u32 index, u32 buffer, u32 size, bool change_size, bool change_address,
                             u32 address);
 
+// The decoder's registers, for titles that run it without the audio control processor.
+const u32* xma_registers();
+
 // Decodes into every enabled context as far as its input and output allow.
 void xma_run();
+
+// Takes `count` samples from the output ring of a context, decoding what isn't there yet, and copies the one
+// after them as well. Enables the context. Returns how many of `count` there were.
+u32 xma_take(u32 index, u32 count, s16 (*out)[2], u32* channels);
+
+// --- flowgraphs (SHAPE) --------------------------------------------------------------------------
+
+#define SHAPE_SAMPLES 128 // a mix buffer's
+
+void shape_set_contexts(void* src, u32 src_count, void* dma, u32 dma_count, u32 xma_count);
+void shape_increment_dma(u32 index, u32 count, bool read);
+void shape_run_flowgraph(u32 flowgraph, u32 count); // the APU address of `count` commands
 
 // --- whole XMA2 buffers --------------------------------------------------------------------------
 //

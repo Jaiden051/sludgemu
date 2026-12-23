@@ -29,9 +29,11 @@ struct RangeSlot {
     u8* host;
     u16* watch_counts;  // other than placeholder ranges, once tracked: per host page, what protects it
     u64* gpu_read_only; // per page, a bit: GPU read-only (see mem_set_gpu_protection); nullptr while none is
-    u64* committed;     // non-placeholder ranges: 1 bit per HOST_PAGE committed; nullptr if all_committed or none
-    bool all_committed; // non-placeholder ranges: every page committed (no bitmap needed)
-    bool custom_protect; // title called VirtualProtect on this non-placeholder range: fall back to VirtualQuery
+    u64* committed; // non-placeholder ranges: 1 bit per HOST_PAGE committed; nullptr if all_committed or none
+    bool all_committed;  // non-placeholder ranges: every page committed (no bitmap needed)
+    s64 shift;           // MEM_RANGE_SHIFTED: added to an address, the one in the placeholder range
+    bool custom_protect; // title called VirtualProtect on this non-placeholder range: fall back to
+                         // VirtualQuery
 };
 
 #define MAX_RANGES 8192
