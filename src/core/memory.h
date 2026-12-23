@@ -464,10 +464,15 @@ void mem_copy_mapped_2d(u8* dst, u64 dst_pitch, const void* src, u64 src_pitch, 
 // take zeros instead of touching it, which would back the frames of its whole slice.
 bool mem_any_pending(const void* addr, u64 size);
 
-// Called after GPU backing is installed, page mappings change in [base, base + size), or a tracked
-// range is released. Called without memory locks held, possibly from any thread; must be cheap. Listeners are
-// added once each, from one thread at a time.
-typedef void (*MemMappingListener)(const u8* base, u64 size);
+struct MemChange {
+    const u8* base;
+    u64 size;
+};
+// Called after GPU backing is installed, page mappings change, or a tracked range is released, with all the
+// spans one call changed: titles map pages all over in one call, so locks are taken once for all of them.
+// Called without memory locks held, possibly from any thread; must be cheap. Listeners are added once each,
+// from one thread at a time.
+typedef void (*MemMappingListener)(const MemChange* changes, u32 count);
 void mem_add_mapping_listener(MemMappingListener listener);
 
 // Write watches: the memory under [base, base + size) of tracked title memory becomes read-only until
@@ -637,7 +642,8 @@ void mem_set_gpu_protection(const void* base, u64 size, bool read_only);
 // Whether the title made the page at `addr` GPU read-only.
 bool mem_gpu_read_only(const void* addr);
 // Called (no memory locks held) after the GPU protection of pages in [base, base + size) changed.
-void mem_set_gpu_protection_listener(MemMappingListener listener);
+typedef void (*MemProtectionListener)(const u8* base, u64 size);
+void mem_set_gpu_protection_listener(MemProtectionListener listener);
 
 // Changes the host protection used for future mappings in the range containing `addr`. A range given
 // CPU access this way is CPU-accessible from then on (MEM_RANGE_CPU_ACCESS).

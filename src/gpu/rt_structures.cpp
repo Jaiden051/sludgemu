@@ -492,7 +492,7 @@ static void drop(u32 i, u64 address, bool top, ID3D12GraphicsCommandList2* list,
 // not one: it notifies no listener (placeholder and section ranges ignore it outright in
 // hk_VirtualFree; plain ranges decommit without a mapping change), and a structure rebuilt over recommitted
 // memory goes through rt_structure_target as usual.
-static void on_mapping_changed(const u8* base, u64 size) {
+static void drop_structures_in(const u8* base, u64 size) {
     if (!size)
         return;
     u64 lo = (u64)(uintptr_t)base;
@@ -531,6 +531,11 @@ static void on_mapping_changed(const u8* base, u64 size) {
         finish_drop(i);
     }
     ReleaseSRWLockExclusive(&g_rt.lock);
+}
+
+static void on_mapping_changed(const MemChange* changes, u32 count) {
+    for (u32 i = 0; i < count; i++)
+        drop_structures_in(changes[i].base, changes[i].size);
 }
 
 // Registration is claimed before it is published, which is safe only because this runs at device creation

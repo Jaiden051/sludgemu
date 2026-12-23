@@ -887,9 +887,8 @@ static void unmap_removed(TargetTexture* t) {
 }
 
 // Textures over [base, base + size) show other memory now: resolved again before the next submission.
-static void on_mapping_changed(const u8* base, u64 size) {
+static void mapping_changed_locked(const u8* base, u64 size) {
     u64 start = (u64)base, end = start + size;
-    AcquireSRWLockExclusive(&g_targets.lock);
     for (u32 i = lower_bound(end); i > 0; i--) {
         TargetTexture* t = g_targets.entries[i - 1];
         if (t->start + g_targets.max_size <= start)
@@ -906,6 +905,12 @@ static void on_mapping_changed(const u8* base, u64 size) {
         t->stale = true;
         InterlockedIncrement(&g_targets.stale);
     }
+}
+
+static void on_mapping_changed(const MemChange* changes, u32 count) {
+    AcquireSRWLockExclusive(&g_targets.lock);
+    for (u32 i = 0; i < count; i++)
+        mapping_changed_locked(changes[i].base, changes[i].size);
     ReleaseSRWLockExclusive(&g_targets.lock);
 }
 

@@ -2149,14 +2149,17 @@ void tracking_committed(const RangeSlot* s, u64 lo, u64 hi) {
     ReleaseSRWLockShared(&g_track.lock);
 }
 
-void tracking_mapping_changed(const u8* base, u64 size) {
+void tracking_mapping_changed(const MemChange* changes, u32 count) {
     if (g_track.live) {
         VaRunList runs;
         StripeTrack stripe_track;
         AcquireSRWLockShared(&g_mem.range_lock);
         AcquireSRWLockExclusive(&g_track.lock);
         InterlockedIncrement64(&g_serve.generation);
-        end_watches_reporting_in((u64)base, (u64)base + size, false, &runs);
+        for (u32 i = 0; i < count; i++) {
+            u64 start = (u64)changes[i].base;
+            end_watches_reporting_in(start, start + changes[i].size, false, &runs);
+        }
         mark_runs_in_flight(runs, &stripe_track, IN_FLIGHT_RELAX);
         publish_live_empty();
         ReleaseSRWLockExclusive(&g_track.lock);

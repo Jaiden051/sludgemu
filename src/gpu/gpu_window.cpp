@@ -1462,7 +1462,7 @@ static void mirror_remove(u64 start, u64 end) {
 
 // Title mappings changed: translations over those pages may lead to the wrong frames, or memory
 // that is gone. Drop them (the next access translates again) and close the private windows there.
-static void on_mapping_changed(const u8* base, u64 size) {
+static void drop_windows_in(const u8* base, u64 size) {
     u64 start = (u64)base, end = (u64)base + size;
     mirror_remove(start, end);
     AcquireSRWLockExclusive(&g_windows.lock);
@@ -1484,6 +1484,11 @@ static void on_mapping_changed(const u8* base, u64 size) {
     if (dropped && InterlockedIncrement(&g_generation) == 0)
         InterlockedIncrement(&g_generation);
     ReleaseSRWLockExclusive(&g_windows.lock);
+}
+
+static void on_mapping_changed(const MemChange* changes, u32 count) {
+    for (u32 i = 0; i < count; i++)
+        drop_windows_in(changes[i].base, changes[i].size);
 }
 
 void gpu_window_init() {

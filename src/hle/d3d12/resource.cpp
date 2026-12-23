@@ -963,7 +963,7 @@ D3D12_RESOURCE_ALLOCATION_INFO console_resource_allocation_info(const D3D12_RESO
 
 static volatile long g_buf_map_epoch = 1;
 
-static void on_buf_mapping_changed(const u8*, u64) {
+static void on_buf_mapping_changed(const MemChange*, u32) {
     if (InterlockedIncrement(&g_buf_map_epoch) == 0)
         InterlockedIncrement(&g_buf_map_epoch);
 }

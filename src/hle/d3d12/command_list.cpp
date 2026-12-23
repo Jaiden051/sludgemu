@@ -489,8 +489,9 @@ static_assert(ROOT_VIEW_REACH == (1ull << ROOT_VIEW_EPOCH_SHIFT), "root view epo
 static volatile u64 g_root_views[1u << ROOT_VIEW_CACHE_BITS];
 static volatile long g_root_view_listener_added;
 
-static void on_root_view_mapping_changed(const u8* base, u64 size) {
-    root_view_epoch_bump_range(&g_root_view_epochs, (u64)(uintptr_t)base, size);
+static void on_root_view_mapping_changed(const MemChange* changes, u32 count) {
+    for (u32 i = 0; i < count; i++)
+        root_view_epoch_bump_range(&g_root_view_epochs, (u64)changes[i].base, changes[i].size);
 }
 
 static u64 root_address(ConsoleCommandList* self, u64 address, u64 reach, GpuAccess access) {

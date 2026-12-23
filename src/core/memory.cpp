@@ -2607,11 +2607,18 @@ void mem_add_mapping_listener(MemMappingListener listener) {
     InterlockedExchange(&g_mem.mapping_listener_count, n + 1); // publishes the entry
 }
 
-static void notify_mapping_changed(const u8* base, u64 size) {
-    tracking_mapping_changed(base, size); // other frames there now
+static void notify_mappings_changed(const MemChange* changes, u32 count) {
+    if (!count)
+        return;
+    tracking_mapping_changed(changes, count); // other frames there now
     long n = g_mem.mapping_listener_count;
     for (long i = 0; i < n; i++)
-        g_mem.mapping_listeners[i](base, size);
+        g_mem.mapping_listeners[i](changes, count);
+}
+
+static void notify_mapping_changed(const u8* base, u64 size) {
+    MemChange change = {base, size};
+    notify_mappings_changed(&change, 1);
 }
 
 bool mem_is_tracked(const void* addr) {
@@ -2780,9 +2787,9 @@ static void add_range(u8* base, u64 size, u32 flags, u32 protect, u64 xflags, Me
 
 // --- GPU protection ------------------------------------------------------------------------------------
 
-static MemMappingListener volatile g_gpu_protection_listener;
+static MemProtectionListener volatile g_gpu_protection_listener;
 
-void mem_set_gpu_protection_listener(MemMappingListener listener) {
+void mem_set_gpu_protection_listener(MemProtectionListener listener) {
     g_gpu_protection_listener = listener;
 }
 
@@ -2837,7 +2844,7 @@ void mem_set_gpu_protection(const void* base, u64 size, bool read_only) {
         }
     }
     ReleaseSRWLockExclusive(&g_mem.range_lock);
-    MemMappingListener listener = g_gpu_protection_listener;
+    MemProtectionListener listener = g_gpu_protection_listener;
     if (mapped && listener)
         listener((const u8*)start, end - start);
 }
@@ -3445,13 +3452,9 @@ bool mem_map_physical(void* va, u64 count, const u64* pfns) {
 bool mem_map_physical_scatter(void* const* vas, u64 count, const u64* pfns) {
     // Entries at consecutive addresses form spans, which map_span_locked turns into runs. The changed
     // part of each span is noted for the listeners, called once the range lock is released.
-    struct Change {
-        const u8* base;
-        u64 size;
-    };
-    Change local[16];
-    Change* changes = local;
-    u64 change_count = 0, change_capacity = ARRAY_COUNT(local);
+    MemChange local[64];
+    MemChange* changes = local;
+    u32 change_count = 0, change_capacity = ARRAY_COUNT(local);
     AcquireSRWLockExclusive(&g_mem.range_lock);
     tracking_ranges_changed();
     bool ok = true;
@@ -3464,10 +3467,10 @@ bool mem_map_physical_scatter(void* const* vas, u64 count, const u64* pfns) {
         if (ok && changed) {
             if (change_count == change_capacity) {
                 change_capacity *= 2;
-                Change* grown = (Change*)malloc(change_capacity * sizeof(Change));
+                MemChange* grown = (MemChange*)malloc(change_capacity * sizeof(MemChange));
                 if (!grown)
                     FATAL("out of memory mapping pages");
-                memcpy(grown, changes, change_count * sizeof(Change));
+                memcpy(grown, changes, change_count * sizeof(MemChange));
                 if (changes != local)
                     free(changes);
                 changes = grown;
@@ -3479,8 +3482,7 @@ bool mem_map_physical_scatter(void* const* vas, u64 count, const u64* pfns) {
     }
     ReleaseSRWLockExclusive(&g_mem.range_lock);
     // Spans before a failed one did change.
-    for (u64 i = 0; i < change_count; i++)
-        notify_mapping_changed(changes[i].base, changes[i].size);
+    notify_mappings_changed(changes, change_count);
     if (changes != local)
         free(changes);
     return ok;

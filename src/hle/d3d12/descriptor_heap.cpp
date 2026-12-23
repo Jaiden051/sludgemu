@@ -556,7 +556,7 @@ static void unwatch_heap(ConsoleDescriptorHeap* heap) {
     heap->writable_page_base = 0;
 }
 
-static void on_heap_mapping_changed(const u8* base, u64 size) {
+static void drop_writable_pages_in(const u8* base, u64 size) {
     if (!size)
         return;
     u64 lo = (u64)base;
@@ -581,6 +581,11 @@ static void on_heap_mapping_changed(const u8* base, u64 size) {
             InterlockedExchangePointer((void* volatile*)&heap->writable_pages[pg], nullptr);
     }
     ReleaseSRWLockShared(&g_heaps.lock);
+}
+
+static void on_heap_mapping_changed(const MemChange* changes, u32 count) {
+    for (u32 i = 0; i < count; i++)
+        drop_writable_pages_in(changes[i].base, changes[i].size);
 }
 
 static u8* resolve_writable_page(ConsoleDescriptorHeap* heap, u32 pg) {

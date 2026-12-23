@@ -2294,12 +2294,7 @@ static void drain_pt_watch_inbox_locked() {
     grow_watch_drain_locked(n * 2 > PT_WATCH_INBOX_MIN ? n * 2 : PT_WATCH_INBOX_MIN);
 }
 
-static void on_mapping_changed(const u8* base, u64 size) {
-    if (!g_pt.live)
-        return;
-    AcquireSRWLockExclusive(&g_pt.lock);
-    drain_pt_watch_inbox_locked();
-    u64 start = (u64)base;
+static void mapping_changed_locked(u64 start, u64 size) {
     stale_range(start, size);
     // A range of graphics memory released (and maybe another made at its address since): its units and
     // their tiles go. Nothing maps them any more once all of its pages are stale.
@@ -2318,6 +2313,15 @@ static void on_mapping_changed(const u8* base, u64 size) {
         memmove(sec, sec + 1, (g_pt.sections.count - at - 1) * sizeof(SectionUnits));
         g_pt.sections.count--;
     }
+}
+
+static void on_mapping_changed(const MemChange* changes, u32 count) {
+    if (!g_pt.live)
+        return;
+    AcquireSRWLockExclusive(&g_pt.lock);
+    drain_pt_watch_inbox_locked();
+    for (u32 i = 0; i < count; i++)
+        mapping_changed_locked((u64)changes[i].base, changes[i].size);
     ReleaseSRWLockExclusive(&g_pt.lock);
 }
 

@@ -22,11 +22,13 @@ int g_failures = 0;
 // State the callbacks write is volatile, and so are accesses through aliases: callbacks run from the
 // fault handler in the middle of a plain store or load, which optimized builds otherwise move or fold.
 static volatile u32 g_notifications = 0;
+static volatile u32 g_notified_calls = 0;
 static const u8* volatile g_last_notified = nullptr;
 
-static void on_mapping_changed(const u8* base, u64) {
-    g_notifications = g_notifications + 1;
-    g_last_notified = base;
+static void on_mapping_changed(const MemChange* changes, u32 count) {
+    g_notifications = g_notifications + count;
+    g_notified_calls = g_notified_calls + 1;
+    g_last_notified = changes[count - 1].base;
 }
 
 static bool range_is_free(const u8* base, u64 size) {
@@ -1245,6 +1247,20 @@ static void test_runs_and_remaps() {
     CHECK(mem_backing_block(base + 11 * PAGE, &block));
     CHECK(block.base == base + 8 * PAGE && block.size == 4 * PAGE && block.host == mem_physical_ptr(run[4]));
 
+    // Pages all over in one call: listeners hear of all of them at once. A page named twice ends up with
+    // the last frame, also when that is the one it had.
+    void* apart_vas[4] = {base + 5 * PAGE, base + 7 * PAGE, base + 9 * PAGE, base + 7 * PAGE};
+    u64 apart[4] = {MEM_INVALID_PFN, MEM_INVALID_PFN, MEM_INVALID_PFN, other[0]};
+    notified = g_notifications;
+    u32 notified_calls = g_notified_calls;
+    CHECK(mem_map_physical_scatter(apart_vas, 4, apart));
+    CHECK(g_notifications == notified + 4 && g_notified_calls == notified_calls + 1);
+    CHECK(!mem_backing_block(base + 5 * PAGE, &block) && !mem_backing_block(base + 9 * PAGE, &block));
+    CHECK(shows_frame(base + 7 * PAGE, other[0]));
+    CHECK(mem_map_physical_scatter(again_vas, 8, again));
+    for (u32 i = 0; i < 8; i++)
+        CHECK(shows_frame(base + (4 + i) * PAGE, i == 3 ? other[0] : run[i]));
+
     // Separately mapped views whose frames continue the sequence form one block; a view whose
     // frames don't starts a new one. Mapping a frame also mapped elsewhere (an alias) notifies only
     // the alias's address: listeners such as the acceleration-structure one must not hear about the
@@ -1439,7 +1455,8 @@ static const u8* s_released_host;
 static u32 s_released_state;
 static bool s_released_known;
 
-static void on_range_released(const u8* base, u64) {
+static void on_range_released(const MemChange* changes, u32) {
+    const u8* base = changes[0].base;
     if (base != s_released_base)
         return;
     void* alloc;

@@ -280,7 +280,7 @@ void tracking_view_mapped(const RangeSlot* s, u32 first_page, u32 count, u32 rea
 void tracking_committed(const RangeSlot* s, u64 lo, u64 hi);
 // [base, base + size) shows other memory now: watches reporting there end, unreported (mapping
 // listeners mark what is there). No locks held.
-void tracking_mapping_changed(const u8* base, u64 size);
+void tracking_mapping_changed(const MemChange* changes, u32 count);
 // `s` is being released: its watches and traps go. Range lock held exclusively.
 void tracking_range_released(RangeSlot* s);
 // Frame ID `id` was freed: it is nobody's to take any more. Phys lock held.

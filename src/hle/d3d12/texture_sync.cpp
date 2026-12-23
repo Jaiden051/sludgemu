@@ -1556,11 +1556,8 @@ static void report_refused() {
 
 static void linear_plan_invalidate_mapping(LinearPlan* lp);
 
-void texture_sync_mark(u64 address, u64 size, TextureMarkReason reason) {
+static void mark_range_locked(u64 address, u64 size, TextureMarkReason reason) {
     u64 end = address + size;
-    u64 ref_base = 0, ref_size = 0;
-    AcquireSRWLockExclusive(&g_sync.lock);
-    bool refused_cpu = drain_inboxes_locked(&ref_base, &ref_size);
     u32 newly_marked = 0;
     sync_span_index_for_each_overlap(&g_sync.span_index, address, end, [&](const SyncSpanItem& it) {
         SyncEntry& e = *(SyncEntry*)it.payload;
@@ -1594,12 +1591,25 @@ void texture_sync_mark(u64 address, u64 size, TextureMarkReason reason) {
     });
     if (newly_marked >= 16)
         note_hot_mark_locked(address, size, (u8)reason, newly_marked);
+}
+
+static void mark_ranges(const MemChange* ranges, u32 count, TextureMarkReason reason) {
+    u64 ref_base = 0, ref_size = 0;
+    AcquireSRWLockExclusive(&g_sync.lock);
+    bool refused_cpu = drain_inboxes_locked(&ref_base, &ref_size);
+    for (u32 i = 0; i < count; i++)
+        mark_range_locked((u64)ranges[i].base, ranges[i].size, reason);
     ReleaseSRWLockExclusive(&g_sync.lock);
     // Every mark reason can publish new contents to held-back work (watch/placed/mips marks reach
     // here through the inboxes drained above as well as direct calls): bump for all of them.
     texture_sync_note_release();
     report_refused_cpu(refused_cpu, ref_base, ref_size);
     report_refused();
+}
+
+void texture_sync_mark(u64 address, u64 size, TextureMarkReason reason) {
+    MemChange range = {(const u8*)address, size};
+    mark_ranges(&range, 1, reason);
 }
 
 void texture_sync_mark_resource(ConsoleResource* r, TextureMarkReason reason, bool only_if_gpu_written) {
@@ -1758,12 +1768,12 @@ static void trace_mapping(const u8* base, u64 size) {
     ReleaseSRWLockShared(&g_sync.lock);
 }
 
-static void on_mapping_changed(const u8* base, u64 size) {
+static void on_mapping_changed(const MemChange* changes, u32 count) {
     if (InterlockedIncrement(&g_sync.map_epoch) == 0)
         InterlockedIncrement(&g_sync.map_epoch);
-    if (g_trace.width)
-        trace_mapping(base, size);
-    texture_sync_mark((u64)base, size, TEX_MARK_MAP);
+    for (u32 i = 0; g_trace.width && i < count; i++)
+        trace_mapping(changes[i].base, changes[i].size);
+    mark_ranges(changes, count, TEX_MARK_MAP);
 }
 
 // A device finished writing [base, base + size): every texture there has new contents. A CPU write
