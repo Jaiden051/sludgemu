@@ -1284,5 +1284,5 @@ struct ConsolePageBatch {
     const ConsolePageRange* ranges;
 };
 #define PAGE_MAPPING_FLAG_2MB_PAGES 0x2
-HRESULT console_copy_page_mappings(u64 destination, u32 range_count, const ConsolePageRange* ranges, u64 pool,
-                                   u32 pool_pages, u32 flags);
+HRESULT console_copy_page_mappings(u32 batch_count, const ConsolePageBatch* batches, u64 pool, u32 pool_pages,
+                                   u32 flags);

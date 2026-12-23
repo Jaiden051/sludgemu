@@ -61,78 +61,94 @@ HRESULT console_unregister_page_pool(HANDLE handle) {
     return registered ? S_OK : E_INVALIDARG;
 }
 
-// Maps pool frames at the destination right away: titles change mappings of memory the GPU is done
-// with (they wait on fences first), so doing it on the CPU timeline keeps the order that matters.
-HRESULT console_copy_page_mappings(u64 destination, u32 range_count, const ConsolePageRange* ranges, u64 pool,
-                                   u32 pool_pages, u32 flags) {
-    if (!ranges && range_count)
-        return E_INVALIDARG;
+// The frames a range puts at consecutive pages (`unit` of ours to one of the call's), written to `frames`:
+// MEM_INVALID_PFN where it unmaps.
+static bool range_frames(const ConsolePageRange& r, u64 pool, u32 pool_pages, u64 unit, u64* frames) {
+    u64 pages = (u64)r.page_count * unit;
+    if (r.type == PAGE_RANGE_NULL) {
+        for (u64 k = 0; k < pages; k++)
+            frames[k] = MEM_INVALID_PFN;
+        return true;
+    }
+    if (r.type != PAGE_RANGE_INCREMENTING && r.type != PAGE_RANGE_CONSTANT)
+        return false;
+    u64 needed = r.type == PAGE_RANGE_CONSTANT ? 1 : r.page_count;
+    if ((u64)r.first_page + needed > pool_pages)
+        return false;
+    const void* source = (const void*)(pool + (((u64)r.first_page * unit) << MEM_PAGE_SHIFT));
+    if (!mem_frames_at(source, needed * unit, frames))
+        return false;
+    for (u64 k = needed * unit; k < pages; k++)
+        frames[k] = frames[k % unit]; // the one page, again and again
+    return true;
+}
+
+// Lists the pages of all batches in the order the call names them, with the frame each gets: a page named
+// twice ends up with the last. False if a range is invalid.
+static bool list_pages(u32 batch_count, const ConsolePageBatch* batches, u64 pool, u32 pool_pages, u64 unit,
+                       void** pages, u64* frames, u64* page_count) {
+    u64 n = 0;
+    for (u32 b = 0; b < batch_count; b++) {
+        u64 dest = batches[b].destination;
+        for (u32 i = 0; i < batches[b].range_count; i++) {
+            const ConsolePageRange& r = batches[b].ranges[i];
+            u64 count = (u64)r.page_count * unit;
+            if (r.type != PAGE_RANGE_SKIP && count) {
+                if (!range_frames(r, pool, pool_pages, unit, frames + n))
+                    return false;
+                for (u64 k = 0; k < count; k++)
+                    pages[n++] = (void*)(dest + (k << MEM_PAGE_SHIFT));
+            }
+            dest += count << MEM_PAGE_SHIFT;
+        }
+    }
+    *page_count = n;
+    return true;
+}
+
+// Changes the mappings right away: titles change mappings of memory the GPU is done with (they wait on
+// fences first), so doing it on the CPU timeline keeps the order that matters. Ranges are often a page
+// each, all over the pool's address space: they all go in one call, whose locks and listeners cost
+// more than its pages.
+HRESULT console_copy_page_mappings(u32 batch_count, const ConsolePageBatch* batches, u64 pool, u32 pool_pages,
+                                   u32 flags) {
     const u64 unit = (flags & PAGE_MAPPING_FLAG_2MB_PAGES) ? MiB(2) / MEM_PAGE_SIZE : 1; // our pages per page
-    {
-        u64 total = 0;
-        for (u32 i = 0; i < range_count; i++)
-            total += (u64)ranges[i].page_count * unit;
-        if (texture_sync_trace_overlaps(destination, total << MEM_PAGE_SHIFT)) {
+    u64 total = 0;
+    for (u32 b = 0; b < batch_count; b++) {
+        const ConsolePageBatch& batch = batches[b];
+        if (!batch.ranges && batch.range_count)
+            return E_INVALIDARG;
+        u64 span = 0;
+        for (u32 i = 0; i < batch.range_count; i++)
+            span += (u64)batch.ranges[i].page_count * unit;
+        total += span;
+        if (texture_sync_trace_overlaps(batch.destination, span << MEM_PAGE_SHIFT)) {
             LOG_I("d3d12",
                   "texture trace: page mapping copy to 0x%llx from pool 0x%llx (%u pages), flags 0x%x, %u "
                   "ranges:",
-                  destination, pool, pool_pages, flags, range_count);
-            for (u32 i = 0; i < range_count && i < 32; i++)
-                LOG_I("d3d12", "texture trace:   type %u, pool page %u, %u pages", ranges[i].type,
-                      ranges[i].first_page, ranges[i].page_count);
+                  batch.destination, pool, pool_pages, flags, batch.range_count);
+            for (u32 i = 0; i < batch.range_count && i < 32; i++)
+                LOG_I("d3d12", "texture trace:   type %u, pool page %u, %u pages", batch.ranges[i].type,
+                      batch.ranges[i].first_page, batch.ranges[i].page_count);
         }
     }
-    u64 dest = destination;
-    u64* frames = nullptr;
-    u64 frames_capacity = 0;
-    HRESULT result = S_OK;
-    for (u32 i = 0; i < range_count && SUCCEEDED(result); i++) {
-        const ConsolePageRange& r = ranges[i];
-        u64 pages = (u64)r.page_count * unit;
-        u64 bytes = pages << MEM_PAGE_SHIFT;
-        switch (r.type) {
-        case PAGE_RANGE_SKIP:
-            break;
-        case PAGE_RANGE_NULL:
-            if (!mem_map_physical((void*)dest, pages, nullptr))
-                result = E_INVALIDARG;
-            break;
-        case PAGE_RANGE_INCREMENTING:
-        case PAGE_RANGE_CONSTANT: {
-            u64 needed = r.type == PAGE_RANGE_CONSTANT ? 1 : r.page_count;
-            if ((u64)r.first_page + needed > pool_pages) {
-                result = E_INVALIDARG;
-                break;
-            }
-            if (pages > frames_capacity) {
-                u64* grown = (u64*)realloc(frames, pages * sizeof(u64));
-                if (!grown) {
-                    result = E_OUTOFMEMORY;
-                    break;
-                }
-                frames = grown;
-                frames_capacity = pages;
-            }
-            const void* source = (const void*)(pool + (((u64)r.first_page * unit) << MEM_PAGE_SHIFT));
-            if (!mem_frames_at(source, needed * unit, frames)) {
-                result = E_INVALIDARG;
-                break;
-            }
-            for (u64 k = unit; r.type == PAGE_RANGE_CONSTANT && k < pages; k++)
-                frames[k] = frames[k % unit]; // the one page, again and again
-            if (!mem_map_physical((void*)dest, pages, frames))
-                result = E_INVALIDARG;
-            break;
-        }
-        default:
-            result = E_INVALIDARG;
-            break;
-        }
-        dest += bytes;
-    }
-    free(frames);
-    if (FAILED(result))
-        LOG_W("d3d12", "page mapping copy to 0x%llx from pool 0x%llx (%u pages) failed (0x%08lx)",
-              destination, pool, pool_pages, (unsigned long)result);
-    return result;
+    if (!total)
+        return S_OK;
+
+    // Per page: its address and the frame it gets.
+    u64 few[2 * 256];
+    u64* memory = total <= 256 ? few : (u64*)malloc(total * 2 * sizeof(u64));
+    if (!memory)
+        return E_OUTOFMEMORY;
+    void** pages = (void**)memory;
+    u64* frames = memory + total;
+    u64 count = 0;
+    bool ok = list_pages(batch_count, batches, pool, pool_pages, unit, pages, frames, &count) &&
+              mem_map_physical_scatter(pages, count, frames);
+    if (memory != few)
+        free(memory);
+    if (!ok)
+        LOG_W("d3d12", "a page mapping copy (%u batches, pool 0x%llx, %u pages) failed", batch_count, pool,
+              pool_pages);
+    return ok ? S_OK : E_INVALIDARG;
 }

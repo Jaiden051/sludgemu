@@ -879,15 +879,17 @@ static HRESULT WINAPI queue_copy_page_mappings_x(ConsoleCommandQueue*, D3D12_GPU
                                                  UINT range_count, const ConsolePageRange* ranges,
                                                  D3D12_GPU_VIRTUAL_ADDRESS pool, UINT pool_pages,
                                                  UINT flags) {
+    ConsolePageBatch batch = {destination, range_count, ranges};
     submit_group_finish();
-    return console_copy_page_mappings(destination, range_count, ranges, pool, pool_pages, flags);
+    return console_copy_page_mappings(1, &batch, pool, pool_pages, flags);
 }
 
 static HRESULT WINAPI queue_clear_page_mappings_x(ConsoleCommandQueue*, D3D12_GPU_VIRTUAL_ADDRESS destination,
                                                   UINT page_count, UINT flags) {
     ConsolePageRange r = {PAGE_RANGE_NULL, 0, page_count};
+    ConsolePageBatch batch = {destination, 1, &r};
     submit_group_finish();
-    return console_copy_page_mappings(destination, 1, &r, 0, 0, flags);
+    return console_copy_page_mappings(1, &batch, 0, 0, flags);
 }
 
 static HRESULT WINAPI queue_copy_page_mappings_batch_x(ConsoleCommandQueue*, UINT batch_count,
@@ -897,14 +899,7 @@ static HRESULT WINAPI queue_copy_page_mappings_batch_x(ConsoleCommandQueue*, UIN
     if (!batches && batch_count)
         return E_INVALIDARG;
     submit_group_finish();
-    HRESULT result = S_OK;
-    for (UINT i = 0; i < batch_count; i++) {
-        HRESULT hr = console_copy_page_mappings(batches[i].destination, batches[i].range_count,
-                                                batches[i].ranges, pool, pool_pages, flags);
-        if (FAILED(hr))
-            result = hr;
-    }
-    return result;
+    return console_copy_page_mappings(batch_count, batches, pool, pool_pages, flags);
 }
 
 // Lists submitted per desktop call; longer submissions are split, which keeps their order.
