@@ -243,16 +243,19 @@ struct ServeThread {
     ServeCacheEntry cache[SERVE_CACHE];
 };
 
+// Every such store reads the client, the generation and the epoch, on many threads at once: each has cache
+// lines of its own, so that a change of one (or another thread's flight) doesn't make the others miss.
 static struct {
-    u32 client; // whose watches are passed this way; 0: nobody's
+    alignas(64) u32 client; // whose watches are passed this way; 0: nobody's
     ThreadSlot thread;
-    volatile LONG64 flights[SERVE_THREADS * FLIGHT_STRIDE]; // stores in flight: the page's canonical address | 1
-    ServeThread* volatile threads[SERVE_THREADS];
+    // Stores in flight: the page's canonical address | 1.
+    alignas(64) volatile LONG64 flights[SERVE_THREADS * FLIGHT_STRIDE];
+    alignas(64) ServeThread* volatile threads[SERVE_THREADS];
     volatile long thread_count;
     // Anything a remembered answer depends on changed: watches, taken pages, mappings (bumped with the
     // tracking lock or the range lock held exclusively).
-    volatile LONG64 generation;
-    volatile LONG64 epoch; // the client took its reports (mem_served_reports_taken)
+    alignas(64) volatile LONG64 generation;
+    alignas(64) volatile LONG64 epoch; // the client took its reports (mem_served_reports_taken)
 } g_serve;
 
 // Waits for the stores in flight to pages of `spans` (canonical, just marked taken) to be done and
