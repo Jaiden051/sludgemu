@@ -328,6 +328,8 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/xgameruntime/package.cpp
     hle/xgameruntime/store.cpp
     hle/xgameruntime/services.cpp
+    hle/xgameruntime/text_entry.h
+    hle/xgameruntime/text_entry.cpp
 
     platform/window.h
     platform/window.cpp

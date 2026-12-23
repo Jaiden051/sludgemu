@@ -6,6 +6,7 @@
 #include "hle/input/gameinput.h"
 #include "hle/input/hid_pad.h"
 #include "hle/input/pad_script.h"
+#include "hle/xgameruntime/text_entry.h"
 #include "hle/xgameruntime/user.h"
 
 #include <stddef.h>
@@ -327,6 +328,16 @@ static bool visible_kinds(u32* kinds) {
         return true;
     *kinds &= ~(GI_KIND_KEYBOARD | GI_KIND_MOUSE);
     return *kinds != 0;
+}
+
+// The kinds the title can read now: the system keyboard takes the keys while it is open.
+static bool readable_kinds(u32* kinds) {
+    if (text_entry_open() && (*kinds & GI_KIND_KEYBOARD)) {
+        *kinds &= ~GI_KIND_KEYBOARD;
+        if (!*kinds)
+            return false;
+    }
+    return visible_kinds(kinds);
 }
 
 static bool gamepad_state_active(const GiGamepadState& s) {
@@ -743,7 +754,7 @@ static HRESULT WINAPI gi_GetCurrentReading(WrapperGameInput*, u32 input_kind, vo
     if (!reading)
         return E_POINTER;
     *reading = nullptr;
-    if (!visible_kinds(&input_kind))
+    if (!readable_kinds(&input_kind))
         return GI_E_READING_NOT_FOUND;
 
     if (device == &g_virtual_gamepad) {
@@ -797,7 +808,7 @@ static HRESULT WINAPI gi_GetNextReading(WrapperGameInput*, void* ref_reading, u3
     if (!ref_reading)
         return E_INVALIDARG;
 
-    if (!visible_kinds(&input_kind))
+    if (!readable_kinds(&input_kind))
         return GI_E_READING_NOT_FOUND;
 
     if (is_virtual_reading(ref_reading)) {
@@ -831,7 +842,7 @@ static HRESULT WINAPI gi_GetPreviousReading(WrapperGameInput*, void* ref_reading
     if (!ref_reading)
         return E_INVALIDARG;
 
-    if (!visible_kinds(&input_kind))
+    if (!readable_kinds(&input_kind))
         return GI_E_READING_NOT_FOUND;
 
     if (is_virtual_reading(ref_reading)) {

@@ -49,6 +49,9 @@ keyboard nor a mouse. With `--kbm` the title gets both as such, and the
 keyboard no longer plays the controller: use it with titles that support
 keyboard or mouse on the console. Controllers keep working.
 
+When a title opens the console's on-screen keyboard, sludgemu shows a text box:
+type, then press Enter to accept or Esc to cancel. This needs `--kbm` too.
+
 The mouse is hidden and held inside the window while the title has the focus.
 `Alt+Tab` or the settings panel (`Home`) releases it. sludgemu keeps its own
 shortcuts (`F11`, `F12`, `Alt+Enter` and the overlay keys).

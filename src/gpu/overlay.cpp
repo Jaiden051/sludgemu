@@ -13,6 +13,7 @@
 #include "common/str.h"
 #include "gpu/achievement_ui.h"
 #include "hle/xgameruntime/achievements.h"
+#include "hle/xgameruntime/text_entry.h"
 #include "gpu/gpu.h"
 #include "gpu/overlay_telemetry.h"
 #include "generated/overlay_icon.h" // build-time RGBA pixels of sludgemu32.png (src/CMakeLists.txt)
@@ -1144,6 +1145,41 @@ static void build_panel(OverlayBackdrop& backdrop) {
         save_edits();
 }
 
+// The system keyboard's box (hle/xgameruntime/text_entry.h), which the window thread types into.
+static void build_text_entry() {
+    const TextEntry* e = text_entry_lock();
+    if (e) {
+        ImGuiIO& io = ImGui::GetIO();
+        f32 w = fminf(ui(520.0f), io.DisplaySize.x * 0.9f);
+        ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always,
+                                ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowSize(ImVec2(w, 0));
+        ImGui::SetNextWindowBgAlpha(0.95f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, ui(10.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(ui(18.0f), ui(16.0f)));
+        ImGui::Begin("##text-entry", nullptr,
+                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings);
+        ImGui::PushTextWrapPos(0.0f);
+        if (!e->title.empty()) {
+            ImGui::PushFont(g_overlay.font_semibold, 0.0f);
+            ImGui::TextUnformatted(e->title.c_str());
+            ImGui::PopFont();
+        }
+        if (!e->description.empty())
+            ImGui::TextColored(rgba(k_col_dim), "%s", e->description.c_str());
+        ImGui::Separator();
+        std::string shown = e->password ? std::string(e->length, '*') : e->text;
+        shown += fmod(ImGui::GetTime(), 1.0) < 0.5 ? "|" : " ";
+        ImGui::TextUnformatted(shown.c_str());
+        ImGui::Separator();
+        ImGui::TextDisabled("Enter: OK    Esc: Cancel");
+        ImGui::PopTextWrapPos();
+        ImGui::End();
+        ImGui::PopStyleVar(2);
+    }
+    text_entry_unlock();
+}
+
 static void build_ui(OverlayBackdrop& backdrop) {
     OverlayState* g = &g_overlay;
     if (g->active)
@@ -1152,10 +1188,12 @@ static void build_ui(OverlayBackdrop& backdrop) {
         build_panel(backdrop);
     if (achievement_toast_active())
         achievement_toast(g->font_semibold);
+    if (text_entry_open())
+        build_text_entry();
 }
 
 bool overlay_active() {
-    return !g_overlay.failed && (g_overlay.active || g_overlay.panel || achievement_toast_active());
+    return !g_overlay.failed && (g_overlay.active || g_overlay.panel || achievement_toast_active() || text_entry_open());
 }
 
 void overlay_presented(u64 now_us) {
