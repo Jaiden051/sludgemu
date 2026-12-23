@@ -31,10 +31,27 @@ static const D3d11Class k_depth_stencil_class = {"ID3D11DepthStencilState", k_de
                                                  ARRAY_COUNT(k_depth_stencil_iids), nullptr};
 static const D3d11Class k_sampler_class = {"ID3D11SamplerState", k_sampler_iids, ARRAY_COUNT(k_sampler_iids),
                                            nullptr};
-static const D3d11Class k_query_class = {"ID3D11Query", k_query_iids, ARRAY_COUNT(k_query_iids), nullptr};
+
+static bool is_occlusion(const D3D11_QUERY_DESC& d) {
+    return d.Query == D3D11_QUERY_OCCLUSION || d.Query == D3D11_QUERY_OCCLUSION_PREDICATE;
+}
+
+static void query_destroy(void* object) {
+    if (is_occlusion(((D3d11Query*)object)->desc))
+        d3d11_query_give(((D3d11Query*)object)->index);
+}
+static const D3d11Class k_query_class = {"ID3D11Query", k_query_iids, ARRAY_COUNT(k_query_iids),
+                                         query_destroy};
+
+static volatile long g_last_id;
+
+static u32 next_id() {
+    return (u32)InterlockedIncrement(&g_last_id);
+}
 
 static void shader_destroy(void* object) {
     free(((D3d11Shader*)object)->code);
+    free(((D3d11Shader*)object)->slots);
 }
 static const D3d11Class k_shader_class = {"ID3D11Shader", k_child_iids, ARRAY_COUNT(k_child_iids),
                                           shader_destroy};
@@ -50,7 +67,9 @@ static const D3d11Class k_input_layout_class = {"ID3D11InputLayout", k_child_iid
 // --- state objects -----------------------------------------------------------------------------------
 
 static D3d11State* new_state(const D3d11Class* klass, void* const* table) {
-    return (D3d11State*)d3d11_alloc_child(sizeof(D3d11State), klass, table);
+    D3d11State* s = (D3d11State*)d3d11_alloc_child(sizeof(D3d11State), klass, table);
+    s->id = next_id();
+    return s;
 }
 
 HRESULT WINAPI d3d11_create_blend_state1(D3d11Device*, const D3D11_BLEND_DESC1* desc, D3d11State** out) {
@@ -133,13 +152,120 @@ HRESULT WINAPI d3d11_create_sampler_state_x(D3d11Device*, const u64 desc[2], D3d
 HRESULT WINAPI d3d11_create_sampler_state(D3d11Device*, const D3D11_SAMPLER_DESC* desc, D3d11State** out) {
     if (!desc || !out)
         return E_INVALIDARG;
+    // As the hardware's descriptor: titles take it from the object, and bindings hold only that.
+    static const u8 k_clamps[] = {0, 0, 1, 2, 6, 3}; // by D3D11_TEXTURE_ADDRESS_MODE
+    auto clamp = [](u32 mode) { return (u64)(mode < ARRAY_COUNT(k_clamps) ? k_clamps[mode] : 0); };
+    auto lod = [](f32 v) { return (u64)(v <= 0.0f ? 0.0f : v >= 15.99f ? 4095.0f : v * 256.0f); };
+    u32 filter = desc->Filter;
+    bool anisotropic = (filter & 0x55) == D3D11_FILTER_ANISOTROPIC;
+    u64 ratio = 0;
+    while (anisotropic && ratio < 4 && 2u << ratio <= desc->MaxAnisotropy)
+        ratio++;
+    u64 mag = (filter & 0x4 ? 1 : 0) + (anisotropic ? 2 : 0);
+    u64 min = (filter & 0x10 ? 1 : 0) + (anisotropic ? 2 : 0);
+    u64 border = desc->BorderColor[0] > 0.5f ? 2 : desc->BorderColor[3] > 0.5f ? 1 : 0;
     D3d11State* s = new_state(&k_sampler_class, g_state_table);
     s->sampler = *desc;
+    s->descriptor[0] = clamp(desc->AddressU) | clamp(desc->AddressV) << 3 | clamp(desc->AddressW) << 6 |
+                       ratio << 9 | (u64)((desc->ComparisonFunc - 1) & 7) << 12 |
+                       (u64)((filter >> 7) >= 2 ? (filter >> 7) - 1 : 0) << 29 | lod(desc->MinLOD) << 32 |
+                       lod(desc->MaxLOD) << 44;
+    s->descriptor[1] = ((u32)(s32)(desc->MipLODBias * 256.0f) & 0x3FFF) | mag << 20 | min << 22 |
+                       (u64)(filter & 1 ? 2 : 1) << 26 | border << 62;
     *out = s;
     return S_OK;
 }
 
 // --- shaders, input layouts and queries --------------------------------------------------------------
+
+// Tokens of the shader bytecode (d3d12TokenizedProgramFormat.hpp).
+#define TOKEN_OPCODE(t)           ((t) & 0x7FF)
+#define TOKEN_LENGTH(t)           ((t) >> 24 & 0x7F)
+#define TOKEN_DIMENSION(t)        ((t) >> 11 & 0x1F)
+#define TOKEN_CUSTOM_DATA         53
+#define TOKEN_DCL_RESOURCE        88
+#define TOKEN_DCL_CONSTANT_BUFFER 89
+#define TOKEN_DCL_SAMPLER         90
+#define TOKEN_DCL_UAV_TYPED       156
+#define TOKEN_DCL_UAV_RAW         157
+#define TOKEN_DCL_UAV_STRUCTURED  158
+#define TOKEN_DCL_RESOURCE_RAW    161
+#define TOKEN_DCL_RESOURCE_STRUCT 162
+#define TOKEN_SAMPLER_COMPARISON  1
+#define TOKEN_UAV_COUNTER         0x00800000
+
+// The registers the shader in container `code` declares.
+static void read_slots(D3d11Shader* s) {
+    // By the bytecode's resource dimension, from buffers to cube arrays; those the desktop's views have.
+    static const u8 k_srv[] = {0, 1, 2, 4, 6, 8, 9, 3, 5, 7, 10};
+    static const u8 k_uav[] = {0, 1, 2, 4, 6, 8, 0, 3, 5, 7, 0};
+    const u32* file = (const u32*)s->code;
+    usize words = s->size / 4;
+    if (words < 8 || memcmp(file, "DXBC", 4) != 0)
+        return;
+    const u32* tokens = nullptr;
+    usize count = 0;
+    for (u32 i = 0; i < file[7] && 8 + i < words; i++) {
+        usize at = file[8 + i] / 4;
+        if (at + 4 <= words && (!memcmp(&file[at], "SHEX", 4) || !memcmp(&file[at], "SHDR", 4))) {
+            tokens = &file[at + 2];
+            count = words - at - 2 < tokens[1] ? words - at - 2 : tokens[1];
+        }
+    }
+    u32 capacity = 0;
+    for (usize i = 2; i + 1 < count;) {
+        u32 t = tokens[i];
+        u32 length = TOKEN_OPCODE(t) == TOKEN_CUSTOM_DATA ? tokens[i + 1] : TOKEN_LENGTH(t);
+        if (!length || i + length > count)
+            break;
+        const u32* d = &tokens[i];
+        i += length;
+        D3d11ShaderSlot slot = {};
+        switch (TOKEN_OPCODE(t)) {
+        case TOKEN_DCL_CONSTANT_BUFFER:
+            slot.kind = D3D11_SLOT_CONSTANTS;
+            slot.size = length > 3 ? d[3] * 16 : 0;
+            break;
+        case TOKEN_DCL_SAMPLER:
+            slot.kind = D3D11_SLOT_SAMPLER;
+            slot.comparison = (TOKEN_DIMENSION(t) & 0xF) == TOKEN_SAMPLER_COMPARISON;
+            break;
+        case TOKEN_DCL_RESOURCE:
+            slot.kind = D3D11_SLOT_VIEW;
+            slot.dimension = TOKEN_DIMENSION(t) < ARRAY_COUNT(k_srv) ? k_srv[TOKEN_DIMENSION(t)] : 0;
+            break;
+        case TOKEN_DCL_RESOURCE_STRUCT:
+            slot.size = length > 3 ? d[3] : 0;
+            [[fallthrough]];
+        case TOKEN_DCL_RESOURCE_RAW:
+            slot.kind = D3D11_SLOT_VIEW;
+            break;
+        case TOKEN_DCL_UAV_TYPED:
+            slot.kind = D3D11_SLOT_UNORDERED_VIEW;
+            slot.dimension = TOKEN_DIMENSION(t) < ARRAY_COUNT(k_uav) ? k_uav[TOKEN_DIMENSION(t)] : 0;
+            break;
+        case TOKEN_DCL_UAV_STRUCTURED:
+            slot.size = length > 3 ? d[3] : 0;
+            slot.counter = (t & TOKEN_UAV_COUNTER) != 0;
+            [[fallthrough]];
+        case TOKEN_DCL_UAV_RAW:
+            slot.kind = D3D11_SLOT_UNORDERED_VIEW;
+            break;
+        default:
+            continue;
+        }
+        if (length < 3)
+            continue;
+        slot.index = (u8)d[2];
+        if (s->slot_count == capacity) {
+            capacity = capacity ? capacity * 2 : 16;
+            s->slots = (D3d11ShaderSlot*)realloc(s->slots, capacity * sizeof(D3d11ShaderSlot));
+            if (!s->slots)
+                FATAL("out of memory creating a shader");
+        }
+        s->slots[s->slot_count++] = slot;
+    }
+}
 
 HRESULT WINAPI d3d11_create_shader(D3d11Device*, const void* code, SIZE_T size, void*, D3d11Shader** out) {
     if (!code || !size)
@@ -152,6 +278,8 @@ HRESULT WINAPI d3d11_create_shader(D3d11Device*, const void* code, SIZE_T size, 
         FATAL("out of memory creating a shader of %zu bytes", size);
     memcpy(s->code, code, size);
     s->size = size;
+    s->id = next_id();
+    read_slots(s);
     *out = s;
     return S_OK;
 }
@@ -171,8 +299,10 @@ HRESULT WINAPI d3d11_create_input_layout(D3d11Device*, const D3D11_INPUT_ELEMENT
                           e.AlignedByteOffset,
                           (D3D12_INPUT_CLASSIFICATION)e.InputSlotClass,
                           e.InstanceDataStepRate};
+        l->buffer_mask |= 1u << (e.InputSlot % D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT);
     }
     l->count = count;
+    l->id = next_id();
     *out = l;
     return S_OK;
 }
@@ -181,6 +311,10 @@ HRESULT WINAPI d3d11_create_query(D3d11Device*, const D3D11_QUERY_DESC* desc, D3
     if (!desc || !out)
         return E_INVALIDARG;
     D3d11Query* q = (D3d11Query*)d3d11_alloc_child(sizeof(D3d11Query), &k_query_class, g_query_table);
+    if (is_occlusion(*desc) && !d3d11_query_take(&q->index)) {
+        d3d11_release(q);
+        return E_OUTOFMEMORY;
+    }
     q->desc = *desc;
     *out = q;
     return S_OK;

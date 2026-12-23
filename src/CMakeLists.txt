@@ -290,6 +290,7 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/xg/xg_xs.cpp
     hle/xg/xg_xs.h
     hle/d3d11/d3d11_context.cpp
+    hle/d3d11/d3d11_draw.cpp
     hle/d3d11/d3d11_dxgi.cpp
     hle/d3d11/d3d11_objects.cpp
     hle/d3d11/d3d11_objects.h
@@ -378,6 +379,8 @@ function(sludge_shader target hlsl entry profile name)
 endfunction()
 sludge_shader(sludgemu gpu/shaders/present.hlsl vs_main vs_6_0 present_vs)
 sludge_shader(sludgemu gpu/shaders/present.hlsl ps_main ps_6_0 present_ps)
+sludge_shader(sludgemu gpu/shaders/mip.hlsl vs_main vs_6_0 mip_vs)
+sludge_shader(sludgemu gpu/shaders/mip.hlsl ps_main ps_6_0 mip_ps)
 sludge_shader(sludgemu gpu/shaders/untile.hlsl cs_main cs_6_0 untile_cs)
 sludge_shader(sludgemu gpu/shaders/untile.hlsl cs_main cs_6_0 untile_mixed_cs UNTILE_MIXED)
 sludge_shader(sludgemu gpu/shaders/untile.hlsl cs_retile cs_6_0 retile_uint_cs RETILE_UINT)

@@ -1271,6 +1271,23 @@ static ID3D12Resource* texture_srv(ConsoleDevice* self, const ConsoleResource* r
     return desktop;
 }
 
+void write_texture_srv(ConsoleDevice* self, ConsoleResource* resource,
+                       const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    const ConsoleResource* r = console_resource_backing(resource);
+    D3D12_SHADER_RESOURCE_VIEW_DESC d = desc ? *desc : whole_texture_srv(r->desc);
+    bool cube = d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE;
+    srv_cube_as_array(&d); // what cubes are checked as
+    ID3D12Resource* desktop = texture_srv(self, r, &d);
+    if (cube && desktop) {
+        D3D12_TEXCUBE_ARRAY_SRV a = d.TextureCubeArray;
+        d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+        d.TextureCube = {a.MostDetailedMip, a.MipLevels, a.ResourceMinLODClamp};
+    } else if (cube) {
+        d = null_srv(D3D12_SRV_DIMENSION_TEXTURECUBE);
+    }
+    self->desktop->CreateShaderResourceView(desktop, &d, dest);
+}
+
 // Texture views go through view records (see view_records.h). Console descriptors hold what they view by
 // themselves: titles release a texture's resource object and keep using views of it (its memory is still
 // theirs). The record keeps the texture, and with it the desktop texture, while slots or copies of them
@@ -1360,6 +1377,37 @@ static ID3D12Resource* depth_twin_uav(ConsoleResource* r, D3D12_UNORDERED_ACCESS
     return twin;
 }
 
+// The desktop texture an unordered access view of `r` writes, with the view's format made desktop's; or
+// nullptr with `d` made a null view.
+static ID3D12Resource* texture_uav(ConsoleDevice* self, ConsoleResource* r,
+                                   D3D12_UNORDERED_ACCESS_VIEW_DESC* d) {
+    ID3D12Resource* desktop = texture_view_target(r);
+    // Depth textures lose UAV access on desktop: their UAV views write their twins.
+    bool twin = desktop && console_texture_loses_uav(r->desc);
+    if (twin)
+        desktop = depth_twin_uav(r, d);
+    else if (desktop && (!(desktop->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
+                         !texture_plane_ok(self->desktop, r, desktop, uav_plane(*d), d->Format)))
+        desktop = nullptr;
+    if (!desktop || (!twin && !texture_view_format(r, d->Format, false, &d->Format))) {
+        *d = null_uav(d->ViewDimension);
+        return nullptr;
+    }
+    if (!twin)
+        d->Format = format_desktop_uav(d->Format); // sRGB textures with UAV access are typeless on desktop
+    return desktop;
+}
+
+ID3D12Resource* write_texture_uav(ConsoleDevice* self, ConsoleResource* resource,
+                                  const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
+                                  D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    ConsoleResource* r = console_resource_backing(resource);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC d = desc ? *desc : whole_texture_uav(r->desc);
+    ID3D12Resource* desktop = texture_uav(self, r, &d);
+    self->desktop->CreateUnorderedAccessView(desktop, nullptr, &d, dest);
+    return desktop;
+}
+
 void WINAPI device_create_unordered_access_view(ConsoleDevice* self, void* resource, void* counter,
                                                 const void* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
     PtTrackedWrites tracked_writes; // stores through the view note eager units (gpu/eager_units.h)
@@ -1387,20 +1435,7 @@ void WINAPI device_create_unordered_access_view(ConsoleDevice* self, void* resou
     bool image = r != nullptr;
     if (image)
         shadow_texture_uav(r->desc, r->gpu_address, d, bits);
-    ID3D12Resource* desktop = texture_view_target(r);
-    // Depth textures lose UAV access on desktop: their UAV views write their twins.
-    bool twin = desktop && console_texture_loses_uav(r->desc);
-    if (twin)
-        desktop = depth_twin_uav(r, &d);
-    else if (desktop && (!(desktop->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
-                         !texture_plane_ok(self->desktop, r, desktop, uav_plane(d), d.Format)))
-        desktop = nullptr;
-    if (!desktop || (!twin && !texture_view_format(r, d.Format, false, &d.Format))) {
-        desktop = nullptr;
-        d = null_uav(d.ViewDimension);
-    } else if (!twin) {
-        d.Format = format_desktop_uav(d.Format); // sRGB textures with UAV access are typeless on desktop
-    }
+    ID3D12Resource* desktop = texture_uav(self, r, &d);
     ViewKey key;
     texture_view_key(slot, SHADOW_VIEW_UAV, d.ViewDimension, d.Format, r, desktop, bits, image, &key);
     view_key_uav(d, &key);

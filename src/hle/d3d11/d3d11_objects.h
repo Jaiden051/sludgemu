@@ -90,6 +90,7 @@ struct D3d11Resource {
     };
     ConsoleResource* d3d12; // textures
     u32 state;              // textures: the D3D12_RESOURCE_STATES the immediate context left it in
+    u32 use_hint;           // textures: where a deferred context's list last had it among its own
     u64 owned_attributes;   // buffers whose memory the runtime allocated
 };
 static_assert(offsetof(D3d11Resource, dimension) == 0x40, "Direct3D 11 resource layout");
@@ -124,10 +125,33 @@ struct D3d11View {
     void* memory;
     u64 reserved1;
 
-    D3D12_CPU_DESCRIPTOR_HANDLE target; // render target and depth views: their console descriptor
+    D3D12_CPU_DESCRIPTOR_HANDLE target;           // render target and depth views: their console descriptor
+    D3D12_CPU_DESCRIPTOR_HANDLE read_only_target; // depth views: one shaders can read the texture beside
     bool depth;
+    bool read_only;     // depth views that write neither depth nor stencil
+    DXGI_FORMAT format; // shader resource views of textures
+    u32 slot;           // views shaders read or write textures through: their desktop view, plus one
 };
 static_assert(offsetof(D3d11View, target) == 0x60, "Direct3D 11 view layout");
+
+// The descriptors shader resource and unordered access views have here. Title code copies them by value, so
+// they name what they view by themselves:
+// - buffers: the hardware's address, stride and record count, then the DXGI format of typed views and the
+//   number of the view's append counter (0: none);
+// - textures: 0, 0, D3D11_TEXTURE_DESCRIPTOR and a number d3d11_texture_view knows the view by.
+#define D3D11_TEXTURE_DESCRIPTOR       0x5445585455524521ull
+#define D3D11_DESCRIPTOR_ADDRESS_MASK  0xFFFFFFFFFFFFull
+#define D3D11_DESCRIPTOR_COUNTER_SHIFT 32
+
+struct D3d11TextureView {
+    D3d11Resource* resource;
+    ID3D12Resource* written; // unordered access views: the desktop texture
+    D3D12_CPU_DESCRIPTOR_HANDLE desktop;
+};
+// False for descriptors of anything but a live view of a texture.
+bool d3d11_texture_view(const u64 descriptor[4], D3d11TextureView* out);
+// The console descriptor of a render target view of nothing, for gaps between bound targets.
+D3D12_CPU_DESCRIPTOR_HANDLE d3d11_null_target();
 
 // What GetDescriptor answers for the title to compose views from; opaque to it.
 struct D3d11ResourceDescriptor {
@@ -151,10 +175,12 @@ HRESULT WINAPI d3d11_create_render_target_view(D3d11Device* self, D3d11Resource*
                                                const D3D11_RENDER_TARGET_VIEW_DESC* desc, D3d11View** out);
 HRESULT WINAPI d3d11_create_depth_stencil_view(D3d11Device* self, D3d11Resource* resource,
                                                const D3D11_DEPTH_STENCIL_VIEW_DESC* desc, D3d11View** out);
-HRESULT WINAPI d3d11_create_shader_resource_view(D3d11Device* self, D3d11Resource* resource, const void* desc,
+HRESULT WINAPI d3d11_create_shader_resource_view(D3d11Device* self, D3d11Resource* resource,
+                                                 const D3D11_SHADER_RESOURCE_VIEW_DESC* desc,
                                                  D3d11View** out);
 HRESULT WINAPI d3d11_create_unordered_access_view(D3d11Device* self, D3d11Resource* resource,
-                                                  const void* desc, D3d11View** out);
+                                                  const D3D11_UNORDERED_ACCESS_VIEW_DESC* desc,
+                                                  D3d11View** out);
 // Writes the hardware descriptor of a view into the title's memory, which offsets and binds it itself.
 void WINAPI d3d11_compose_view(D3d11Device* self, const D3d11ResourceDescriptor* resource,
                                const D3d11HardwareViewDesc* desc, u64 out[4]);
@@ -186,23 +212,49 @@ struct D3d11State {
         D3d11DepthStencilDesc depth_stencil;
         D3D11_SAMPLER_DESC sampler;
     };
+    u32 id; // of all state objects, shaders and input layouts; from 1
+};
+
+enum D3d11SlotKind : u8 {
+    D3D11_SLOT_CONSTANTS,
+    D3D11_SLOT_VIEW,
+    D3D11_SLOT_UNORDERED_VIEW,
+    D3D11_SLOT_SAMPLER
+};
+
+// A register a shader declares.
+struct D3d11ShaderSlot {
+    D3d11SlotKind kind;
+    u8 index;
+    u8 dimension; // views: the D3D12_SRV_DIMENSION or D3D12_UAV_DIMENSION; 0 for raw and structured buffers
+    bool counter; // structured buffers with an append counter
+    bool comparison; // samplers
+    u32 size;        // constant buffers: bytes; structured buffers: the stride
 };
 
 struct D3d11Shader {
     D3d11DeviceChild child;
     void* code; // its container
     usize size;
+    u32 id;
+    u32 slot_count;
+    D3d11ShaderSlot* slots;
 };
 
 struct D3d11InputLayout {
     D3d11DeviceChild child;
     D3D12_INPUT_ELEMENT_DESC elements[D3D11_IA_VERTEX_INPUT_STRUCTURE_ELEMENT_COUNT];
     u32 count;
+    u32 buffer_mask; // the vertex buffer slots they name
+    u32 id;
 };
 
 struct D3d11Query {
     D3d11DeviceChild child;
     D3D11_QUERY_DESC desc;
+    u32 index;               // occlusion queries: in the query heap
+    volatile u64 submission; // the one that ends it (0: not submitted yet)
+    D3d11Query* next;        // of those a batch ends
 };
 
 void d3d11_state_init();
@@ -246,6 +298,7 @@ struct D3d11Context {
     struct D3d11Batch* batch; // recorded on
     ConsoleCommandList* list; // the batch's
     bool deferred;
+    struct D3d11DrawState* draw; // what draws and dispatches use (d3d11_draw.cpp)
 
     // The immediate context's only:
     ConsoleCommandQueue* queue;
@@ -274,6 +327,35 @@ bool d3d11_submission_done(const D3d11Context* context, u64 submission);
 void d3d11_retire(ConsoleResource* resource);
 // Has the texture in D3D12 state `state` for the work recorded next.
 void d3d11_use(D3d11Context* context, D3d11Resource* texture, u32 state);
+
+// Records that all later work waits for all earlier work and sees what it wrote.
+void d3d11_full_barrier(D3d11Context* context);
+
+// A block of a shader-visible descriptor heap.
+struct D3d11DescriptorBlock {
+    D3d11DescriptorBlock* next;
+    ID3D12DescriptorHeap* heap;
+    u32 first;
+    u32 used;
+};
+// The blocks taken for what the context is recording, the newest first; and its queries that ended.
+D3d11DescriptorBlock** d3d11_batch_descriptors(D3d11Context* context);
+D3d11Query** d3d11_batch_queries(D3d11Context* context);
+
+// --- draws and dispatches (d3d11_draw.cpp) -----------------------------------------------------------
+
+extern const ConsoleEntry k_d3d11_draw_entries[];
+extern const u32 k_d3d11_draw_entry_count;
+void d3d11_draw_init();
+struct D3d11DrawState* d3d11_draw_state_new();
+// Everything bound back to the default (ClearState).
+void d3d11_draw_state_clear(D3d11Context* context);
+// Other work was recorded on the context's list: the next draw or dispatch binds everything again.
+void d3d11_draw_state_unbound(D3d11Context* context);
+// Gives back blocks the GPU is done with.
+void d3d11_give_descriptors(D3d11DescriptorBlock* first);
+bool d3d11_query_take(u32* index);
+void d3d11_query_give(u32 index);
 
 // --- DXGI (d3d11_dxgi.cpp) ---------------------------------------------------------------------------
 

@@ -64,6 +64,15 @@ void write_record_view(const ViewKey& key, D3D12_CPU_DESCRIPTOR_HANDLE dest);
 void write_null_view(D3D12_DESCRIPTOR_HEAP_TYPE type, u32 kind, u32 dimension,
                      D3D12_CPU_DESCRIPTOR_HANDLE dest);
 
+// Write the desktop view of a console texture for shaders that aren't translated, whose view dimensions are the
+// desktop's (cubes stay cubes). A null view where the texture can't be viewed so. The second one returns the
+// desktop texture it views.
+void write_texture_srv(ConsoleDevice* self, ConsoleResource* resource,
+                       const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest);
+ID3D12Resource* write_texture_uav(ConsoleDevice* self, ConsoleResource* resource,
+                                  const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
+                                  D3D12_CPU_DESCRIPTOR_HANDLE dest);
+
 void WINAPI device_create_constant_buffer_view(ConsoleDevice* self,
                                                const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
                                                D3D12_CPU_DESCRIPTOR_HANDLE dest);

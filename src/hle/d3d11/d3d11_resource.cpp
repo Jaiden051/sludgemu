@@ -8,6 +8,8 @@
 
 #include "common/log.h"
 #include "gpu/console_layout.h"
+#include "gpu/formats.h"
+#include "gpu/gpu.h"
 #include "hle/d3d12/views.h"
 #include "hle/xg/xg_xs.h"
 #include "hle/xmem/xmem.h"
@@ -131,7 +133,7 @@ static D3D12_RESOURCE_DESC1 desc_2d(D3D11_TEXTURE2D_DESC* d) {
     o.DepthOrArraySize = (u16)d->ArraySize;
     o.MipLevels = (u16)d->MipLevels;
     o.Format = d->Format;
-    o.SampleDesc = d->SampleDesc;
+    o.SampleDesc.Count = d->SampleDesc.Count; // the quality is of coverage samples, which the desktop lacks
     o.Flags = (D3D12_RESOURCE_FLAGS)xg_resource_flags(d->BindFlags, d->MiscFlags);
     return o;
 }
@@ -277,10 +279,107 @@ static void give_target(TargetViews* views, D3D12_CPU_DESCRIPTOR_HANDLE handle) 
     ReleaseSRWLockExclusive(&views->lock);
 }
 
+D3D12_CPU_DESCRIPTOR_HANDLE d3d11_null_target() {
+    static SRWLOCK s_lock = SRWLOCK_INIT;
+    static D3D12_CPU_DESCRIPTOR_HANDLE s_target;
+    AcquireSRWLockExclusive(&s_lock);
+    if (!s_target.ptr && SUCCEEDED(take_target(&g_render_targets, &s_target))) {
+        D3D12_RENDER_TARGET_VIEW_DESC d = {DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RTV_DIMENSION_TEXTURE2D};
+        device_create_render_target_view(g_d3d11_device->d3d12, nullptr, &d, s_target);
+    }
+    ReleaseSRWLockExclusive(&s_lock);
+    return s_target;
+}
+
+// Desktop descriptors of texture views, and what they view. A number a title still has of a view it released
+// finds nothing: numbers hold how often their slot was given back.
+#define TEXTURE_VIEW_BLOCK  1024
+#define TEXTURE_VIEW_BLOCKS 256
+struct TextureViewSlot {
+    D3d11TextureView view; // `resource` is null while free
+    u32 generation;
+    u32 next_free; // plus one
+};
+static SRWLOCK g_texture_view_lock = SRWLOCK_INIT;
+static TextureViewSlot* g_texture_views[TEXTURE_VIEW_BLOCKS];
+static u32 g_texture_view_count;
+static u32 g_texture_view_free; // plus one
+
+static TextureViewSlot* texture_view_slot(u32 index) {
+    return &g_texture_views[index / TEXTURE_VIEW_BLOCK][index % TEXTURE_VIEW_BLOCK];
+}
+
+static bool new_texture_view_block(u32 block) {
+    D3D12_DESCRIPTOR_HEAP_DESC d = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, TEXTURE_VIEW_BLOCK};
+    ID3D12DescriptorHeap* heap; // lives as long as the process
+    if (block == TEXTURE_VIEW_BLOCKS || FAILED(gpu_device()->CreateDescriptorHeap(&d, IID_PPV_ARGS(&heap))))
+        return false;
+    TextureViewSlot* slots = (TextureViewSlot*)calloc(TEXTURE_VIEW_BLOCK, sizeof(TextureViewSlot));
+    if (!slots)
+        FATAL("out of memory creating a view");
+    u32 stride = gpu_device()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    usize first = heap->GetCPUDescriptorHandleForHeapStart().ptr;
+    for (u32 i = 0; i < TEXTURE_VIEW_BLOCK; i++)
+        slots[i].view.desktop.ptr = first + (usize)i * stride;
+    g_texture_views[block] = slots;
+    return true;
+}
+
+// A slot for `view`, a view of a texture, which it names in the view's descriptor.
+static TextureViewSlot* take_texture_view(D3d11View* view) {
+    TextureViewSlot* slot = nullptr;
+    AcquireSRWLockExclusive(&g_texture_view_lock);
+    u32 index = g_texture_view_free;
+    if (index) {
+        slot = texture_view_slot(index - 1);
+        g_texture_view_free = slot->next_free;
+    } else if (g_texture_view_count % TEXTURE_VIEW_BLOCK ||
+               new_texture_view_block(g_texture_view_count / TEXTURE_VIEW_BLOCK)) {
+        index = ++g_texture_view_count;
+        slot = texture_view_slot(index - 1);
+    }
+    ReleaseSRWLockExclusive(&g_texture_view_lock);
+    if (!slot)
+        return nullptr;
+    view->slot = index;
+    view->descriptor[2] = D3D11_TEXTURE_DESCRIPTOR;
+    view->descriptor[3] = (index - 1) | (u64)slot->generation << 32;
+    return slot;
+}
+
+static void give_texture_view(u32 index) {
+    AcquireSRWLockExclusive(&g_texture_view_lock);
+    TextureViewSlot* slot = texture_view_slot(index - 1);
+    slot->view.resource = nullptr;
+    slot->view.written = nullptr;
+    slot->generation++;
+    slot->next_free = g_texture_view_free;
+    g_texture_view_free = index;
+    ReleaseSRWLockExclusive(&g_texture_view_lock);
+}
+
+bool d3d11_texture_view(const u64 descriptor[4], D3d11TextureView* out) {
+    u32 index = (u32)descriptor[3];
+    if (descriptor[2] != D3D11_TEXTURE_DESCRIPTOR || index >= g_texture_view_count)
+        return false;
+    const TextureViewSlot* slot = texture_view_slot(index);
+    *out = slot->view;
+    return slot->generation == (u32)(descriptor[3] >> 32) && out->resource;
+}
+
+#define APPEND_COUNTERS 63                   // views with an append counter there can be at once
+static volatile long long g_append_counters; // those taken
+
 static void view_destroy(void* object) {
     D3d11View* v = (D3d11View*)object;
     if (v->target.ptr)
         give_target(v->depth ? &g_depth_targets : &g_render_targets, v->target);
+    if (v->read_only_target.ptr)
+        give_target(&g_depth_targets, v->read_only_target);
+    if (v->slot)
+        give_texture_view(v->slot);
+    else if (u32 counter = (u32)(v->descriptor[3] >> D3D11_DESCRIPTOR_COUNTER_SHIFT))
+        InterlockedAnd64(&g_append_counters, ~(1ll << (counter - 1)));
     d3d11_release(v->resource);
 }
 
@@ -384,31 +483,189 @@ HRESULT WINAPI d3d11_create_depth_stencil_view(D3d11Device* self, D3d11Resource*
             return E_NOTIMPL;
         }
     }
-    D3D12_CPU_DESCRIPTOR_HANDLE target;
+    D3D12_CPU_DESCRIPTOR_HANDLE target, read_only;
     HRESULT hr = take_target(&g_depth_targets, &target);
     if (FAILED(hr))
         return hr;
-    device_create_depth_stencil_view(self->d3d12, resource->d3d12, desc ? &d : nullptr, target);
+    hr = take_target(&g_depth_targets, &read_only);
+    if (FAILED(hr)) {
+        give_target(&g_depth_targets, target);
+        return hr;
+    }
+    if (!desc) {
+        bool samples = resource->texture2d.desktop.SampleDesc.Count > 1;
+        d.Format = resource->d3d12->desc.Format;
+        d.ViewDimension = samples ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
+    }
     D3d11View* v = new_view(&k_dsv_class, g_view_table, resource);
     v->target = target;
+    v->read_only_target = read_only;
     v->depth = true;
+    device_create_depth_stencil_view(self->d3d12, resource->d3d12, &d, target);
+    D3D12_DSV_FLAGS all = D3D12_DSV_FLAG_READ_ONLY_DEPTH;
+    if (format_info(d.Format).kind == FORMAT_KIND_DEPTH_STENCIL)
+        all |= D3D12_DSV_FLAG_READ_ONLY_STENCIL;
+    v->read_only = (d.Flags & all) == all;
+    d.Flags = all;
+    device_create_depth_stencil_view(self->d3d12, resource->d3d12, &d, read_only);
     *out = v;
     return S_OK;
 }
 
-HRESULT WINAPI d3d11_create_shader_resource_view(D3d11Device*, D3d11Resource* resource, const void*,
+static u32 take_counter() {
+    for (;;) {
+        long long taken = g_append_counters;
+        unsigned long bit;
+        if (!_BitScanForward64(&bit, ~(u64)taken) || bit >= APPEND_COUNTERS) {
+            LOG_W_ONCE("d3d11", "more than %u append buffers at once; the rest don't count", APPEND_COUNTERS);
+            return 0;
+        }
+        if (InterlockedCompareExchange64(&g_append_counters, taken | 1ll << bit, taken) == taken)
+            return bit + 1;
+    }
+}
+
+// The descriptor of a view of `count` elements of a buffer from `first` on: of `format`, or the buffer's own
+// structures without one.
+static void view_buffer(D3d11View* v, DXGI_FORMAT format, u64 first, u32 count, bool raw) {
+    const D3d11Resource* r = v->resource;
+    u32 stride = raw      ? 4
+                 : format ? format_info(format).bytes_per_element
+                          : r->buffer.desktop.StructureByteStride;
+    v->descriptor[0] = (u64)r->memory + first * stride;
+    if (raw || !stride) {
+        v->descriptor[1] = (u64)count * stride;
+    } else {
+        v->descriptor[0] |= (u64)stride << 48;
+        v->descriptor[1] = count;
+        v->descriptor[3] = format;
+    }
+}
+
+static u32 whole_buffer_count(const D3d11Resource* r) {
+    u32 stride = r->buffer.desktop.StructureByteStride;
+    return r->buffer.desktop.ByteWidth / (stride ? stride : 1);
+}
+
+HRESULT WINAPI d3d11_create_shader_resource_view(D3d11Device* self, D3d11Resource* resource,
+                                                 const D3D11_SHADER_RESOURCE_VIEW_DESC* desc,
                                                  D3d11View** out) {
     if (!resource || !out)
         return E_INVALIDARG;
-    *out = new_view(&k_srv_class, g_shader_resource_view_table, resource);
+    D3d11View* v = new_view(&k_srv_class, g_shader_resource_view_table, resource);
+    *out = v;
+    if (resource->dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
+        if (!desc)
+            view_buffer(v, DXGI_FORMAT_UNKNOWN, 0, whole_buffer_count(resource), false);
+        else // both kinds of buffer view start with the same members
+            view_buffer(v, desc->Format, desc->BufferEx.FirstElement, desc->BufferEx.NumElements,
+                        desc->ViewDimension == D3D11_SRV_DIMENSION_BUFFEREX &&
+                            desc->BufferEx.Flags & D3D11_BUFFEREX_SRV_FLAG_RAW);
+        return S_OK;
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
+    if (desc) {
+        DXGI_FORMAT format = resource->d3d12->desc.Format;
+        d.Format = desc->Format ? desc->Format : format;
+        // Views with other texels than the texture's are of which fragment each sample has. Nothing bound
+        // reads as zero, the first fragment, and the desktop resolves its own coverage.
+        if (format_info(d.Format).bytes_per_element < format_info(format).bytes_per_element &&
+            format_info(format).kind == FORMAT_KIND_COLOR) {
+            if (resource->texture2d.desktop.SampleDesc.Count > 1)
+                LOG_W_ONCE("d3d11", "the fragments of multisampled targets read as the first one");
+            return S_OK;
+        }
+        d.ViewDimension = (D3D12_SRV_DIMENSION)desc->ViewDimension; // the same numbers
+        d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        // Views of the stencil read the texture's second plane.
+        u32 plane =
+            d.Format == DXGI_FORMAT_X24_TYPELESS_G8_UINT || d.Format == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT;
+        switch (desc->ViewDimension) {
+        case D3D11_SRV_DIMENSION_TEXTURE2D:
+            d.Texture2D = {desc->Texture2D.MostDetailedMip, desc->Texture2D.MipLevels, plane};
+            break;
+        case D3D11_SRV_DIMENSION_TEXTURE2DARRAY:
+            d.Texture2DArray = {desc->Texture2DArray.MostDetailedMip, desc->Texture2DArray.MipLevels,
+                                desc->Texture2DArray.FirstArraySlice, desc->Texture2DArray.ArraySize, plane};
+            break;
+        case D3D11_SRV_DIMENSION_TEXTURE2DMS:
+            break;
+        case D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY:
+            d.Texture2DMSArray = {desc->Texture2DMSArray.FirstArraySlice, desc->Texture2DMSArray.ArraySize};
+            break;
+        case D3D11_SRV_DIMENSION_TEXTURE3D:
+            d.Texture3D = {desc->Texture3D.MostDetailedMip, desc->Texture3D.MipLevels};
+            break;
+        case D3D11_SRV_DIMENSION_TEXTURECUBE:
+            d.TextureCube = {desc->TextureCube.MostDetailedMip, desc->TextureCube.MipLevels};
+            break;
+        case D3D11_SRV_DIMENSION_TEXTURECUBEARRAY:
+            d.TextureCubeArray = {desc->TextureCubeArray.MostDetailedMip, desc->TextureCubeArray.MipLevels,
+                                  desc->TextureCubeArray.First2DArrayFace, desc->TextureCubeArray.NumCubes};
+            break;
+        default:
+            LOG_W("d3d11", "shader resource views of dimension %d aren't supported", desc->ViewDimension);
+            return S_OK; // reads as nothing bound
+        }
+    }
+    TextureViewSlot* slot = take_texture_view(v);
+    if (!slot) {
+        d3d11_release(v);
+        return E_OUTOFMEMORY;
+    }
+    v->format = desc ? d.Format : resource->d3d12->desc.Format;
+    write_texture_srv(self->d3d12, resource->d3d12, desc ? &d : nullptr, slot->view.desktop);
+    slot->view.resource = resource;
     return S_OK;
 }
 
-HRESULT WINAPI d3d11_create_unordered_access_view(D3d11Device*, D3d11Resource* resource, const void*,
+HRESULT WINAPI d3d11_create_unordered_access_view(D3d11Device* self, D3d11Resource* resource,
+                                                  const D3D11_UNORDERED_ACCESS_VIEW_DESC* desc,
                                                   D3d11View** out) {
     if (!resource || !out)
         return E_INVALIDARG;
-    *out = new_view(&k_uav_class, g_view_table, resource);
+    D3d11View* v = new_view(&k_uav_class, g_view_table, resource);
+    *out = v;
+    if (resource->dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
+        if (!desc) {
+            view_buffer(v, DXGI_FORMAT_UNKNOWN, 0, whole_buffer_count(resource), false);
+            return S_OK;
+        }
+        u32 flags = desc->Buffer.Flags;
+        view_buffer(v, desc->Format, desc->Buffer.FirstElement, desc->Buffer.NumElements,
+                    flags & D3D11_BUFFER_UAV_FLAG_RAW);
+        if (flags & (D3D11_BUFFER_UAV_FLAG_APPEND | D3D11_BUFFER_UAV_FLAG_COUNTER))
+            v->descriptor[3] |= (u64)take_counter() << D3D11_DESCRIPTOR_COUNTER_SHIFT;
+        return S_OK;
+    }
+    D3D12_UNORDERED_ACCESS_VIEW_DESC d = {};
+    if (desc) {
+        d.Format = desc->Format ? desc->Format : resource->d3d12->desc.Format;
+        d.ViewDimension = (D3D12_UAV_DIMENSION)desc->ViewDimension; // the same numbers
+        switch (desc->ViewDimension) {
+        case D3D11_UAV_DIMENSION_TEXTURE2D:
+            d.Texture2D.MipSlice = desc->Texture2D.MipSlice;
+            break;
+        case D3D11_UAV_DIMENSION_TEXTURE2DARRAY:
+            d.Texture2DArray = {desc->Texture2DArray.MipSlice, desc->Texture2DArray.FirstArraySlice,
+                                desc->Texture2DArray.ArraySize};
+            break;
+        case D3D11_UAV_DIMENSION_TEXTURE3D:
+            d.Texture3D = {desc->Texture3D.MipSlice, desc->Texture3D.FirstWSlice, desc->Texture3D.WSize};
+            break;
+        default:
+            LOG_W("d3d11", "unordered access views of dimension %d aren't supported", desc->ViewDimension);
+            return S_OK; // reads as nothing bound
+        }
+    }
+    TextureViewSlot* slot = take_texture_view(v);
+    if (!slot) {
+        d3d11_release(v);
+        return E_OUTOFMEMORY;
+    }
+    slot->view.written =
+        write_texture_uav(self->d3d12, resource->d3d12, desc ? &d : nullptr, slot->view.desktop);
+    slot->view.resource = resource;
     return S_OK;
 }
 

@@ -30,6 +30,8 @@ struct D3d11Batch {
     D3d11Use* uses;       // a deferred context's
     u32 use_count;
     u32 use_capacity;
+    D3d11DescriptorBlock* descriptors;
+    D3d11Query* queries;       // that end in it, until it is submitted
     ConsoleResource** retired; // textures the title let go of while it was recorded
     u32 retired_count;
     u32 retired_capacity;
@@ -118,6 +120,8 @@ static D3d11Batch* take_batch() {
             console_release(b->retired[i]);
         b->retired_count = 0;
         b->next = nullptr;
+        d3d11_give_descriptors(b->descriptors);
+        b->descriptors = nullptr;
         free_command_memory(b->command_memory);
         b->command_memory = nullptr;
         if (FAILED(allocator_reset(b->allocator)) || FAILED(list_reset(b->list, b->allocator, nullptr)))
@@ -168,6 +172,9 @@ static bool anything_recorded(const D3d11Context* self) {
 static void submit_batch(D3d11Context* self, D3d11Batch* batch) {
     queue_execute_command_lists(self->queue, 1, &batch->list);
     batch->submission = ++self->submitted;
+    for (D3d11Query* q = batch->queries; q; q = q->next)
+        q->submission = batch->submission;
+    batch->queries = nullptr;
     queue_signal(self->queue, self->fence, batch->submission);
 }
 
@@ -182,10 +189,23 @@ u64 d3d11_submit(D3d11Context* self) {
     return self->submitted;
 }
 
+D3d11DescriptorBlock** d3d11_batch_descriptors(D3d11Context* self) {
+    return &self->batch->descriptors;
+}
+
+D3d11Query** d3d11_batch_queries(D3d11Context* self) {
+    return &self->batch->queries;
+}
+
 static D3d11Use* find_use(D3d11Batch* batch, D3d11Resource* texture) {
+    u32 hint = texture->use_hint; // other threads' lists write theirs there too
+    if (hint < batch->use_count && batch->uses[hint].texture == texture)
+        return &batch->uses[hint];
     for (u32 i = 0; i < batch->use_count; i++)
-        if (batch->uses[i].texture == texture)
+        if (batch->uses[i].texture == texture) {
+            texture->use_hint = i;
             return &batch->uses[i];
+        }
     return nullptr;
 }
 
@@ -199,6 +219,7 @@ static void add_use(D3d11Batch* batch, D3d11Resource* texture, u32 state) {
         batch->use_capacity = capacity;
     }
     d3d11_add_ref(texture);
+    texture->use_hint = batch->use_count;
     batch->uses[batch->use_count++] = {texture, state, state};
 }
 
@@ -221,6 +242,7 @@ void d3d11_use(D3d11Context* self, D3d11Resource* texture, u32 state) {
     b.Transition.StateBefore = (D3D12_RESOURCE_STATES)*current;
     b.Transition.StateAfter = (D3D12_RESOURCE_STATES)state;
     console_record_resource_barriers(self->list, 1, &b);
+    d3d11_draw_state_unbound(self);
     *current = state;
 }
 
@@ -238,7 +260,7 @@ static const GUID* const k_command_list_iids[] = {&__uuidof(ID3D11DeviceChild), 
 static const D3d11Class k_command_list_class = {"ID3D11CommandList", k_command_list_iids,
                                                 ARRAY_COUNT(k_command_list_iids), command_list_destroy};
 
-static HRESULT WINAPI context_finish_command_list(D3d11Context* self, BOOL, D3d11CommandList** out) {
+static HRESULT WINAPI context_finish_command_list(D3d11Context* self, BOOL restore, D3d11CommandList** out) {
     if (!self->deferred)
         return DXGI_ERROR_INVALID_CALL;
     D3d11Batch* batch = self->batch;
@@ -247,6 +269,8 @@ static HRESULT WINAPI context_finish_command_list(D3d11Context* self, BOOL, D3d1
                                                                &k_command_list_class, g_command_list_table);
     l->batch = batch;
     start_batch(self);
+    if (!restore)
+        d3d11_draw_state_clear(self);
     if (FAILED(hr) || !out) {
         d3d11_release(l);
         return hr;
@@ -255,7 +279,7 @@ static HRESULT WINAPI context_finish_command_list(D3d11Context* self, BOOL, D3d1
     return S_OK;
 }
 
-static void WINAPI context_execute_command_list(D3d11Context* self, D3d11CommandList* list, BOOL) {
+static void WINAPI context_execute_command_list(D3d11Context* self, D3d11CommandList* list, BOOL restore) {
     if (self->deferred || !list) {
         LOG_W_ONCE("d3d11", "a deferred context executing a command list isn't supported");
         return;
@@ -267,6 +291,8 @@ static void WINAPI context_execute_command_list(D3d11Context* self, D3d11Command
     submit_batch(self, batch);
     for (u32 i = 0; i < batch->use_count; i++)
         batch->uses[i].texture->state = batch->uses[i].last;
+    if (!restore)
+        d3d11_draw_state_clear(self);
 }
 
 static D3D11_DEVICE_CONTEXT_TYPE WINAPI context_get_type(D3d11Context* self) {
@@ -281,6 +307,7 @@ static void WINAPI context_clear_render_target_view(D3d11Context* self, D3d11Vie
         return;
     d3d11_use(self, view->resource, D3D12_RESOURCE_STATE_RENDER_TARGET);
     list_clear_render_target_view(self->list, view->target, color, 0, nullptr);
+    d3d11_draw_state_unbound(self);
 }
 
 static void WINAPI context_clear_depth_stencil_view(D3d11Context* self, D3d11View* view, UINT flags,
@@ -290,6 +317,7 @@ static void WINAPI context_clear_depth_stencil_view(D3d11Context* self, D3d11Vie
     d3d11_use(self, view->resource, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     list_clear_depth_stencil_view(self->list, view->target, (D3D12_CLEAR_FLAGS)flags, depth, stencil, 0,
                                   nullptr);
+    d3d11_draw_state_unbound(self);
 }
 
 static void WINAPI context_flush(D3d11Context* self) {
@@ -306,24 +334,27 @@ static UINT64 WINAPI context_insert_fence(D3d11Context* self, UINT flags) {
 
 static void WINAPI context_write_value_bottom_of_pipe(D3d11Context* self, void* destination, UINT value) {
     list_write_32bit_bottom_of_pipe_x(self->list, (u64)destination, value, 0, 0);
+    d3d11_draw_state_unbound(self);
 }
 
 static void WINAPI context_write_timestamp_to_memory(D3d11Context* self, void* destination) {
     list_write_64bit_bottom_of_pipe_x(self->list, (u64)destination, 0, 0, WRITE_BOTTOM_GPU_TIMESTAMP);
+    d3d11_draw_state_unbound(self);
 }
 
 static void WINAPI context_fill_memory_with_value(D3d11Context* self, void* destination, UINT64 size,
                                                   UINT value) {
     list_fill_32bit_x(self->list, (u64)destination, size, value, 0);
+    d3d11_draw_state_unbound(self);
 }
 
 static void WINAPI context_copy_memory_to_memory(D3d11Context* self, void* destination, void* source,
                                                  SIZE_T size) {
     list_copy_memory_to_memory_x(self->list, (u64)destination, (u64)source, size, 0);
+    d3d11_draw_state_unbound(self);
 }
 
-// Later work waits for all earlier work and sees what it wrote.
-static void full_barrier(D3d11Context* self) {
+void d3d11_full_barrier(D3d11Context* self) {
     D3D12_GLOBAL_BARRIER b = {D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON,
                               D3D12_BARRIER_ACCESS_COMMON};
     D3D12_BARRIER_GROUP g = {};
@@ -334,15 +365,15 @@ static void full_barrier(D3d11Context* self) {
 }
 
 static void WINAPI context_insert_wait_until_idle(D3d11Context* self, UINT) {
-    full_barrier(self);
+    d3d11_full_barrier(self);
 }
 
 static void WINAPI context_flush_gpu_caches(D3d11Context* self, D3d11Resource*) {
-    full_barrier(self);
+    d3d11_full_barrier(self);
 }
 
 static void WINAPI context_flush_gpu_cache_range(D3d11Context* self, UINT, void*, SIZE_T) {
-    full_barrier(self);
+    d3d11_full_barrier(self);
 }
 
 // Events for the console's capture tools.
@@ -387,6 +418,8 @@ static D3d11Context* new_context(bool deferred) {
     memcpy(c->functions, g_context_table, sizeof(c->functions));
     c->out_of_line = D3D11_OUT_OF_LINE_FAST_RESOURCES | D3D11_OUT_OF_LINE_FAST_SEMANTICS;
     c->deferred = deferred;
+    c->draw = d3d11_draw_state_new();
+    d3d11_draw_state_clear(c);
     return c;
 }
 
@@ -399,9 +432,14 @@ HRESULT WINAPI d3d11_create_deferred_context(D3d11Device*, UINT, D3d11Context** 
 }
 
 HRESULT d3d11_context_init(D3d11Device* device) {
-    g_context_table =
-        d3d11_build_table("ID3D11DeviceContext", k_d3d11_context_entries,
-                          ARRAY_COUNT(k_d3d11_context_entries), k_context_impl, ARRAY_COUNT(k_context_impl));
+    ConsoleEntry impl[ARRAY_COUNT(k_d3d11_context_entries)];
+    memcpy(impl, k_context_impl, sizeof(k_context_impl));
+    memcpy(impl + ARRAY_COUNT(k_context_impl), k_d3d11_draw_entries,
+           k_d3d11_draw_entry_count * sizeof(ConsoleEntry));
+    g_context_table = d3d11_build_table("ID3D11DeviceContext", k_d3d11_context_entries,
+                                        ARRAY_COUNT(k_d3d11_context_entries), impl,
+                                        ARRAY_COUNT(k_context_impl) + k_d3d11_draw_entry_count);
+    d3d11_draw_init();
     g_command_list_table = d3d11_build_table("ID3D11CommandList", k_d3d11_shader_entries,
                                              ARRAY_COUNT(k_d3d11_shader_entries), nullptr, 0);
     D3d11Context* c = new_context(false);

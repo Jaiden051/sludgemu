@@ -467,7 +467,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     LOG_I("main", "presenting as %s, title memory %llu MiB", console_profile().name,
           console_title_memory() >> 20);
     xmem_init();
-    if (!console_layout_init(console_profile().model))
+    if (!console_layout_init(console_profile().model, title.kernelx))
         return 1;
     hle_init();
     GpuOptions gpu_options = {};

@@ -827,9 +827,9 @@ static bool copy_location(ConsoleCommandList* self, const D3D12_TEXTURE_COPY_LOC
     return true;
 }
 
-static void WINAPI list_copy_texture_region(ConsoleCommandList* self, const D3D12_TEXTURE_COPY_LOCATION* dst,
-                                            UINT x, UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION* src,
-                                            const D3D12_BOX* box) {
+void WINAPI list_copy_texture_region(ConsoleCommandList* self, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x,
+                                     UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION* src,
+                                     const D3D12_BOX* box) {
     ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     D3D12_TEXTURE_COPY_LOCATION d, s;
     list_end_indirect_batch(self);
@@ -850,7 +850,7 @@ static void WINAPI list_copy_texture_region(ConsoleCommandList* self, const D3D1
     }
 }
 
-static void WINAPI list_copy_resource(ConsoleCommandList* self, void* dst, void* src) {
+void WINAPI list_copy_resource(ConsoleCommandList* self, void* dst, void* src) {
     ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     list_end_indirect_batch(self);
     ConsoleResource* dr = (ConsoleResource*)dst;
@@ -899,8 +899,8 @@ static void WINAPI list_copy_resource_x(ConsoleCommandList* self, void* dst, voi
         list_copy_resource(self, dst, src);
 }
 
-static void WINAPI list_resolve_subresource(ConsoleCommandList* self, void* dst, UINT dst_subresource,
-                                            void* src, UINT src_subresource, DXGI_FORMAT format) {
+void WINAPI list_resolve_subresource(ConsoleCommandList* self, void* dst, UINT dst_subresource, void* src,
+                                     UINT src_subresource, DXGI_FORMAT format) {
     list_end_indirect_batch(self);
     u64 base;
     ID3D12Resource* d = list_resource(dst, &base, GPU_WRITE);

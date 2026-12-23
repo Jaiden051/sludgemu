@@ -110,6 +110,19 @@ void WINAPI list_write_64bit_bottom_of_pipe_x(ConsoleCommandList* self, UINT64 d
 void WINAPI list_copy_memory_to_memory_x(ConsoleCommandList* self, UINT64 dst, UINT64 src, UINT64 size,
                                          UINT flags);
 void WINAPI list_fill_32bit_x(ConsoleCommandList* self, UINT64 dst, UINT64 size, UINT value, UINT flags);
+void WINAPI list_om_set_render_targets(ConsoleCommandList* self, UINT count,
+                                       const D3D12_CPU_DESCRIPTOR_HANDLE* targets, BOOL single_range,
+                                       const D3D12_CPU_DESCRIPTOR_HANDLE* depth);
+void WINAPI list_copy_texture_region(ConsoleCommandList* self, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x,
+                                     UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION* src,
+                                     const D3D12_BOX* box);
+void WINAPI list_copy_resource(ConsoleCommandList* self, void* dst, void* src);
+void WINAPI list_resolve_subresource(ConsoleCommandList* self, void* dst, UINT dst_subresource, void* src,
+                                     UINT src_subresource, DXGI_FORMAT format);
+// The desktop address of title memory at `address` for a view that states no size, such as root descriptors:
+// it reaches as far as the title's memory goes, up to a constant buffer's largest size (`constants`) or a few
+// MiB. 0 (logged) outside of GPU-visible memory.
+u64 list_root_view_address(ConsoleCommandList* self, u64 address, GpuAccess access, bool constants = false);
 
 extern const ConsoleEntry k_list_work_entries[];
 extern const u32 k_list_work_entry_count;

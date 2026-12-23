@@ -605,6 +605,10 @@ static u64 root_address(ConsoleCommandList* self, u64 address, u64 reach, GpuAcc
     return result;
 }
 
+u64 list_root_view_address(ConsoleCommandList* self, u64 address, GpuAccess access, bool constants) {
+    return root_address(self, address, constants ? ROOT_CBV_REACH : ROOT_VIEW_REACH, access);
+}
+
 // --- state -------------------------------------------------------------------------------------------
 
 // Console topologies desktop D3D12 lacks (the triangle fan only on some GPUs).
@@ -2019,9 +2023,9 @@ static void WINAPI list_om_set_depth_bounds(ConsoleCommandList* self, FLOAT min,
     self->desktop->OMSetDepthBounds(min, max);
 }
 
-static void WINAPI list_om_set_render_targets(ConsoleCommandList* self, UINT count,
-                                              const D3D12_CPU_DESCRIPTOR_HANDLE* targets, BOOL single_range,
-                                              const D3D12_CPU_DESCRIPTOR_HANDLE* depth) {
+void WINAPI list_om_set_render_targets(ConsoleCommandList* self, UINT count,
+                                       const D3D12_CPU_DESCRIPTOR_HANDLE* targets, BOOL single_range,
+                                       const D3D12_CPU_DESCRIPTOR_HANDLE* depth) {
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     ListState& s = self->state;
     if (count > ARRAY_COUNT(s.render_targets))

@@ -1,0 +1,1901 @@
+// Direct3D 11 state, draws, dispatches and copies. The shaders' containers hold the standard bytecode beside
+// the hardware's, so the desktop driver takes them as they are: pipelines, root signatures and descriptors
+// are the desktop's own, recorded on the desktop list of the context's console list. The title binds
+// resources by the hardware's descriptors, which are read when a draw or dispatch needs them.
+
+#include "hle/d3d11/d3d11_objects.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+#include "common/array.h"
+#include "common/log.h"
+#include "core/memory.h"
+#include "gpu/formats.h"
+#include "gpu/gpu.h"
+#include "gpu/graphics_pipeline.h"
+#include "gpu/page_tables.h"
+#include "gpu/pipeline_book.h"
+#include "hle/d3d12/barriers.h"
+#include "hle/d3d12/views.h"
+#include "shaders/mip_ps.h"
+#include "shaders/mip_vs.h"
+
+// The numbers fast resource setters name stages by.
+enum { STAGE_VERTEX, STAGE_HULL, STAGE_DOMAIN, STAGE_GEOMETRY, STAGE_PIXEL, STAGE_COMPUTE, STAGE_COUNT };
+#define GRAPHICS_STAGES 5
+#define VERTEX_BUFFERS  6 // the same setter's number for vertex buffers
+
+#define CONSTANT_BUFFERS 20
+#define VIEWS            D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT
+#define SAMPLERS         D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT
+#define UNORDERED_VIEWS  D3D11_1_UAV_SLOT_COUNT
+
+// Everything bound by descriptor.
+struct Registers {
+    struct {
+        u64 constant_buffers[CONSTANT_BUFFERS][2];
+        u64 views[VIEWS][4];
+        u64 samplers[SAMPLERS][2];
+        u64 unordered_views[UNORDERED_VIEWS][4];
+    } stages[STAGE_COUNT];
+    u64 vertex_buffers[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT][2];
+};
+
+enum ParameterKind : u8 {
+    PARAMETER_CONSTANTS, // root constant buffer view
+    PARAMETER_READ,      // root view of a raw or structured buffer; these take any address, unlike tables
+    PARAMETER_WRITE,
+    PARAMETER_SAMPLER, // a table of one: a sampler has one place in the sampler heap for good
+    PARAMETER_VIEWS,   // a table of the stage's other views
+};
+struct Parameter {
+    ParameterKind kind;
+    u8 stage;
+    u8 slot;
+    bool comparison;
+    u32 value; // constant buffers: bytes; tables: the first of the program's views
+};
+
+struct ProgramView {
+    u8 stage;
+    u8 slot;
+    u8 dimension; // 0: a structured buffer with a counter
+    bool unordered;
+    u32 stride;
+};
+
+// Shaders used together, and their root signature.
+struct Program {
+    ID3D12RootSignature* signature; // null: draws and dispatches with it are skipped
+    ID3D12PipelineState* compute;
+    u32 id;
+    bool writes; // through unordered access views
+    u32 parameter_count;
+    u32 view_count;
+    Parameter parameters[64];
+    ProgramView views[256];
+};
+
+struct ProgramKey {
+    u32 shaders[STAGE_COUNT]; // their numbers
+};
+
+struct PipelineKey {
+    u32 program;
+    u32 layout;
+    u32 blend;
+    u32 rasterizer;
+    u32 depth_stencil;
+    u32 sample_mask;
+    u32 topology_type;
+    u32 strip_cut;
+    PipelineOutputs outputs;
+};
+
+// What this code last set on the desktop list, all of which is gone when other work is recorded on it.
+struct Bound {
+    ID3D12GraphicsCommandList8* list; // null: nothing is set
+    ID3D12DescriptorHeap* heap;
+    const Program* program[2]; // graphics, compute
+    bool views[2];             // the tables of `program` hold the registers' views
+    u64 roots[2][64];          // root views' addresses and samplers' places
+    ID3D12PipelineState* pipeline;
+    bool targets;
+    bool fixed; // viewports and other state of the list's own
+    D3D12_CPU_DESCRIPTOR_HANDLE depth;
+    u32 topology;
+    u32 vertex_buffer_mask;
+    D3D12_VERTEX_BUFFER_VIEW vertex_buffers[D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT];
+    D3D12_INDEX_BUFFER_VIEW index_buffer;
+};
+
+struct D3d11DrawState {
+    Registers registers;
+    Registers saved;                   // see store_constant_ram
+    D3d11Shader* shaders[STAGE_COUNT]; // the vertex and pixel shaders are in the context's public members
+    D3d11State* blend;
+    D3d11State* rasterizer;
+    D3d11State* depth_stencil;
+    D3d11View* targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+    D3d11View* depth;
+    // References end here.
+    u32 target_count;
+    f32 blend_factor[4];
+    u64 sample_mask; // 16 bits for each pixel of a quad
+    u32 stencil_ref;
+    f32 depth_bounds[2];
+    u32 viewport_count;
+    u32 scissor_count;
+    D3D12_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+    D3D12_RECT scissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
+    u64 indices;
+    DXGI_FORMAT index_format;
+    bool writes_pending;          // shaders wrote something no barrier followed
+    bool title_orders_dispatches; // no barriers between dispatches but the title's own
+    PipelineKey key;              // of `pipeline`
+    ID3D12PipelineState* pipeline;
+    Bound bound;
+};
+
+template <typename T> static T min(T a, T b) {
+    return a < b ? a : b;
+}
+
+// --- caches ------------------------------------------------------------------------------------------
+
+// Things made once for each key and kept as long as the process.
+struct Cache {
+    SRWLOCK lock;
+    u32 key_size;
+    Array<u8> keys;
+    Array<void*> values;
+    Array<u32> table; // open addressing: the entry's number plus one
+};
+static Cache g_programs = {SRWLOCK_INIT, sizeof(ProgramKey)};
+static Cache g_pipelines = {SRWLOCK_INIT, sizeof(PipelineKey)};
+
+// The place in the table of `key`, or of where it goes.
+static u32* cache_place(Cache* c, const void* key) {
+    for (u32 i = (u32)book_hash(key, c->key_size);; i++) {
+        u32* place = &c->table[i & (c->table.count - 1)];
+        if (!*place || memcmp(&c->keys[(*place - 1) * c->key_size], key, c->key_size) == 0)
+            return place;
+    }
+}
+
+static bool cache_find(Cache* c, const void* key, void** out) {
+    AcquireSRWLockShared(&c->lock);
+    u32 entry = c->table.count ? *cache_place(c, key) : 0;
+    if (entry)
+        *out = c->values[entry - 1];
+    ReleaseSRWLockShared(&c->lock);
+    return entry != 0;
+}
+
+// Adds `value` unless another thread was faster. Returns the value kept.
+static void* cache_add(Cache* c, const void* key, void* value) {
+    AcquireSRWLockExclusive(&c->lock);
+    if (c->values.count * 2 >= c->table.count) {
+        u32 size = c->table.count ? c->table.count * 2 : 1024;
+        c->table.clear();
+        c->table.resize_zeroed(size);
+        for (u32 i = 0; i < c->values.count; i++)
+            *cache_place(c, &c->keys[i * c->key_size]) = i + 1;
+    }
+    u32* place = cache_place(c, key);
+    if (*place) {
+        value = c->values[*place - 1];
+    } else {
+        memcpy(c->keys.grow(c->key_size), key, c->key_size);
+        c->values.push(value);
+        *place = c->values.count;
+    }
+    ReleaseSRWLockExclusive(&c->lock);
+    return value;
+}
+
+// --- descriptors -------------------------------------------------------------------------------------
+
+#define DESCRIPTOR_BLOCK       1024
+#define DESCRIPTOR_HEAP_BLOCKS 256
+
+static SRWLOCK g_descriptor_lock = SRWLOCK_INIT; // guards the free blocks
+static D3d11DescriptorBlock* g_free_blocks;
+static u32 g_view_stride, g_sampler_stride;
+
+static void new_descriptor_heap() {
+    D3D12_DESCRIPTOR_HEAP_DESC d = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                                    DESCRIPTOR_BLOCK * DESCRIPTOR_HEAP_BLOCKS,
+                                    D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    ID3D12DescriptorHeap* heap;
+    D3d11DescriptorBlock* blocks =
+        (D3d11DescriptorBlock*)calloc(DESCRIPTOR_HEAP_BLOCKS, sizeof(D3d11DescriptorBlock));
+    if (!blocks || FAILED(gpu_device()->CreateDescriptorHeap(&d, IID_PPV_ARGS(&heap))))
+        FATAL("no descriptor heap for Direct3D 11 draws");
+    for (u32 i = 0; i < DESCRIPTOR_HEAP_BLOCKS; i++) {
+        blocks[i] = {g_free_blocks, heap, i * DESCRIPTOR_BLOCK, 0};
+        g_free_blocks = &blocks[i];
+    }
+}
+
+void d3d11_give_descriptors(D3d11DescriptorBlock* first) {
+    if (!first)
+        return;
+    D3d11DescriptorBlock* last = first;
+    while (last->next)
+        last = last->next;
+    AcquireSRWLockExclusive(&g_descriptor_lock);
+    last->next = g_free_blocks;
+    g_free_blocks = first;
+    ReleaseSRWLockExclusive(&g_descriptor_lock);
+}
+
+struct Descriptors {
+    ID3D12DescriptorHeap* heap;
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu;
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu;
+};
+
+// `count` consecutive shader-visible descriptors for what the context is recording.
+static Descriptors take_descriptors(D3d11Context* c, u32 count) {
+    D3d11DescriptorBlock** blocks = d3d11_batch_descriptors(c);
+    if (!*blocks || (*blocks)->used + count > DESCRIPTOR_BLOCK) {
+        AcquireSRWLockExclusive(&g_descriptor_lock);
+        if (!g_free_blocks)
+            new_descriptor_heap();
+        D3d11DescriptorBlock* b = g_free_blocks;
+        g_free_blocks = b->next;
+        ReleaseSRWLockExclusive(&g_descriptor_lock);
+        b->next = *blocks;
+        b->used = 0;
+        *blocks = b;
+    }
+    D3d11DescriptorBlock* b = *blocks;
+    u64 at = (u64)(b->first + b->used) * g_view_stride;
+    b->used += count;
+    return {b->heap,
+            {b->heap->GetCPUDescriptorHandleForHeapStart().ptr + at},
+            {b->heap->GetGPUDescriptorHandleForHeapStart().ptr + at}};
+}
+
+// Null views, by kind and dimension.
+#define NULL_VIEW_DIMENSIONS 16
+static ID3D12DescriptorHeap* g_null_views;
+
+static D3D12_CPU_DESCRIPTOR_HANDLE null_view(bool unordered, u32 dimension) {
+    u32 index = (unordered ? NULL_VIEW_DIMENSIONS : 0) + dimension;
+    return {g_null_views->GetCPUDescriptorHandleForHeapStart().ptr + (usize)index * g_view_stride};
+}
+
+// The sampler heap: each different sampler has one place in it for good.
+static ID3D12DescriptorHeap* g_sampler_heap;
+static SRWLOCK g_sampler_lock = SRWLOCK_INIT;
+static u64 g_samplers[D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE][3];
+static volatile u32 g_sampler_count;
+
+// The desktop sampler for a hardware sampler descriptor (SQ_IMG_SAMP).
+static D3D12_SAMPLER_DESC desktop_sampler(const u64 h[2], bool comparison) {
+    static const D3D12_TEXTURE_ADDRESS_MODE k_clamps[8] = {
+        D3D12_TEXTURE_ADDRESS_MODE_WRAP,   D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
+        D3D12_TEXTURE_ADDRESS_MODE_CLAMP,  D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
+        D3D12_TEXTURE_ADDRESS_MODE_CLAMP,  D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
+        D3D12_TEXTURE_ADDRESS_MODE_BORDER, D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE};
+    u32 mag = (u32)(h[1] >> 20) & 3, minify = (u32)(h[1] >> 22) & 3, mip = (u32)(h[1] >> 26) & 3;
+    u32 mode = (u32)(h[0] >> 29) & 3; // blend, minimum, maximum
+    D3D12_FILTER_REDUCTION_TYPE reduction = comparison  ? D3D12_FILTER_REDUCTION_TYPE_COMPARISON
+                                            : mode == 1 ? D3D12_FILTER_REDUCTION_TYPE_MINIMUM
+                                            : mode == 2 ? D3D12_FILTER_REDUCTION_TYPE_MAXIMUM
+                                                        : D3D12_FILTER_REDUCTION_TYPE_STANDARD;
+    D3D12_SAMPLER_DESC d = {};
+    if (minify >= 2) { // anisotropic
+        d.Filter = D3D12_ENCODE_ANISOTROPIC_FILTER(reduction);
+        d.MaxAnisotropy = 1u << min((u32)(h[0] >> 9) & 7, 4u);
+    } else {
+        d.Filter = D3D12_ENCODE_BASIC_FILTER(minify & 1, mag & 1, mip == 2, reduction);
+        d.MaxAnisotropy = 1;
+    }
+    d.AddressU = k_clamps[h[0] & 7];
+    d.AddressV = k_clamps[h[0] >> 3 & 7];
+    d.AddressW = k_clamps[h[0] >> 6 & 7];
+    d.ComparisonFunc = (D3D12_COMPARISON_FUNC)((h[0] >> 12 & 7) + 1);
+    s32 bias = (s32)((u32)h[1] << 18) >> 18; // 14 bits, 8 of them fraction
+    d.MipLODBias = bias / 256.0f;
+    d.MinLOD = (h[0] >> 32 & 0xFFF) / 256.0f;
+    // Without a mip filter only the most detailed mip is read.
+    d.MaxLOD = mip ? (h[0] >> 44 & 0xFFF) / 256.0f : d.MinLOD;
+    u32 border = (u32)(h[1] >> 62);
+    d.BorderColor[3] = border ? 1.0f : 0.0f;
+    d.BorderColor[0] = d.BorderColor[1] = d.BorderColor[2] = border == 2 ? 1.0f : 0.0f;
+    return d;
+}
+
+static u32 sampler_index(const u64 h[2], bool comparison) {
+    u32 count = g_sampler_count;
+    for (u32 pass = 0;; pass++) {
+        for (u32 i = 0; i < count; i++)
+            if (g_samplers[i][0] == h[0] && g_samplers[i][1] == h[1] && g_samplers[i][2] == (u64)comparison)
+                return i;
+        if (pass)
+            return 0; // the heap is full
+        AcquireSRWLockExclusive(&g_sampler_lock);
+        for (u32 i = count; i < g_sampler_count; i++)
+            if (g_samplers[i][0] == h[0] && g_samplers[i][1] == h[1] && g_samplers[i][2] == (u64)comparison) {
+                ReleaseSRWLockExclusive(&g_sampler_lock);
+                return i;
+            }
+        count = g_sampler_count;
+        if (count < ARRAY_COUNT(g_samplers)) {
+            D3D12_SAMPLER_DESC d = desktop_sampler(h, comparison);
+            gpu_device()->CreateSampler(&d, {g_sampler_heap->GetCPUDescriptorHandleForHeapStart().ptr +
+                                             (usize)count * g_sampler_stride});
+            g_samplers[count][0] = h[0];
+            g_samplers[count][1] = h[1];
+            g_samplers[count][2] = comparison;
+            MemoryBarrier();
+            g_sampler_count = ++count;
+        } else {
+            LOG_W_ONCE("d3d11", "more than %u different samplers", count);
+        }
+        ReleaseSRWLockExclusive(&g_sampler_lock);
+    }
+}
+
+// --- buffers of our own ------------------------------------------------------------------------------
+
+#define ZERO_BYTES KiB(64) // what root views of nothing read; the desktop has no null ones
+static ID3D12Resource* g_zeros;
+static ID3D12Resource* g_discard;  // what they write to
+static ID3D12Resource* g_counters; // append counters, at the alignment the desktop asks for
+#define COUNTER_STRIDE D3D12_UAV_COUNTER_PLACEMENT_ALIGNMENT
+
+static ID3D12Resource* new_buffer(u64 size, D3D12_HEAP_TYPE type, const char* name) {
+    D3D12_HEAP_PROPERTIES heap = {type};
+    D3D12_RESOURCE_DESC1 d = {};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    d.Width = size;
+    d.Height = d.DepthOrArraySize = d.MipLevels = 1;
+    d.SampleDesc.Count = 1;
+    d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (type == D3D12_HEAP_TYPE_DEFAULT)
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    ID3D12Resource* r;
+    if (FAILED(gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &d,
+                                                      D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
+                                                      nullptr, IID_PPV_ARGS(&r))))
+        FATAL("no memory for the %s", name);
+    gpu_set_name(r, "%s", name);
+    return r;
+}
+
+// The number of the counter the view with this descriptor has (0: none).
+static u32 descriptor_counter(const u64 h[4]) {
+    return h[2] ? 0 : (u32)(h[3] >> D3D11_DESCRIPTOR_COUNTER_SHIFT);
+}
+
+// --- programs ----------------------------------------------------------------------------------------
+
+static void add_range(D3D12_ROOT_PARAMETER* p, Array<D3D12_DESCRIPTOR_RANGE>* ranges,
+                      D3D12_DESCRIPTOR_RANGE_TYPE type, u32 slot) {
+    // Pointers are set once all ranges are known; until then the first one's number is.
+    if (!p->DescriptorTable.NumDescriptorRanges)
+        p->DescriptorTable.pDescriptorRanges = (const D3D12_DESCRIPTOR_RANGE*)(usize)ranges->count;
+    p->DescriptorTable.NumDescriptorRanges++;
+    ranges->push({type, 1, slot, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND});
+}
+
+static const D3D12_SHADER_VISIBILITY k_visibility[STAGE_COUNT] = {
+    D3D12_SHADER_VISIBILITY_VERTEX,   D3D12_SHADER_VISIBILITY_HULL,  D3D12_SHADER_VISIBILITY_DOMAIN,
+    D3D12_SHADER_VISIBILITY_GEOMETRY, D3D12_SHADER_VISIBILITY_PIXEL, D3D12_SHADER_VISIBILITY_ALL};
+
+// Lays out the root signature for the registers the shaders declare.
+static void make_signature(Program* p, D3d11Shader* const* shaders) {
+    D3D12_ROOT_PARAMETER roots[ARRAY_COUNT(p->parameters)] = {};
+    Array<D3D12_DESCRIPTOR_RANGE> ranges = {};
+    u32 cost = 0; // in dwords, of the 64 there are
+    bool fits = true;
+    for (u32 stage = 0; stage < STAGE_COUNT; stage++) {
+        u32 table = ~0u; // the parameter of the stage's views
+        for (u32 i = 0; shaders[stage] && i < shaders[stage]->slot_count && fits; i++) {
+            const D3d11ShaderSlot& s = shaders[stage]->slots[i];
+            bool unordered = s.kind == D3D11_SLOT_UNORDERED_VIEW;
+            p->writes |= unordered;
+            bool in_table = (s.kind == D3D11_SLOT_VIEW || unordered) && (s.dimension || s.counter);
+            if (p->parameter_count == ARRAY_COUNT(roots) || p->view_count == ARRAY_COUNT(p->views)) {
+                fits = false;
+                break;
+            }
+            if (in_table && table != ~0u) {
+                add_range(&roots[table], &ranges,
+                          unordered ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                          s.index);
+                p->views[p->view_count++] = {(u8)stage, s.index, s.dimension, unordered, s.size};
+                continue;
+            }
+            u32 index = p->parameter_count++;
+            D3D12_ROOT_PARAMETER& r = roots[index];
+            Parameter& q = p->parameters[index];
+            r.ShaderVisibility = k_visibility[stage];
+            q = {PARAMETER_CONSTANTS, (u8)stage, s.index, s.comparison, s.size};
+            if (in_table) {
+                table = index;
+                q.kind = PARAMETER_VIEWS;
+                q.value = p->view_count;
+                add_range(&r, &ranges,
+                          unordered ? D3D12_DESCRIPTOR_RANGE_TYPE_UAV : D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                          s.index);
+                p->views[p->view_count++] = {(u8)stage, s.index, s.dimension, unordered, s.size};
+                cost++;
+            } else if (s.kind == D3D11_SLOT_SAMPLER) {
+                q.kind = PARAMETER_SAMPLER;
+                add_range(&r, &ranges, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, s.index);
+                cost++;
+            } else {
+                q.kind = unordered                   ? PARAMETER_WRITE
+                         : s.kind == D3D11_SLOT_VIEW ? PARAMETER_READ
+                                                     : PARAMETER_CONSTANTS;
+                r.ParameterType = unordered                   ? D3D12_ROOT_PARAMETER_TYPE_UAV
+                                  : s.kind == D3D11_SLOT_VIEW ? D3D12_ROOT_PARAMETER_TYPE_SRV
+                                                              : D3D12_ROOT_PARAMETER_TYPE_CBV;
+                r.Descriptor = {s.index, 0};
+                cost += 2;
+            }
+        }
+    }
+    if (!fits || cost > D3D12_MAX_ROOT_COST) {
+        LOG_W("d3d11",
+              "shaders with more registers than a root signature holds (%u of %u dwords) aren't drawn", cost,
+              D3D12_MAX_ROOT_COST);
+        ranges.release();
+        return;
+    }
+    for (u32 i = 0; i < p->parameter_count; i++)
+        if (roots[i].ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE)
+            roots[i].DescriptorTable.pDescriptorRanges =
+                ranges.data + (usize)roots[i].DescriptorTable.pDescriptorRanges;
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC d = {};
+    d.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
+    d.Desc_1_0 = {p->parameter_count, roots, 0, nullptr,
+                  D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+    ID3DBlob* blob = nullptr;
+    HRESULT hr = D3D12SerializeVersionedRootSignature(&d, &blob, nullptr);
+    if (SUCCEEDED(hr))
+        hr = gpu_device()->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                               IID_PPV_ARGS(&p->signature));
+    if (FAILED(hr))
+        LOG_W("d3d11", "no root signature for a set of shaders (0x%08lx)", (unsigned long)hr);
+    if (blob)
+        blob->Release();
+    ranges.release();
+}
+
+static const Program* find_program(D3d11Shader* const* shaders) {
+    ProgramKey key;
+    for (u32 i = 0; i < STAGE_COUNT; i++)
+        key.shaders[i] = shaders[i] ? shaders[i]->id : 0;
+    Program* p;
+    if (cache_find(&g_programs, &key, (void**)&p))
+        return p;
+    p = (Program*)calloc(1, sizeof(Program));
+    if (!p)
+        FATAL("out of memory making a pipeline");
+    static volatile long s_last_id;
+    p->id = (u32)InterlockedIncrement(&s_last_id);
+    make_signature(p, shaders);
+    if (const D3d11Shader* cs = shaders[STAGE_COMPUTE]; cs && p->signature) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC d = {};
+        d.pRootSignature = p->signature;
+        d.CS = {cs->code, cs->size};
+        HRESULT hr = gpu_device()->CreateComputePipelineState(&d, IID_PPV_ARGS(&p->compute));
+        if (FAILED(hr))
+            LOG_W("d3d11", "a compute pipeline can't be made (0x%08lx)", (unsigned long)hr);
+    }
+    return (const Program*)cache_add(&g_programs, &key, p); // one made twice is lost
+}
+
+// --- pipelines ---------------------------------------------------------------------------------------
+
+struct PipelineStream {
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature*> signature;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, D3D12_SHADER_BYTECODE> vs;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS, D3D12_SHADER_BYTECODE> hs;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS, D3D12_SHADER_BYTECODE> ds;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, D3D12_SHADER_BYTECODE> gs;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE> ps;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, D3D12_BLEND_DESC> blend;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, UINT> sample_mask;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC> rasterizer;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, D3D12_DEPTH_STENCIL_DESC1> depth_stencil;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, D3D12_INPUT_LAYOUT_DESC> layout;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE, D3D12_INDEX_BUFFER_STRIP_CUT_VALUE>
+        strip_cut;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE>
+        topology;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, D3D12_RT_FORMAT_ARRAY> targets;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT> depth_format;
+    StreamPart<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC> samples;
+};
+
+static D3D12_BLEND_DESC desktop_blend(const D3d11State* state) {
+    D3D12_BLEND_DESC d = {};
+    for (u32 i = 0; i < ARRAY_COUNT(d.RenderTarget); i++) {
+        d.RenderTarget[i] = {FALSE,
+                             FALSE,
+                             D3D12_BLEND_ONE,
+                             D3D12_BLEND_ZERO,
+                             D3D12_BLEND_OP_ADD,
+                             D3D12_BLEND_ONE,
+                             D3D12_BLEND_ZERO,
+                             D3D12_BLEND_OP_ADD,
+                             D3D12_LOGIC_OP_NOOP,
+                             D3D12_COLOR_WRITE_ENABLE_ALL};
+        if (!state)
+            continue;
+        const D3D11_RENDER_TARGET_BLEND_DESC1& s =
+            state->blend.RenderTarget[state->blend.IndependentBlendEnable ? i : 0];
+        D3D12_RENDER_TARGET_BLEND_DESC& t = d.RenderTarget[i];
+        t.RenderTargetWriteMask = s.RenderTargetWriteMask;
+        t.LogicOpEnable = s.LogicOpEnable;
+        if (s.LogicOpEnable)
+            t.LogicOp = (D3D12_LOGIC_OP)s.LogicOp;
+        if (!s.BlendEnable)
+            continue;
+        t.BlendEnable = TRUE;
+        t.SrcBlend = (D3D12_BLEND)s.SrcBlend;
+        t.DestBlend = (D3D12_BLEND)s.DestBlend;
+        t.BlendOp = (D3D12_BLEND_OP)s.BlendOp;
+        t.SrcBlendAlpha = (D3D12_BLEND)s.SrcBlendAlpha;
+        t.DestBlendAlpha = (D3D12_BLEND)s.DestBlendAlpha;
+        t.BlendOpAlpha = (D3D12_BLEND_OP)s.BlendOpAlpha;
+    }
+    if (state) {
+        d.AlphaToCoverageEnable = state->blend.AlphaToCoverageEnable;
+        d.IndependentBlendEnable = state->blend.IndependentBlendEnable;
+    }
+    return d;
+}
+
+static D3D12_RASTERIZER_DESC desktop_rasterizer(const D3d11State* state) {
+    D3D12_RASTERIZER_DESC d = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_BACK};
+    d.DepthClipEnable = TRUE;
+    if (state) {
+        const D3D11_RASTERIZER_DESC1& s = state->rasterizer;
+        d.FillMode = (D3D12_FILL_MODE)s.FillMode;
+        d.CullMode = (D3D12_CULL_MODE)s.CullMode;
+        d.FrontCounterClockwise = s.FrontCounterClockwise;
+        d.DepthBias = s.DepthBias;
+        d.DepthBiasClamp = s.DepthBiasClamp;
+        d.SlopeScaledDepthBias = s.SlopeScaledDepthBias;
+        d.DepthClipEnable = s.DepthClipEnable;
+        d.MultisampleEnable = s.MultisampleEnable;
+        d.AntialiasedLineEnable = s.AntialiasedLineEnable;
+    }
+    return d;
+}
+
+static D3D12_DEPTH_STENCIL_DESC1 desktop_depth_stencil(const D3d11State* state, DXGI_FORMAT format) {
+    D3D12_DEPTH_STENCIL_DESC1 d = {};
+    d.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+    d.FrontFace = d.BackFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+                                D3D12_COMPARISON_FUNC_ALWAYS};
+    d.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    d.DepthEnable = TRUE;
+    if (state) {
+        const D3D11_DEPTH_STENCIL_DESC& s = state->depth_stencil.desktop;
+        d.DepthEnable = s.DepthEnable;
+        d.DepthWriteMask = (D3D12_DEPTH_WRITE_MASK)s.DepthWriteMask;
+        d.DepthBoundsTestEnable = state->depth_stencil.depth_bounds_enable;
+        if (s.DepthEnable)
+            d.DepthFunc = (D3D12_COMPARISON_FUNC)s.DepthFunc;
+        if (s.StencilEnable) {
+            auto face = [](const D3D11_DEPTH_STENCILOP_DESC& f) {
+                return D3D12_DEPTH_STENCILOP_DESC{
+                    (D3D12_STENCIL_OP)f.StencilFailOp, (D3D12_STENCIL_OP)f.StencilDepthFailOp,
+                    (D3D12_STENCIL_OP)f.StencilPassOp, (D3D12_COMPARISON_FUNC)f.StencilFunc};
+            };
+            d.StencilEnable = TRUE;
+            d.StencilReadMask = s.StencilReadMask;
+            d.StencilWriteMask = s.StencilWriteMask;
+            d.FrontFace = face(s.FrontFace);
+            d.BackFace = state->depth_stencil.backface_enable ? face(s.BackFace) : d.FrontFace;
+        }
+        if (state->depth_stencil.color_writes_on_depth_fail_enable ||
+            state->depth_stencil.color_writes_on_depth_pass_disable)
+            LOG_W_ONCE("d3d11", "color writes that depend on the depth test aren't supported");
+    }
+    if (!format)
+        d.DepthEnable = d.StencilEnable = d.DepthBoundsTestEnable = FALSE;
+    else if (format_info(format).kind != FORMAT_KIND_DEPTH_STENCIL)
+        d.StencilEnable = FALSE;
+    return d;
+}
+
+static ID3D12PipelineState* make_pipeline(const D3d11DrawState* s, const Program* p,
+                                          D3d11Shader* const* shaders, const D3d11InputLayout* layout,
+                                          const PipelineKey& key) {
+    PipelineStream d = {};
+    auto code = [&](u32 stage) {
+        const D3d11Shader* shader = shaders[stage];
+        return shader ? D3D12_SHADER_BYTECODE{shader->code, shader->size} : D3D12_SHADER_BYTECODE{};
+    };
+#define PART(member, id, v)                                                                                  \
+    d.member.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_##id;                                                \
+    d.member.value = v
+    PART(signature, ROOT_SIGNATURE, p->signature);
+    PART(vs, VS, code(STAGE_VERTEX));
+    PART(hs, HS, code(STAGE_HULL));
+    PART(ds, DS, code(STAGE_DOMAIN));
+    PART(gs, GS, code(STAGE_GEOMETRY));
+    PART(ps, PS, code(STAGE_PIXEL));
+    PART(blend, BLEND, desktop_blend(s->blend));
+    PART(sample_mask, SAMPLE_MASK, key.sample_mask);
+    PART(rasterizer, RASTERIZER, desktop_rasterizer(s->rasterizer));
+    DXGI_FORMAT depth = (DXGI_FORMAT)key.outputs.depth_format;
+    PART(depth_stencil, DEPTH_STENCIL1, desktop_depth_stencil(s->depth_stencil, depth));
+    PART(layout, INPUT_LAYOUT,
+         (D3D12_INPUT_LAYOUT_DESC{layout ? layout->elements : nullptr, layout ? layout->count : 0}));
+    PART(strip_cut, IB_STRIP_CUT_VALUE, (D3D12_INDEX_BUFFER_STRIP_CUT_VALUE)key.strip_cut);
+    PART(topology, PRIMITIVE_TOPOLOGY, (D3D12_PRIMITIVE_TOPOLOGY_TYPE)key.topology_type);
+    d.targets.type = D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS;
+    d.targets.value.NumRenderTargets = key.outputs.render_target_count;
+    for (u32 i = 0; i < key.outputs.render_target_count; i++)
+        d.targets.value.RTFormats[i] = (DXGI_FORMAT)key.outputs.render_target_formats[i];
+    PART(depth_format, DEPTH_STENCIL_FORMAT, depth);
+    PART(samples, SAMPLE_DESC, (DXGI_SAMPLE_DESC{key.outputs.sample_count, 0}));
+#undef PART
+    D3D12_PIPELINE_STATE_STREAM_DESC stream = {sizeof(d), &d};
+    ID3D12PipelineState* pipeline = nullptr;
+    HRESULT hr = gpu_device()->CreatePipelineState(&stream, IID_PPV_ARGS(&pipeline));
+    if (FAILED(hr))
+        LOG_W("d3d11",
+              "a graphics pipeline can't be made (0x%08lx): %u targets of formats %u %u %u %u, depth %u, "
+              "%u samples, topology type %u, %u input elements",
+              (unsigned long)hr, key.outputs.render_target_count, key.outputs.render_target_formats[0],
+              key.outputs.render_target_formats[1], key.outputs.render_target_formats[2],
+              key.outputs.render_target_formats[3], depth, key.outputs.sample_count, key.topology_type,
+              layout ? layout->count : 0);
+    return pipeline;
+}
+
+// --- recording ---------------------------------------------------------------------------------------
+
+#define READ_STATE                                                                                           \
+    (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+
+void d3d11_draw_state_unbound(D3d11Context* c) {
+    c->draw->bound.list = nullptr;
+}
+
+static const u64* program_view(const D3d11DrawState* s, const ProgramView& v) {
+    const auto& stage = s->registers.stages[v.stage];
+    return v.unordered ? stage.unordered_views[v.slot] : stage.views[v.slot];
+}
+
+// Has the bound targets' textures in the states the draw needs. Returns the depth target.
+static D3D12_CPU_DESCRIPTOR_HANDLE use_targets(D3d11Context* c, const Program* p) {
+    D3d11DrawState* s = c->draw;
+    for (u32 i = 0; i < s->target_count; i++)
+        if (s->targets[i])
+            d3d11_use(c, s->targets[i]->resource, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    D3D12_CPU_DESCRIPTOR_HANDLE depth = {};
+    if (s->depth) {
+        // The console tests against depth its shaders read; the desktop only through read-only views.
+        bool read = s->depth->read_only;
+        for (u32 i = 0; i < p->view_count && !read; i++) {
+            D3d11TextureView v;
+            read = !p->views[i].unordered && d3d11_texture_view(program_view(s, p->views[i]), &v) &&
+                   v.resource == s->depth->resource;
+        }
+        depth = read ? s->depth->read_only_target : s->depth->target;
+        d3d11_use(c, s->depth->resource,
+                  read ? READ_STATE | D3D12_RESOURCE_STATE_DEPTH_READ : D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    }
+    return depth;
+}
+
+static void bind_targets(D3d11Context* c, D3D12_CPU_DESCRIPTOR_HANDLE depth) {
+    D3d11DrawState* s = c->draw;
+    if (s->bound.targets && s->bound.depth.ptr == depth.ptr)
+        return;
+    D3D12_CPU_DESCRIPTOR_HANDLE targets[ARRAY_COUNT(s->targets)];
+    for (u32 i = 0; i < s->target_count; i++)
+        targets[i] = s->targets[i] ? s->targets[i]->target : d3d11_null_target();
+    list_om_set_render_targets(c->list, s->target_count, targets, FALSE, depth.ptr ? &depth : nullptr);
+    s->bound.targets = true;
+    s->bound.depth = depth;
+}
+
+static bool is_target(const D3d11DrawState* s, const D3d11Resource* r) {
+    for (u32 i = 0; i < s->target_count; i++)
+        if (s->targets[i] && s->targets[i]->resource == r)
+            return true;
+    return s->depth && s->depth->resource == r;
+}
+
+static void use_views(D3d11Context* c, const Program* p, bool compute) {
+    D3d11DrawState* s = c->draw;
+    for (u32 i = 0; i < p->view_count; i++) {
+        D3d11TextureView v;
+        if (!d3d11_texture_view(program_view(s, p->views[i]), &v))
+            continue;
+        target_tiles_touch(v.resource->d3d12);
+        if (!compute && is_target(s, v.resource)) {
+            if (!s->depth || v.resource != s->depth->resource)
+                LOG_W_ONCE("d3d11", "a texture is read while it is a render target");
+            continue;
+        }
+        d3d11_use(c, v.resource, p->views[i].unordered ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : READ_STATE);
+    }
+}
+
+// Writes the desktop view of a buffer that needs a descriptor: typed ones, and those with a counter.
+static void write_buffer_view(D3d11Context* c, const u64 h[4], const ProgramView& v,
+                              D3D12_CPU_DESCRIPTOR_HANDLE out) {
+    u64 address = h[0] & D3D11_DESCRIPTOR_ADDRESS_MASK;
+    DXGI_FORMAT format = v.dimension ? (DXGI_FORMAT)(u32)h[3] : DXGI_FORMAT_UNKNOWN;
+    if (v.dimension && !format)
+        format = DXGI_FORMAT_R32_UINT; // composed without one
+    u32 stride = v.dimension ? format_info(format).bytes_per_element : v.stride;
+    u32 records = (u32)h[1];
+    GpuAddress a;
+    MemRange range;
+    if (address && stride && mem_query_range((void*)address, &range)) {
+        u64 room = (u64)range.base + range.size - address;
+        records = (u32)min((u64)records, room / stride);
+        if (records && list_translate_gpu(c->list, address, (u64)records * stride,
+                                          v.unordered ? GPU_WRITE : GPU_READ, &a, true)) {
+            if (a.offset % stride) {
+                LOG_W_ONCE("d3d11", "a view of a buffer that isn't aligned to its %u byte elements", stride);
+            } else if (v.unordered) {
+                D3D12_UNORDERED_ACCESS_VIEW_DESC d = {format, D3D12_UAV_DIMENSION_BUFFER};
+                u32 counter = v.dimension ? 0 : descriptor_counter(h);
+                d.Buffer = {a.offset / stride, records, v.dimension ? 0 : stride,
+                            (u64)counter * COUNTER_STRIDE};
+                gpu_device()->CreateUnorderedAccessView(a.buffer, v.dimension ? nullptr : g_counters, &d,
+                                                        out);
+            } else {
+                D3D12_SHADER_RESOURCE_VIEW_DESC d = {format, D3D12_SRV_DIMENSION_BUFFER,
+                                                     D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
+                d.Buffer = {a.offset / stride, records};
+                gpu_device()->CreateShaderResourceView(a.buffer, &d, out);
+            }
+            bool viewed = a.offset % stride == 0;
+            if (!a.permanent && a.buffer)
+                a.buffer->Release();
+            if (viewed)
+                return;
+        }
+    }
+    gpu_device()->CopyDescriptorsSimple(
+        1, out, null_view(v.unordered, v.dimension ? v.dimension : (u32)D3D12_UAV_DIMENSION_BUFFER),
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+}
+
+// The desktop address constants at `address` are read from: `size` bytes, as many as the shader declares.
+static u64 constants_address(D3d11Context* c, u64 address, u32 size) {
+    if (address % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT == 0)
+        return list_root_view_address(c->list, address, GPU_READ, true);
+    // The console reads constants at any multiple of 16 bytes, which only the CPU places so.
+    u8* copy;
+    ID3D12Resource* buffer;
+    u64 offset;
+    if (!mem_is_mapped((void*)address, size) ||
+        !console_allocator_upload(c->list->allocator, size, D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT,
+                                  &copy, &buffer, &offset))
+        return 0;
+    memcpy(copy, (void*)address, size);
+    return buffer->GetGPUVirtualAddress() + offset;
+}
+
+// The root signature, heaps and arguments of the program.
+static void bind_program(D3d11Context* c, ID3D12GraphicsCommandList8* l, const Program* p, bool compute) {
+    D3d11DrawState* s = c->draw;
+    Bound& b = s->bound;
+    Descriptors table = {};
+    if (p->view_count && (!b.views[compute] || b.program[compute] != p))
+        table = take_descriptors(c, p->view_count);
+    ID3D12DescriptorHeap* heap = table.heap ? table.heap : b.heap ? b.heap : take_descriptors(c, 0).heap;
+    if (b.heap != heap) {
+        ID3D12DescriptorHeap* heaps[] = {heap, g_sampler_heap};
+        l->SetDescriptorHeaps(2, heaps);
+        b.heap = heap;
+        b.views[!compute] = false;
+        memset(b.roots, 0xFF, sizeof(b.roots)); // sampler tables among them
+    }
+    if (b.program[compute] != p) {
+        compute ? l->SetComputeRootSignature(p->signature) : l->SetGraphicsRootSignature(p->signature);
+        b.program[compute] = p;
+        memset(b.roots[compute], 0xFF, sizeof(b.roots[compute]));
+    }
+    for (u32 i = 0; i < p->parameter_count; i++) {
+        const Parameter& q = p->parameters[i];
+        const auto& stage = s->registers.stages[q.stage];
+        u64& root = b.roots[compute][i];
+        switch (q.kind) {
+        case PARAMETER_CONSTANTS: {
+            u64 address = stage.constant_buffers[q.slot][0] & D3D11_DESCRIPTOR_ADDRESS_MASK;
+            if (root == address)
+                break;
+            root = address;
+            u64 at = address ? constants_address(c, address, q.value) : 0;
+            at = at ? at : g_zeros->GetGPUVirtualAddress();
+            compute ? l->SetComputeRootConstantBufferView(i, at)
+                    : l->SetGraphicsRootConstantBufferView(i, at);
+            break;
+        }
+        case PARAMETER_READ:
+        case PARAMETER_WRITE: {
+            bool write = q.kind == PARAMETER_WRITE;
+            u64 address =
+                (write ? stage.unordered_views : stage.views)[q.slot][0] & D3D11_DESCRIPTOR_ADDRESS_MASK;
+            if (root == address)
+                break;
+            root = address;
+            u64 at = address ? list_root_view_address(c->list, address, write ? GPU_WRITE : GPU_READ) : 0;
+            if (write) {
+                at = at ? at : g_discard->GetGPUVirtualAddress();
+                compute ? l->SetComputeRootUnorderedAccessView(i, at)
+                        : l->SetGraphicsRootUnorderedAccessView(i, at);
+            } else {
+                at = at ? at : g_zeros->GetGPUVirtualAddress();
+                compute ? l->SetComputeRootShaderResourceView(i, at)
+                        : l->SetGraphicsRootShaderResourceView(i, at);
+            }
+            break;
+        }
+        case PARAMETER_SAMPLER: {
+            u64 index = sampler_index(stage.samplers[q.slot], q.comparison);
+            if (root == index)
+                break;
+            root = index;
+            D3D12_GPU_DESCRIPTOR_HANDLE at = {g_sampler_heap->GetGPUDescriptorHandleForHeapStart().ptr +
+                                              index * g_sampler_stride};
+            compute ? l->SetComputeRootDescriptorTable(i, at) : l->SetGraphicsRootDescriptorTable(i, at);
+            break;
+        }
+        case PARAMETER_VIEWS:
+            if (table.heap) {
+                D3D12_GPU_DESCRIPTOR_HANDLE at = {table.gpu.ptr + (u64)q.value * g_view_stride};
+                compute ? l->SetComputeRootDescriptorTable(i, at) : l->SetGraphicsRootDescriptorTable(i, at);
+            }
+            break;
+        }
+    }
+    if (!table.heap)
+        return;
+    for (u32 i = 0; i < p->view_count; i++) {
+        const ProgramView& v = p->views[i];
+        const u64* h = program_view(s, v);
+        D3D12_CPU_DESCRIPTOR_HANDLE out = {table.cpu.ptr + (usize)i * g_view_stride};
+        D3d11TextureView texture;
+        if (!v.dimension || v.dimension == D3D12_SRV_DIMENSION_BUFFER)
+            write_buffer_view(c, h, v, out);
+        else
+            gpu_device()->CopyDescriptorsSimple(
+                1, out,
+                d3d11_texture_view(h, &texture) ? texture.desktop : null_view(v.unordered, v.dimension),
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+    b.views[compute] = true;
+}
+
+// What draws and dispatches have in common: barriers, and what is bound known to be on the list.
+static ID3D12GraphicsCommandList8* prepare(D3d11Context* c, const Program* p, bool compute) {
+    D3d11DrawState* s = c->draw;
+    D3D12_CPU_DESCRIPTOR_HANDLE depth = {};
+    if (!compute)
+        depth = use_targets(c, p);
+    use_views(c, p, compute);
+    if (s->writes_pending && !(compute && s->title_orders_dispatches)) {
+        console_record_full_barrier(c->list->desktop);
+        s->writes_pending = false;
+    }
+    s->writes_pending |= p->writes;
+    if (s->bound.list != c->list->desktop.list) {
+        memset(&s->bound, 0, sizeof(s->bound));
+        s->bound.list = c->list->desktop;
+    }
+    if (!compute)
+        bind_targets(c, depth);
+    return s->bound.list;
+}
+
+// The topology in the hardware's number for it (VGT_PRIMITIVE_TYPE, with a patch's control points).
+// D3D_PRIMITIVE_TOPOLOGY_UNDEFINED for those the desktop doesn't have.
+static u32 desktop_topology(u64 hardware) {
+    u32 type = (u32)(hardware >> 41) & 0x3F;
+    switch (type) {
+    case 1: // points
+    case 2: // line lists
+    case 3: // line strips
+    case 4: // triangle lists
+    case 0xA:
+    case 0xB:
+    case 0xC:
+    case 0xD: // the same with adjacency
+        return type;
+    case 6:
+        return D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+    case 9:
+        return D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST - 1 + ((u32)(hardware >> 52) & 0x3F);
+    default:
+        return D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    }
+}
+
+static D3D12_PRIMITIVE_TOPOLOGY_TYPE topology_type(u32 topology) {
+    if (topology >= D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST)
+        return D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
+    switch (topology) {
+    case D3D_PRIMITIVE_TOPOLOGY_POINTLIST:
+        return D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+    case D3D_PRIMITIVE_TOPOLOGY_LINELIST:
+    case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP:
+    case D3D_PRIMITIVE_TOPOLOGY_LINELIST_ADJ:
+    case D3D_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ:
+        return D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+    default:
+        return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    }
+}
+
+static void bind_vertex_buffers(D3d11Context* c, ID3D12GraphicsCommandList8* l, u32 mask) {
+    D3d11DrawState* s = c->draw;
+    for (u32 left = mask; left; left &= left - 1) {
+        unsigned long i;
+        _BitScanForward(&i, left);
+        const u64* h = s->registers.vertex_buffers[i];
+        u64 address = h[0] & D3D11_DESCRIPTOR_ADDRESS_MASK;
+        u32 stride = (u32)(h[0] >> 48) & 0x3FFF;
+        u64 bytes = min((u64)(u32)h[1] * (stride ? stride : 1), (u64)MiB(4)); // as far as the address reaches
+        D3D12_VERTEX_BUFFER_VIEW v = {address, (u32)bytes, stride};
+        D3D12_VERTEX_BUFFER_VIEW& bound = s->bound.vertex_buffers[i];
+        if (s->bound.vertex_buffer_mask & 1u << i && memcmp(&v, &bound, sizeof(v)) == 0)
+            continue;
+        bound = v;
+        s->bound.vertex_buffer_mask |= 1u << i;
+        v.BufferLocation = address ? list_root_view_address(c->list, address, GPU_READ) : 0;
+        if (!v.BufferLocation)
+            v = {};
+        l->IASetVertexBuffers(i, 1, &v);
+    }
+}
+
+// Draws record on what this returns, or not at all if it is null.
+static ID3D12GraphicsCommandList8* prepare_draw(D3d11Context* c, bool indexed) {
+    D3d11DrawState* s = c->draw;
+    s->shaders[STAGE_VERTEX] = (D3d11Shader*)c->vertex_shader;
+    s->shaders[STAGE_PIXEL] = (D3d11Shader*)c->pixel_shader;
+    const D3d11InputLayout* layout = (const D3d11InputLayout*)c->input_layout;
+    u32 topology = desktop_topology(c->topology);
+    if (!s->shaders[STAGE_VERTEX])
+        return nullptr;
+    if (!topology) {
+        LOG_W_ONCE("d3d11", "draws with primitives of hardware type %u aren't supported",
+                   (u32)(c->topology >> 41) & 0x3F);
+        return nullptr;
+    }
+    D3d11Shader* shaders[STAGE_COUNT] = {};
+    memcpy(shaders, s->shaders, GRAPHICS_STAGES * sizeof(*shaders));
+    const Program* p = find_program(shaders);
+    if (!p->signature)
+        return nullptr;
+    ID3D12GraphicsCommandList8* l = prepare(c, p, false);
+    Bound& b = s->bound;
+
+    PipelineKey key = {};
+    key.program = p->id;
+    key.layout = layout ? layout->id : 0;
+    key.blend = s->blend ? s->blend->id : 0;
+    key.rasterizer = s->rasterizer ? s->rasterizer->id : 0;
+    key.depth_stencil = s->depth_stencil ? s->depth_stencil->id : 0;
+    key.outputs = c->list->state.outputs;
+    if (!key.outputs.sample_count)
+        key.outputs.sample_count = 1;
+    if (s->sample_mask != (s->sample_mask & 0xFFFF) * 0x0001000100010001ull)
+        LOG_W_ONCE("d3d11", "sample masks that differ between a quad's pixels aren't supported");
+    key.sample_mask = (u32)s->sample_mask & ((1u << key.outputs.sample_count) - 1);
+    key.topology_type = topology_type(topology);
+    if (indexed &&
+        (topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP || topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP))
+        key.strip_cut = s->index_format == DXGI_FORMAT_R16_UINT
+                            ? D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF
+                            : D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFFFFFF;
+    if (memcmp(&key, &s->key, sizeof(key)) != 0) {
+        if (!cache_find(&g_pipelines, &key, (void**)&s->pipeline))
+            s->pipeline = (ID3D12PipelineState*)cache_add(&g_pipelines, &key,
+                                                          make_pipeline(s, p, shaders, layout, key));
+        s->key = key;
+    }
+    if (!s->pipeline)
+        return nullptr;
+    if (b.pipeline != s->pipeline) {
+        l->SetPipelineState(s->pipeline);
+        b.pipeline = s->pipeline;
+    }
+    bind_program(c, l, p, false);
+    if (b.topology != topology) {
+        l->IASetPrimitiveTopology((D3D12_PRIMITIVE_TOPOLOGY)topology);
+        b.topology = topology;
+    }
+    if (layout)
+        bind_vertex_buffers(c, l, layout->buffer_mask);
+    if (!b.fixed) {
+        D3D12_RECT scissors[ARRAY_COUNT(s->scissors)] = {};
+        bool scissor = s->rasterizer && s->rasterizer->rasterizer.ScissorEnable;
+        for (u32 i = 0; i < s->viewport_count; i++)
+            if (!scissor)
+                scissors[i] = {0, 0, D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION,
+                               D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION};
+            else if (i < s->scissor_count)
+                scissors[i] = s->scissors[i];
+        l->RSSetViewports(s->viewport_count, s->viewports);
+        l->RSSetScissorRects(s->viewport_count, scissors);
+        l->OMSetBlendFactor(s->blend_factor);
+        l->OMSetStencilRef(s->stencil_ref);
+        l->OMSetDepthBounds(s->depth_bounds[0], s->depth_bounds[1]);
+        b.fixed = true;
+    }
+    return l;
+}
+
+// The bound indices from `first` on, `count` of them. False without any.
+static bool bind_indices(D3d11Context* c, ID3D12GraphicsCommandList8* l, u32 first, u32 count) {
+    D3d11DrawState* s = c->draw;
+    u32 size = s->index_format == DXGI_FORMAT_R16_UINT ? 2 : 4;
+    D3D12_INDEX_BUFFER_VIEW v = {s->indices + (u64)first * size, count * size, s->index_format};
+    if (memcmp(&v, &s->bound.index_buffer, sizeof(v)) == 0)
+        return true;
+    s->bound.index_buffer = v;
+    v.BufferLocation =
+        s->indices ? list_translate_address(c->list, v.BufferLocation, v.SizeInBytes, GPU_READ) : 0;
+    if (!v.BufferLocation) {
+        s->bound.index_buffer = {};
+        return false;
+    }
+    l->IASetIndexBuffer(&v);
+    return true;
+}
+
+// --- draws -------------------------------------------------------------------------------------------
+
+static void draw(D3d11Context* c, u32 count, u32 instances, u32 first, u32 first_instance) {
+    if (!count || !instances)
+        return;
+    if (ID3D12GraphicsCommandList8* l = prepare_draw(c, false))
+        l->DrawInstanced(count, instances, first, first_instance);
+}
+
+static void draw_indexed(D3d11Context* c, u64 indices, u64 base, u32 instances) {
+    u32 count = (u32)(indices >> 32);
+    if (!count || !instances)
+        return;
+    if (ID3D12GraphicsCommandList8* l = prepare_draw(c, true))
+        if (bind_indices(c, l, (u32)indices, count))
+            l->DrawIndexedInstanced(count, instances, 0, (s32)(u32)base, (u32)(base >> 32));
+}
+
+static void WINAPI context_draw(D3d11Context* self, UINT count, UINT first) {
+    draw(self, count, 1, first, 0);
+}
+
+static void WINAPI context_draw_instanced(D3d11Context* self, UINT count, UINT64 first, UINT instances) {
+    draw(self, count, instances, (u32)first, (u32)(first >> 32));
+}
+
+static void WINAPI context_draw_indexed(D3d11Context* self, UINT64 indices, UINT64 base) {
+    draw_indexed(self, indices, base, 1);
+}
+
+static void WINAPI context_draw_indexed_instanced(D3d11Context* self, UINT64 indices, UINT64 base,
+                                                  UINT instances) {
+    draw_indexed(self, indices, base, instances);
+}
+
+// The commands indirect work reads its arguments as, which both Direct3D versions lay out the same.
+static ID3D12CommandSignature* g_draw_signature;
+static ID3D12CommandSignature* g_draw_indexed_signature;
+static ID3D12CommandSignature* g_dispatch_signature;
+
+static ID3D12CommandSignature* new_command_signature(D3D12_INDIRECT_ARGUMENT_TYPE type, u32 stride) {
+    D3D12_INDIRECT_ARGUMENT_DESC a = {type};
+    D3D12_COMMAND_SIGNATURE_DESC d = {stride, 1, &a};
+    ID3D12CommandSignature* s;
+    if (FAILED(gpu_device()->CreateCommandSignature(&d, nullptr, IID_PPV_ARGS(&s))))
+        FATAL("no command signature for indirect draws");
+    return s;
+}
+
+static void execute_indirect(D3d11Context* c, ID3D12GraphicsCommandList8* l,
+                             ID3D12CommandSignature* signature, const D3d11Resource* arguments, u32 offset) {
+    GpuAddress a;
+    if (!arguments ||
+        !list_translate_gpu(c->list, (u64)arguments->memory + offset, sizeof(D3D12_DRAW_INDEXED_ARGUMENTS),
+                            GPU_READ, &a, true, false, true))
+        return;
+    l->ExecuteIndirect(signature, 1, a.buffer, a.offset, nullptr, 0);
+    if (!a.permanent && a.buffer)
+        a.buffer->Release();
+}
+
+static void WINAPI context_draw_instanced_indirect(D3d11Context* self, D3d11Resource* arguments,
+                                                   UINT offset) {
+    if (ID3D12GraphicsCommandList8* l = prepare_draw(self, false))
+        execute_indirect(self, l, g_draw_signature, arguments, offset);
+}
+
+static void WINAPI context_draw_indexed_instanced_indirect(D3d11Context* self, D3d11Resource* arguments,
+                                                           UINT offset) {
+    D3d11DrawState* s = self->draw;
+    ID3D12GraphicsCommandList8* l = prepare_draw(self, true);
+    MemRange range;
+    if (!l || !s->indices || !mem_query_range((void*)s->indices, &range))
+        return;
+    u64 bytes = min((u64)range.base + range.size - s->indices, (u64)MiB(4)); // how many it reads isn't known
+    if (bind_indices(self, l, 0, (u32)(bytes / (s->index_format == DXGI_FORMAT_R16_UINT ? 2 : 4))))
+        execute_indirect(self, l, g_draw_indexed_signature, arguments, offset);
+}
+
+static ID3D12GraphicsCommandList8* prepare_dispatch(D3d11Context* c) {
+    D3d11Shader* shaders[STAGE_COUNT] = {};
+    shaders[STAGE_COMPUTE] = c->draw->shaders[STAGE_COMPUTE];
+    if (!shaders[STAGE_COMPUTE])
+        return nullptr;
+    const Program* p = find_program(shaders);
+    if (!p->compute)
+        return nullptr;
+    ID3D12GraphicsCommandList8* l = prepare(c, p, true);
+    if (c->draw->bound.pipeline != p->compute) {
+        l->SetPipelineState(p->compute);
+        c->draw->bound.pipeline = p->compute;
+    }
+    bind_program(c, l, p, true);
+    return l;
+}
+
+static void WINAPI context_dispatch(D3d11Context* self, UINT x, UINT y, UINT z) {
+    if (!x || !y || !z)
+        return;
+    if (ID3D12GraphicsCommandList8* l = prepare_dispatch(self))
+        l->Dispatch(x, y, z);
+}
+
+static void WINAPI context_dispatch_indirect(D3d11Context* self, D3d11Resource* arguments, UINT offset) {
+    if (ID3D12GraphicsCommandList8* l = prepare_dispatch(self))
+        execute_indirect(self, l, g_dispatch_signature, arguments, offset);
+}
+
+static void WINAPI context_enable_automatic_flush(D3d11Context* self, BOOL enable) {
+    self->draw->title_orders_dispatches = !enable;
+}
+
+// Waits for shaders of one stage and flushes of one cache, which title code orders its dispatches with.
+static void WINAPI context_send_event(D3d11Context* self, UINT) {
+    d3d11_full_barrier(self);
+}
+
+// --- binding by descriptor ---------------------------------------------------------------------------
+
+static void views_changed(D3d11DrawState* s, u32 stage) {
+    s->bound.views[stage == STAGE_COMPUTE] = false;
+}
+
+static void set_buffer(u64 slot[2], const D3d11Resource* buffer) {
+    slot[0] = buffer ? buffer->descriptor[0] : 0;
+    slot[1] = buffer ? buffer->descriptor[1] : 0;
+}
+
+template <u32 Stage>
+static void WINAPI context_set_constant_buffers(D3d11Context* self, UINT start, UINT count,
+                                                D3d11Resource* const* buffers) {
+    for (UINT i = 0; i < count && start + i < CONSTANT_BUFFERS; i++)
+        set_buffer(self->draw->registers.stages[Stage].constant_buffers[start + i],
+                   buffers ? buffers[i] : nullptr);
+}
+
+template <u32 Stage>
+static void WINAPI context_set_fast_constant_buffer(D3d11Context* self, UINT slot, D3d11Resource* buffer) {
+    context_set_constant_buffers<Stage>(self, slot, 1, &buffer);
+}
+
+// Placement buffers are bound at an address of the title's choice, not at the one they were made with.
+template <u32 Stage>
+static void WINAPI context_set_placement_constant_buffer(D3d11Context* self, UINT slot, D3d11Resource* buffer,
+                                                         void* base) {
+    context_set_constant_buffers<Stage>(self, slot, 1, &buffer);
+    if (buffer && slot < CONSTANT_BUFFERS)
+        self->draw->registers.stages[Stage].constant_buffers[slot][0] = (u64)base;
+}
+
+template <u32 Stage>
+static void WINAPI context_set_shader_resources(D3d11Context* self, UINT start, UINT count,
+                                                D3d11View* const* views) {
+    D3d11DrawState* s = self->draw;
+    for (UINT i = 0; i < count && start + i < VIEWS; i++) {
+        u64* slot = s->registers.stages[Stage].views[start + i];
+        if (views && views[i])
+            memcpy(slot, views[i]->descriptor, sizeof(views[i]->descriptor));
+        else
+            memset(slot, 0, sizeof(views[i]->descriptor));
+    }
+    views_changed(s, Stage);
+}
+
+template <u32 Stage>
+static void WINAPI context_set_fast_shader_resource(D3d11Context* self, UINT slot, D3d11View* view) {
+    context_set_shader_resources<Stage>(self, slot, 1, &view);
+}
+
+template <u32 Stage>
+static void WINAPI context_set_samplers(D3d11Context* self, UINT start, UINT count,
+                                        D3d11State* const* samplers) {
+    for (UINT i = 0; i < count && start + i < SAMPLERS; i++) {
+        u64* slot = self->draw->registers.stages[Stage].samplers[start + i];
+        const D3d11State* sampler = samplers ? samplers[i] : nullptr;
+        slot[0] = sampler ? sampler->descriptor[0] : 0;
+        slot[1] = sampler ? sampler->descriptor[1] : 0;
+    }
+}
+
+template <u32 Stage>
+static void WINAPI context_set_fast_sampler(D3d11Context* self, UINT slot, D3d11State* sampler) {
+    context_set_samplers<Stage>(self, slot, 1, &sampler);
+}
+
+static void set_unordered_views(D3d11Context* c, u32 stage, u32 start, u32 count, D3d11View* const* views,
+                                const UINT* counts) {
+    D3d11DrawState* s = c->draw;
+    for (u32 i = 0; i < count && start + i < UNORDERED_VIEWS; i++) {
+        u64* slot = s->registers.stages[stage].unordered_views[start + i];
+        if (!views || !views[i]) {
+            memset(slot, 0, 4 * sizeof(u64));
+            continue;
+        }
+        memcpy(slot, views[i]->descriptor, sizeof(views[i]->descriptor));
+        u32 counter = descriptor_counter(slot);
+        if (!counter || !counts || counts[i] == ~0u)
+            continue;
+        d3d11_full_barrier(c);
+        D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p = {
+            g_counters->GetGPUVirtualAddress() + (u64)counter * COUNTER_STRIDE, counts[i]};
+        c->list->desktop->WriteBufferImmediate(1, &p, nullptr);
+        s->writes_pending = true;
+    }
+    views_changed(s, stage);
+}
+
+static void WINAPI context_cs_set_unordered_access_views(D3d11Context* self, UINT start, UINT count,
+                                                         D3d11View* const* views, const UINT* counts) {
+    set_unordered_views(self, STAGE_COMPUTE, start, count, views, counts);
+}
+
+// Runs of descriptors to put into slots, each after a header, as title code queues them.
+#define FAST_COUNT(h)    ((h) & 0xFF)
+#define FAST_SLOT(h)     ((h) >> 8 & 0xFF)
+#define FAST_STAGE(h)    ((h) >> 16 & 0x7)
+#define FAST_BUFFER_VIEW 0x00400000u // a buffer's descriptor in a view's slot: half as large
+#define FAST_ADD_OFFSET  0x01000000u // the values are added to the descriptors' addresses
+#define FAST_UNORDERED   0x08000000u
+#define FAST_TYPE(h)     ((h) >> 28 & 0x7)
+#define FAST_FROM_OBJECT 0x80000000u // from the object with the descriptor, not from the descriptor's address
+enum { FAST_VIEW, FAST_BUFFER, FAST_SAMPLER };
+
+static void WINAPI context_set_fast_resources(D3d11Context* self, const u32* at, const u32* end) {
+    D3d11DrawState* s = self->draw;
+    while (at < end) {
+        u32 h = *at++;
+        u32 stage = FAST_STAGE(h), type = FAST_TYPE(h);
+        for (u32 i = 0; i < FAST_COUNT(h); i++, at += 4) {
+            u32 index = FAST_SLOT(h) + i;
+            const u8* from;
+            u64 offset;
+            memcpy(&from, at, sizeof(from)); // these aren't aligned
+            memcpy(&offset, at + 2, sizeof(offset));
+            u64* slot = nullptr;
+            u32 words = 2;
+            if (stage == VERTEX_BUFFERS) {
+                slot = index < ARRAY_COUNT(s->registers.vertex_buffers) ? s->registers.vertex_buffers[index]
+                                                                        : nullptr;
+            } else if (stage < STAGE_COUNT) {
+                auto& r = s->registers.stages[stage];
+                if (type == FAST_BUFFER && index < CONSTANT_BUFFERS)
+                    slot = r.constant_buffers[index];
+                else if (type == FAST_SAMPLER && index < SAMPLERS)
+                    slot = r.samplers[index];
+                else if (type == FAST_VIEW && h & FAST_UNORDERED && index < UNORDERED_VIEWS)
+                    slot = r.unordered_views[index];
+                else if (type == FAST_VIEW && !(h & FAST_UNORDERED) && index < VIEWS)
+                    slot = r.views[index];
+            }
+            if (!slot) {
+                LOG_W_ONCE("d3d11", "fast resources of an unknown kind (0x%08x)", h);
+                continue;
+            }
+            if (type == FAST_VIEW && stage != VERTEX_BUFFERS) {
+                words = h & FAST_BUFFER_VIEW ? 2 : 4;
+                views_changed(s, stage);
+                memset(slot, 0, 4 * sizeof(u64));
+            }
+            if (from && h & FAST_FROM_OBJECT)
+                from +=
+                    type == FAST_VIEW ? offsetof(D3d11View, descriptor) : offsetof(D3d11Resource, descriptor);
+            if (from)
+                memcpy(slot, from, words * sizeof(u64));
+            else
+                memset(slot, 0, words * sizeof(u64));
+            if (!(h & FAST_ADD_OFFSET))
+                continue;
+            if (words == 4 && slot[2] == D3D11_TEXTURE_DESCRIPTOR) {
+                if (offset)
+                    LOG_W_ONCE("d3d11", "texture views moved to other memory aren't supported");
+                continue;
+            }
+            slot[0] += offset;
+        }
+    }
+}
+static_assert(offsetof(D3d11State, descriptor) == offsetof(D3d11Resource, descriptor), "descriptor places");
+
+// Titles save the registers at the end of a deferred context's list and load them at the start of its next
+// one, for state to outlive it. The hardware does so when the lists run, one after the other; they are
+// recorded side by side, so each context keeps what it saves. shortcut: saves everything whatever range and
+// buffer are named, until a title saves less than all of it.
+static void WINAPI context_store_constant_ram(D3d11Context* self, UINT, D3d11Resource*, UINT, UINT, UINT) {
+    self->draw->saved = self->draw->registers;
+}
+
+static void WINAPI context_load_constant_ram(D3d11Context* self, UINT, D3d11Resource*, UINT, UINT, UINT) {
+    D3d11DrawState* s = self->draw;
+    s->registers = s->saved;
+    s->bound.views[0] = s->bound.views[1] = false;
+}
+
+// --- other state -------------------------------------------------------------------------------------
+
+template <typename T> static void hold(T** slot, T* object) {
+    if (*slot == object)
+        return;
+    if (object)
+        d3d11_add_ref(object);
+    d3d11_release(*slot);
+    *slot = object;
+}
+
+template <u32 Stage>
+static void WINAPI context_set_shader(D3d11Context* self, D3d11Shader* shader, void*, UINT) {
+    hold(&self->draw->shaders[Stage], shader);
+}
+
+static void WINAPI context_vs_set_shader(D3d11Context* self, void* shader, void*, UINT) {
+    self->vertex_shader = shader;
+}
+
+static void WINAPI context_ps_set_shader(D3d11Context* self, void* shader, void*, UINT) {
+    self->pixel_shader = shader;
+}
+
+static void WINAPI context_set_input_layout(D3d11Context* self, void* layout) {
+    self->input_layout = layout;
+}
+
+static void WINAPI context_set_vertex_buffers(D3d11Context* self, UINT start, UINT count,
+                                              D3d11Resource* const* buffers, const UINT* strides,
+                                              const UINT* offsets) {
+    for (UINT i = 0; i < count && start + i < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT; i++) {
+        u64* slot = self->draw->registers.vertex_buffers[start + i];
+        const D3d11Resource* b = buffers ? buffers[i] : nullptr;
+        u32 stride = b && strides ? strides[i] : 0;
+        u32 offset = b && offsets ? offsets[i] : 0;
+        u32 bytes = b && offset < b->buffer.desktop.ByteWidth ? b->buffer.desktop.ByteWidth - offset : 0;
+        slot[0] = b ? ((u64)b->memory + offset) | (u64)stride << 48 : 0;
+        slot[1] = bytes / (stride ? stride : 1);
+    }
+}
+
+#define HARDWARE_INDEX_16 0
+
+static void WINAPI context_set_placement_index_buffer(D3d11Context* self, UINT format, D3d11Resource* buffer,
+                                                      void* base) {
+    self->draw->indices = buffer ? (u64)base : 0;
+    self->draw->index_format = format == HARDWARE_INDEX_16 ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
+}
+
+static void WINAPI context_set_index_buffer(D3d11Context* self, UINT format, D3d11Resource* buffer,
+                                            UINT offset) {
+    context_set_placement_index_buffer(self, format, buffer, buffer ? (u8*)buffer->memory + offset : nullptr);
+}
+
+static void set_targets(D3d11DrawState* s, u32 count, D3d11View* const* targets, D3d11View* depth) {
+    count = min(count, (u32)ARRAY_COUNT(s->targets));
+    s->target_count = 0;
+    for (u32 i = 0; i < ARRAY_COUNT(s->targets); i++) {
+        D3d11View* t = i < count && targets ? targets[i] : nullptr;
+        hold(&s->targets[i], t);
+        if (t)
+            s->target_count = i + 1;
+    }
+    hold(&s->depth, depth);
+    s->bound.targets = false;
+}
+
+static void WINAPI context_om_set_render_targets(D3d11Context* self, UINT count, D3d11View* const* targets,
+                                                 D3d11View* depth) {
+    set_targets(self->draw, count, targets, depth);
+    set_unordered_views(self, STAGE_PIXEL, 0, UNORDERED_VIEWS, nullptr, nullptr);
+}
+
+static void WINAPI context_om_set_render_targets_and_uavs(D3d11Context* self, UINT count,
+                                                          D3d11View* const* targets, D3d11View* depth,
+                                                          UINT first, UINT view_count,
+                                                          D3d11View* const* views, const UINT* counts) {
+    if (count != D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL)
+        set_targets(self->draw, count, targets, depth);
+    if (view_count != D3D11_KEEP_UNORDERED_ACCESS_VIEWS) {
+        set_unordered_views(self, STAGE_PIXEL, 0, UNORDERED_VIEWS, nullptr, nullptr);
+        set_unordered_views(self, STAGE_PIXEL, first, view_count, views, counts);
+    }
+}
+
+static void WINAPI context_om_set_blend_state(D3d11Context* self, D3d11State* state, const FLOAT factor[4],
+                                              UINT sample_mask) {
+    static const f32 k_ones[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    D3d11DrawState* s = self->draw;
+    hold(&s->blend, state);
+    memcpy(s->blend_factor, factor ? factor : k_ones, sizeof(s->blend_factor));
+    s->sample_mask = (sample_mask & 0xFFFF) * 0x0001000100010001ull;
+    s->bound.fixed = false;
+}
+
+static void WINAPI context_om_set_sample_mask(D3d11Context* self, UINT64 mask) {
+    self->draw->sample_mask = mask;
+}
+
+static void WINAPI context_om_set_depth_stencil_state(D3d11Context* self, D3d11State* state, UINT ref) {
+    hold(&self->draw->depth_stencil, state);
+    self->draw->stencil_ref = ref;
+    self->draw->bound.fixed = false;
+}
+
+static void WINAPI context_om_set_depth_bounds(D3d11Context* self, FLOAT low, FLOAT high) {
+    self->draw->depth_bounds[0] = low;
+    self->draw->depth_bounds[1] = high;
+    self->draw->bound.fixed = false;
+}
+
+static void WINAPI context_rs_set_state(D3d11Context* self, D3d11State* state) {
+    hold(&self->draw->rasterizer, state);
+    self->draw->bound.fixed = false; // whether there are scissors
+}
+
+static void WINAPI context_rs_set_viewports(D3d11Context* self, UINT count, const D3D11_VIEWPORT* viewports) {
+    D3d11DrawState* s = self->draw;
+    s->viewport_count = min(count, (UINT)ARRAY_COUNT(s->viewports));
+    static_assert(sizeof(D3D11_VIEWPORT) == sizeof(D3D12_VIEWPORT), "viewports are the same");
+    if (s->viewport_count)
+        memcpy(s->viewports, viewports, s->viewport_count * sizeof(*viewports));
+    s->bound.fixed = false;
+}
+
+static void WINAPI context_rs_set_scissor_rects(D3d11Context* self, UINT count, const D3D11_RECT* rects) {
+    D3d11DrawState* s = self->draw;
+    s->scissor_count = min(count, (UINT)ARRAY_COUNT(s->scissors));
+    if (s->scissor_count)
+        memcpy(s->scissors, rects, s->scissor_count * sizeof(*rects));
+    s->bound.fixed = false;
+}
+
+void d3d11_draw_state_clear(D3d11Context* c) {
+    D3d11DrawState* s = c->draw;
+    c->topology = 0;
+    c->input_layout = c->vertex_shader = c->pixel_shader = nullptr;
+    s->shaders[STAGE_VERTEX] = s->shaders[STAGE_PIXEL] = nullptr; // copies of those
+    for (D3d11Shader*& shader : s->shaders)
+        hold(&shader, (D3d11Shader*)nullptr);
+    hold(&s->blend, (D3d11State*)nullptr);
+    hold(&s->rasterizer, (D3d11State*)nullptr);
+    hold(&s->depth_stencil, (D3d11State*)nullptr);
+    set_targets(s, 0, nullptr, nullptr);
+    memset(&s->registers, 0, sizeof(s->registers));
+    usize rest = offsetof(D3d11DrawState, target_count);
+    memset((u8*)s + rest, 0, sizeof(*s) - rest);
+    for (f32& f : s->blend_factor)
+        f = 1.0f;
+    s->sample_mask = ~0ull;
+    s->depth_bounds[1] = 1.0f;
+}
+
+D3d11DrawState* d3d11_draw_state_new() {
+    D3d11DrawState* s = (D3d11DrawState*)calloc(1, sizeof(D3d11DrawState));
+    if (!s)
+        FATAL("out of memory creating a Direct3D 11 context");
+    return s;
+}
+
+// --- copies and clears -------------------------------------------------------------------------------
+
+// Around work other than draws and dispatches: it sees what shaders wrote before, and they what it wrote.
+static void begin_other_work(D3d11Context* c) {
+    if (c->draw->writes_pending)
+        d3d11_full_barrier(c);
+}
+
+static void end_other_work(D3d11Context* c) {
+    c->draw->writes_pending = true;
+    d3d11_draw_state_unbound(c);
+}
+
+static void WINAPI context_copy_resource(D3d11Context* self, D3d11Resource* dst, D3d11Resource* src) {
+    if (!dst || !src || dst == src)
+        return;
+    begin_other_work(self);
+    if (dst->dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
+        list_copy_memory_to_memory_x(self->list, (u64)dst->memory, (u64)src->memory,
+                                     min(dst->buffer.desktop.ByteWidth, src->buffer.desktop.ByteWidth), 0);
+    } else {
+        d3d11_use(self, dst, D3D12_RESOURCE_STATE_COPY_DEST);
+        d3d11_use(self, src, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list_copy_resource(self->list, dst->d3d12, src->d3d12);
+    }
+    end_other_work(self);
+}
+
+static void WINAPI context_copy_subresource_region(D3d11Context* self, D3d11Resource* dst, UINT dst_index,
+                                                   UINT x, UINT y, UINT z, D3d11Resource* src, UINT src_index,
+                                                   const D3D11_BOX* box) {
+    if (!dst || !src)
+        return;
+    begin_other_work(self);
+    if (dst->dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
+        u32 from = box ? box->left : 0;
+        u32 to = box ? box->right : src->buffer.desktop.ByteWidth;
+        if (to > from)
+            list_copy_memory_to_memory_x(self->list, (u64)dst->memory + x, (u64)src->memory + from, to - from,
+                                         0);
+    } else if (dst == src) {
+        LOG_W_ONCE("d3d11", "copies within one texture aren't supported");
+    } else {
+        d3d11_use(self, dst, D3D12_RESOURCE_STATE_COPY_DEST);
+        d3d11_use(self, src, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION d = {(ID3D12Resource*)dst->d3d12,
+                                         D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        D3D12_TEXTURE_COPY_LOCATION s = {(ID3D12Resource*)src->d3d12,
+                                         D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        d.SubresourceIndex = dst_index;
+        s.SubresourceIndex = src_index;
+        list_copy_texture_region(self->list, &d, x, y, z, &s, (const D3D12_BOX*)box);
+    }
+    end_other_work(self);
+}
+
+static void WINAPI context_resolve_subresource(D3d11Context* self, D3d11Resource* dst, UINT dst_index,
+                                               D3d11Resource* src, UINT src_index, DXGI_FORMAT format) {
+    if (!dst || !src)
+        return;
+    if (src->texture2d.desktop.SampleDesc.Count <= 1) {
+        context_copy_subresource_region(self, dst, dst_index, 0, 0, 0, src, src_index, nullptr);
+        return;
+    }
+    begin_other_work(self);
+    d3d11_use(self, dst, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+    d3d11_use(self, src, D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+    list_resolve_subresource(self->list, dst->d3d12, dst_index, src->d3d12, src_index, format);
+    end_other_work(self);
+}
+
+static void WINAPI context_copy_structure_count(D3d11Context* self, D3d11Resource* dst, UINT offset,
+                                                D3d11View* view) {
+    u32 counter = view ? descriptor_counter(view->descriptor) : 0;
+    GpuAddress a;
+    if (!dst || !counter ||
+        !list_translate_gpu(self->list, (u64)dst->memory + offset, 4, GPU_WRITE, &a, true, false, true))
+        return;
+    d3d11_full_barrier(self);
+    self->list->desktop->CopyBufferRegion(a.buffer, a.offset, g_counters, (u64)counter * COUNTER_STRIDE, 4);
+    if (!a.permanent && a.buffer)
+        a.buffer->Release();
+    list_note_written_at(self->list, (u64)dst->memory + offset, 4);
+    end_other_work(self);
+}
+
+static void clear_unordered_view(D3d11Context* c, D3d11View* view, const UINT* uints, const FLOAT* floats) {
+    if (!view)
+        return;
+    begin_other_work(c);
+    D3d11TextureView v;
+    if (d3d11_texture_view(view->descriptor, &v)) {
+        if (!v.written)
+            return;
+        d3d11_use(c, v.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        target_tiles_touch(v.resource->d3d12);
+        Descriptors t = take_descriptors(c, 1);
+        gpu_device()->CopyDescriptorsSimple(1, t.cpu, v.desktop, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        ID3D12GraphicsCommandList8* l = c->list->desktop;
+        l->SetDescriptorHeaps(1, &t.heap);
+        if (uints)
+            l->ClearUnorderedAccessViewUint(t.gpu, v.desktop, v.written, uints, 0, nullptr);
+        else
+            l->ClearUnorderedAccessViewFloat(t.gpu, v.desktop, v.written, floats, 0, nullptr);
+    } else if (view->resource->dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
+        // Raw and structured buffers are filled with the first value.
+        const u64* h = view->descriptor;
+        u32 stride = (u32)(h[0] >> 48) & 0x3FFF;
+        u32 value;
+        memcpy(&value, uints ? (const void*)uints : floats, sizeof(value));
+        list_fill_32bit_x(c->list, h[0] & D3D11_DESCRIPTOR_ADDRESS_MASK,
+                          (u64)(u32)h[1] * (stride ? stride : 1), value, 0);
+    }
+    end_other_work(c);
+}
+
+static void WINAPI context_clear_uav_uint(D3d11Context* self, D3d11View* view, const UINT values[4]) {
+    clear_unordered_view(self, view, values, nullptr);
+}
+
+static void WINAPI context_clear_uav_float(D3d11Context* self, D3d11View* view, const FLOAT values[4]) {
+    clear_unordered_view(self, view, nullptr, values);
+}
+
+// Pipelines drawing mips, per target format; made on first use.
+static SRWLOCK g_mip_lock = SRWLOCK_INIT;
+static ID3D12RootSignature* g_mip_signature;
+static ID3D12PipelineState* g_mip_pipelines[256];
+
+static ID3D12PipelineState* mip_pipeline(DXGI_FORMAT format) {
+    AcquireSRWLockExclusive(&g_mip_lock);
+    ID3D12PipelineState** pipeline = &g_mip_pipelines[(u8)format];
+    if (!g_mip_signature && FAILED(gpu_device()->CreateRootSignature(0, k_mip_vs, sizeof(k_mip_vs),
+                                                                     IID_PPV_ARGS(&g_mip_signature))))
+        FATAL("no root signature to make mips with");
+    if (!*pipeline) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {};
+        d.pRootSignature = g_mip_signature;
+        d.VS = {k_mip_vs, sizeof(k_mip_vs)};
+        d.PS = {k_mip_ps, sizeof(k_mip_ps)};
+        d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        d.SampleMask = UINT_MAX;
+        d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        d.NumRenderTargets = 1;
+        d.RTVFormats[0] = format;
+        d.SampleDesc.Count = 1;
+        HRESULT hr = gpu_device()->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(pipeline));
+        if (FAILED(hr))
+            LOG_W("d3d11", "mips of format %u can't be made (0x%08lx)", format, (unsigned long)hr);
+    }
+    ReleaseSRWLockExclusive(&g_mip_lock);
+    return *pipeline;
+}
+
+static void mip_barrier(D3d11Context* c, const D3d11Resource* r, u32 subresource, bool read) {
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = (ID3D12Resource*)r->d3d12;
+    b.Transition.Subresource = subresource;
+    b.Transition.StateBefore = read ? D3D12_RESOURCE_STATE_RENDER_TARGET : READ_STATE;
+    b.Transition.StateAfter = read ? READ_STATE : D3D12_RESOURCE_STATE_RENDER_TARGET;
+    console_record_resource_barriers(c->list, 1, &b);
+}
+
+static void WINAPI context_generate_mips(D3d11Context* self, D3d11View* view) {
+    if (!view || !view->slot)
+        return;
+    D3d11Resource* r = view->resource;
+    const D3D11_TEXTURE2D_DESC& t = r->texture2d.desktop;
+    if (r->dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D || !(t.BindFlags & D3D11_BIND_RENDER_TARGET)) {
+        LOG_W_ONCE("d3d11", "mips are only made for 2D render targets");
+        return;
+    }
+    ID3D12PipelineState* pipeline = mip_pipeline(view->format);
+    if (!pipeline)
+        return;
+    begin_other_work(self);
+    d3d11_use(self, r, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    for (u32 slice = 0; slice < t.ArraySize; slice++) {
+        for (u32 mip = 1; mip < t.MipLevels; mip++) {
+            u32 source = slice * t.MipLevels + mip - 1;
+            D3D11_RENDER_TARGET_VIEW_DESC td = {view->format, D3D11_RTV_DIMENSION_TEXTURE2DARRAY};
+            td.Texture2DArray = {mip, slice, 1};
+            D3d11View* target;
+            if (FAILED(d3d11_create_render_target_view(g_d3d11_device, r, &td, &target)))
+                break;
+            D3D12_SHADER_RESOURCE_VIEW_DESC sd = {view->format, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                                                  D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
+            sd.Texture2DArray = {mip - 1, 1, slice, 1};
+            Descriptors table = take_descriptors(self, 1);
+            write_texture_srv(g_d3d11_device->d3d12, r->d3d12, &sd, table.cpu);
+
+            mip_barrier(self, r, source, true);
+            list_om_set_render_targets(self->list, 1, &target->target, FALSE, nullptr);
+            u32 width = t.Width >> mip ? t.Width >> mip : 1, height = t.Height >> mip ? t.Height >> mip : 1;
+            D3D12_VIEWPORT viewport = {0, 0, (f32)width, (f32)height, 0, 1};
+            D3D12_RECT scissor = {0, 0, (LONG)width, (LONG)height};
+            ID3D12GraphicsCommandList8* l = self->list->desktop;
+            l->SetDescriptorHeaps(1, &table.heap);
+            l->SetGraphicsRootSignature(g_mip_signature);
+            l->SetGraphicsRootDescriptorTable(0, table.gpu);
+            l->SetPipelineState(pipeline);
+            l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            l->RSSetViewports(1, &viewport);
+            l->RSSetScissorRects(1, &scissor);
+            l->DrawInstanced(3, 1, 0, 0);
+            mip_barrier(self, r, source, false);
+            d3d11_release(target);
+        }
+    }
+    list_om_set_render_targets(self->list, 0, nullptr, FALSE, nullptr);
+    end_other_work(self);
+}
+
+// --- queries -----------------------------------------------------------------------------------------
+
+#define QUERIES 4096
+static ID3D12QueryHeap* g_query_heap;
+static ID3D12Resource* g_query_results; // the CPU reads them, by the query's index
+static const u64* g_query_data;
+static SRWLOCK g_query_lock = SRWLOCK_INIT;
+static u32 g_free_queries[QUERIES];
+static u32 g_free_query_count;
+
+bool d3d11_query_take(u32* index) {
+    AcquireSRWLockExclusive(&g_query_lock);
+    bool any = g_free_query_count != 0;
+    if (any)
+        *index = g_free_queries[--g_free_query_count];
+    ReleaseSRWLockExclusive(&g_query_lock);
+    return any;
+}
+
+void d3d11_query_give(u32 index) {
+    AcquireSRWLockExclusive(&g_query_lock);
+    g_free_queries[g_free_query_count++] = index;
+    ReleaseSRWLockExclusive(&g_query_lock);
+}
+
+static bool counts_samples(const D3d11Query* q) {
+    return q->desc.Query == D3D11_QUERY_OCCLUSION || q->desc.Query == D3D11_QUERY_OCCLUSION_PREDICATE;
+}
+
+static void WINAPI context_begin(D3d11Context* self, D3d11Query* query) {
+    if (!query || !counts_samples(query))
+        return;
+    self->list->desktop->BeginQuery(g_query_heap, D3D12_QUERY_TYPE_OCCLUSION, query->index);
+    self->list->open_queries++; // the list isn't split meanwhile
+}
+
+static void WINAPI context_end(D3d11Context* self, D3d11Query* query) {
+    if (!query)
+        return;
+    if (counts_samples(query)) {
+        ID3D12GraphicsCommandList8* l = self->list->desktop;
+        l->EndQuery(g_query_heap, D3D12_QUERY_TYPE_OCCLUSION, query->index);
+        l->ResolveQueryData(g_query_heap, D3D12_QUERY_TYPE_OCCLUSION, query->index, 1, g_query_results,
+                            (u64)query->index * 8);
+        self->list->open_queries--;
+    }
+    query->submission = 0;
+    D3d11Query** queries = d3d11_batch_queries(self);
+    for (D3d11Query* q = *queries; q; q = q->next)
+        if (q == query)
+            return;
+    query->next = *queries;
+    *queries = query;
+}
+
+static HRESULT WINAPI context_get_data(D3d11Context* self, D3d11Query* query, void* data, UINT size,
+                                       UINT flags) {
+    if (!query)
+        return E_INVALIDARG;
+    if (!query->submission && !(flags & D3D11_ASYNC_GETDATA_DONOTFLUSH) && !self->deferred)
+        d3d11_submit(self);
+    if (!query->submission || !d3d11_submission_done(g_d3d11_context, query->submission))
+        return S_FALSE;
+    if (!data)
+        return S_OK;
+    u64 samples = counts_samples(query) ? g_query_data[query->index] : 0;
+    if (query->desc.Query == D3D11_QUERY_OCCLUSION && size >= sizeof(u64))
+        memcpy(data, &samples, sizeof(samples));
+    else if (size >= sizeof(BOOL))
+        *(BOOL*)data = query->desc.Query == D3D11_QUERY_EVENT || samples != 0;
+    return S_OK;
+}
+
+// Work under a predicate may be done whatever its result.
+static void WINAPI context_set_predication(D3d11Context*, D3d11Query*, BOOL) {}
+
+// --- entries -----------------------------------------------------------------------------------------
+
+// The setters of a stage, whose table entries are all over the table.
+#define STAGE_ENTRIES(stage, constants, views, samplers, fast, placement)                                    \
+    CONSOLE_ENTRY(constants, context_set_constant_buffers<stage>),                                           \
+        CONSOLE_ENTRY(views, context_set_shader_resources<stage>),                                           \
+        CONSOLE_ENTRY(samplers, context_set_samplers<stage>),                                                \
+        CONSOLE_ENTRY(fast, context_set_fast_constant_buffer<stage>),                                        \
+        CONSOLE_ENTRY(fast + 1, context_set_fast_shader_resource<stage>),                                    \
+        CONSOLE_ENTRY(fast + 2, context_set_fast_sampler<stage>),                                            \
+        CONSOLE_ENTRY(placement, context_set_placement_constant_buffer<stage>)
+
+const ConsoleEntry k_d3d11_draw_entries[] = {
+    STAGE_ENTRIES(STAGE_VERTEX, 8, 25, 26, 163, 182),
+    STAGE_ENTRIES(STAGE_PIXEL, 17, 9, 11, 160, 180),
+    STAGE_ENTRIES(STAGE_GEOMETRY, 23, 31, 32, 166, 184),
+    STAGE_ENTRIES(STAGE_COMPUTE, 71, 67, 70, 169, 186),
+    STAGE_ENTRIES(STAGE_HULL, 62, 59, 61, 172, 188),
+    STAGE_ENTRIES(STAGE_DOMAIN, 66, 63, 65, 175, 190),
+    CONSOLE_ENTRY(10, context_ps_set_shader),
+    CONSOLE_ENTRY(12, context_vs_set_shader),
+    CONSOLE_ENTRY(13, context_draw_indexed),
+    CONSOLE_ENTRY(14, context_draw),
+    CONSOLE_ENTRY(18, context_set_input_layout),
+    CONSOLE_ENTRY(19, context_set_vertex_buffers),
+    CONSOLE_ENTRY(20, context_set_index_buffer),
+    CONSOLE_ENTRY(21, context_draw_indexed_instanced),
+    CONSOLE_ENTRY(22, context_draw_instanced),
+    CONSOLE_ENTRY(24, context_set_shader<STAGE_GEOMETRY>),
+    CONSOLE_ENTRY(27, context_begin),
+    CONSOLE_ENTRY(28, context_end),
+    CONSOLE_ENTRY(29, context_get_data),
+    CONSOLE_ENTRY(30, context_set_predication),
+    CONSOLE_ENTRY(33, context_om_set_render_targets),
+    CONSOLE_ENTRY(34, context_om_set_render_targets_and_uavs),
+    CONSOLE_ENTRY(35, context_om_set_blend_state),
+    CONSOLE_ENTRY(36, context_om_set_depth_stencil_state),
+    CONSOLE_ENTRY(39, context_draw_indexed_instanced_indirect),
+    CONSOLE_ENTRY(40, context_draw_instanced_indirect),
+    CONSOLE_ENTRY(41, context_dispatch),
+    CONSOLE_ENTRY(42, context_dispatch_indirect),
+    CONSOLE_ENTRY(43, context_rs_set_state),
+    CONSOLE_ENTRY(44, context_rs_set_viewports),
+    CONSOLE_ENTRY(45, context_rs_set_scissor_rects),
+    CONSOLE_ENTRY(46, context_copy_subresource_region),
+    CONSOLE_ENTRY(47, context_copy_resource),
+    CONSOLE_ENTRY(49, context_copy_structure_count),
+    CONSOLE_ENTRY(51, context_clear_uav_uint),
+    CONSOLE_ENTRY(52, context_clear_uav_float),
+    CONSOLE_ENTRY(54, context_generate_mips),
+    CONSOLE_ENTRY(57, context_resolve_subresource),
+    CONSOLE_ENTRY(60, context_set_shader<STAGE_HULL>),
+    CONSOLE_ENTRY(64, context_set_shader<STAGE_DOMAIN>),
+    CONSOLE_ENTRY(68, context_cs_set_unordered_access_views),
+    CONSOLE_ENTRY(69, context_set_shader<STAGE_COMPUTE>),
+    CONSOLE_ENTRY(110, d3d11_draw_state_clear),
+    CONSOLE_ENTRY(193, context_set_placement_index_buffer),
+    CONSOLE_ENTRY(196, context_enable_automatic_flush),
+    CONSOLE_ENTRY(197, context_send_event),
+    CONSOLE_ENTRY(205, context_om_set_depth_bounds),
+    CONSOLE_ENTRY(207, context_om_set_sample_mask),
+    CONSOLE_ENTRY(209, context_set_fast_resources),
+    CONSOLE_ENTRY(254, context_store_constant_ram),
+    CONSOLE_ENTRY(255, context_load_constant_ram),
+};
+const u32 k_d3d11_draw_entry_count = ARRAY_COUNT(k_d3d11_draw_entries);
+
+void d3d11_draw_init() {
+    ID3D12Device* device = gpu_device();
+    g_view_stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    g_sampler_stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    D3D12_DESCRIPTOR_HEAP_DESC nulls = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2 * NULL_VIEW_DIMENSIONS};
+    D3D12_DESCRIPTOR_HEAP_DESC samplers = {D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, ARRAY_COUNT(g_samplers),
+                                           D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    D3D12_QUERY_HEAP_DESC queries = {D3D12_QUERY_HEAP_TYPE_OCCLUSION, QUERIES};
+    if (FAILED(device->CreateDescriptorHeap(&nulls, IID_PPV_ARGS(&g_null_views))) ||
+        FAILED(device->CreateDescriptorHeap(&samplers, IID_PPV_ARGS(&g_sampler_heap))) ||
+        FAILED(device->CreateQueryHeap(&queries, IID_PPV_ARGS(&g_query_heap))))
+        FATAL("no descriptor or query heaps for Direct3D 11");
+    for (u32 i = 0; i < NULL_VIEW_DIMENSIONS; i++) {
+        write_null_view(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 0, i, null_view(false, i));
+        write_null_view(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SHADOW_VIEW_UAV, i, null_view(true, i));
+    }
+    g_zeros = new_buffer(ZERO_BYTES, D3D12_HEAP_TYPE_DEFAULT, "D3D11 zeros");
+    g_discard = new_buffer(ZERO_BYTES, D3D12_HEAP_TYPE_DEFAULT, "D3D11 discarded writes");
+    g_counters = new_buffer(64 * COUNTER_STRIDE, D3D12_HEAP_TYPE_DEFAULT, "D3D11 append counters");
+    g_query_results = new_buffer(QUERIES * 8, D3D12_HEAP_TYPE_READBACK, "D3D11 query results");
+    g_query_results->Map(0, nullptr, (void**)&g_query_data);
+    for (u32 i = 0; i < QUERIES; i++)
+        g_free_queries[g_free_query_count++] = i;
+    g_draw_signature = new_command_signature(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, sizeof(D3D12_DRAW_ARGUMENTS));
+    g_draw_indexed_signature = new_command_signature(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+                                                     sizeof(D3D12_DRAW_INDEXED_ARGUMENTS));
+    g_dispatch_signature =
+        new_command_signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, sizeof(D3D12_DISPATCH_ARGUMENTS));
+}

@@ -141,16 +141,51 @@ static void test_placement_layout() {
 // Tile mode layouts against the console library's own answers: sizes, planes, and where a texel lands. The
 // addressing shaders and copies use then has to agree with the texel offsets everywhere.
 static void test_tile_modes() {
-    CHECK(console_layout_init(CONSOLE_ONE_X));
     const u32 D1 = D3D12_RESOURCE_DIMENSION_TEXTURE1D, D2 = D3D12_RESOURCE_DIMENSION_TEXTURE2D,
               D3 = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-    const struct {
+    struct Expected {
         ConsoleTextureDesc desc;
         u64 size, alignment;
         u32 planes, plane;
         u32 at[5]; // mip, x, y, z or slice, sample
         u64 offset;
-    } expected[] = {
+    };
+    auto check = [](const Expected& e) {
+        ConsoleTextureLayout l;
+        CHECK(console_texture_layout(e.desc, &l));
+        CHECK(l.size == e.size && l.base_alignment == e.alignment && l.plane_count == e.planes);
+        CHECK(console_texel_offset(e.desc, l, e.plane, e.at[0], e.at[1], e.at[2], e.at[3], e.at[4],
+                                   nullptr) == e.offset);
+    };
+    // The first Xbox One's.
+    const Expected expected_first[] = {
+        {{D2, 1024, 512, 1, 8, DXGI_FORMAT_BC1_UNORM, 1, 0x10d, 0},
+         0x55a00,
+         0x100,
+         1,
+         0,
+         {1, 100, 50, 0, 0},
+         0x4d8c0},
+        {{D2, 1920, 1080, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 1, 0x10e, 0x1},
+         0x7fe000,
+         0x2000,
+         2,
+         0,
+         {0, 1234, 567, 0, 0},
+         0x423db8},
+        {{D2, 1920, 1080, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, 4, 0x10e, 0x1},
+         0x41c4000,
+         0x8000,
+         3,
+         0,
+         {0, 1500, 900, 0, 3},
+         0x3adee80},
+    };
+    CHECK(console_layout_init(CONSOLE_ONE_X, true));
+    for (const Expected& e : expected_first)
+        check(e);
+
+    const Expected expected[] = {
         {{D2, 512, 512, 1, 10, DXGI_FORMAT_BC1_UNORM, 1, 0x10d, 0},
          0x2b400,
          0x100,
@@ -250,13 +285,9 @@ static void test_tile_modes() {
          {0, 1234, 567, 3, 0},
          0x34955b8},
     };
-    for (const auto& e : expected) {
-        ConsoleTextureLayout l;
-        CHECK(console_texture_layout(e.desc, &l));
-        CHECK(l.size == e.size && l.base_alignment == e.alignment && l.plane_count == e.planes);
-        CHECK(console_texel_offset(e.desc, l, e.plane, e.at[0], e.at[1], e.at[2], e.at[3], e.at[4],
-                                   nullptr) == e.offset);
-    }
+    CHECK(console_layout_init(CONSOLE_ONE_X));
+    for (const Expected& e : expected)
+        check(e);
 
     const DXGI_FORMAT formats[] = {DXGI_FORMAT_R8_UNORM,           DXGI_FORMAT_R8G8_UNORM,
                                    DXGI_FORMAT_R8G8B8A8_UNORM,     DXGI_FORMAT_R16G16B16A16_FLOAT,
