@@ -8,6 +8,7 @@
 #include <windows.ui.core.h>
 
 #include "hle/hle.h"
+#include "hle/xgameruntime/user.h"
 #include "loader/loader.h"
 
 using namespace ABI::Windows::ApplicationModel::Activation;
@@ -198,6 +199,8 @@ struct CoreWindow : WinRtObject<WindowInterface> {
     WINRT_EVENT(VisibilityChanged)
 
     static ui::CoreVirtualKeyStates key_states(SHORT host) {
+        if (!g_local_play.kbm)
+            return ui::CoreVirtualKeyStates_None;
         return (ui::CoreVirtualKeyStates)((host < 0 ? ui::CoreVirtualKeyStates_Down : 0) |
                                           ((host & 1) ? ui::CoreVirtualKeyStates_Locked : 0));
     }
@@ -211,6 +214,8 @@ static CoreWindow g_core_window;
 
 static LRESULT CALLBACK core_window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     CoreWindow& w = g_core_window;
+    if (!g_local_play.kbm)
+        return DefWindowProcW(hwnd, msg, wp, lp);
     switch (msg) {
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:

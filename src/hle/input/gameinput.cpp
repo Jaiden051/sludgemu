@@ -26,6 +26,8 @@ namespace {
 static const HRESULT GI_E_DEVICE_NOT_FOUND = (HRESULT)0x838A0002L;
 static const HRESULT GI_E_READING_NOT_FOUND = (HRESULT)0x838A0003L;
 
+static const u32 GI_KIND_KEYBOARD = 0x00000010u;
+static const u32 GI_KIND_MOUSE = 0x00000020u;
 static const u32 GI_KIND_GAMEPAD = 0x00040000u;
 static const u32 GI_KIND_UI_NAVIGATION = 0x01000000u;
 static const u32 GI_KIND_VIRTUAL_PAD = GI_KIND_GAMEPAD | GI_KIND_UI_NAVIGATION;
@@ -316,7 +318,15 @@ static void parse_pad_script() {
 }
 
 static bool key_down(int vk) {
-    return (GetAsyncKeyState(vk) & 0x8000) != 0;
+    return !g_local_play.kbm && (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
+
+// Takes the kinds of input the title isn't to see out of what it asks for. False if that was all.
+static bool visible_kinds(u32* kinds) {
+    if (g_local_play.kbm || !(*kinds & (GI_KIND_KEYBOARD | GI_KIND_MOUSE)))
+        return true;
+    *kinds &= ~(GI_KIND_KEYBOARD | GI_KIND_MOUSE);
+    return *kinds != 0;
 }
 
 static bool gamepad_state_active(const GiGamepadState& s) {
@@ -733,6 +743,8 @@ static HRESULT WINAPI gi_GetCurrentReading(WrapperGameInput*, u32 input_kind, vo
     if (!reading)
         return E_POINTER;
     *reading = nullptr;
+    if (!visible_kinds(&input_kind))
+        return GI_E_READING_NOT_FOUND;
 
     if (device == &g_virtual_gamepad) {
         if (!(input_kind & GI_KIND_VIRTUAL_PAD))
@@ -785,6 +797,9 @@ static HRESULT WINAPI gi_GetNextReading(WrapperGameInput*, void* ref_reading, u3
     if (!ref_reading)
         return E_INVALIDARG;
 
+    if (!visible_kinds(&input_kind))
+        return GI_E_READING_NOT_FOUND;
+
     if (is_virtual_reading(ref_reading)) {
         if (!(input_kind & GI_KIND_VIRTUAL_PAD))
             return GI_E_READING_NOT_FOUND;
@@ -815,6 +830,9 @@ static HRESULT WINAPI gi_GetPreviousReading(WrapperGameInput*, void* ref_reading
     *reading = nullptr;
     if (!ref_reading)
         return E_INVALIDARG;
+
+    if (!visible_kinds(&input_kind))
+        return GI_E_READING_NOT_FOUND;
 
     if (is_virtual_reading(ref_reading)) {
         if (!(input_kind & GI_KIND_VIRTUAL_PAD))
@@ -1007,7 +1025,7 @@ static bool wait_device_callback(u64 token, u64 timeout_us) {
 
 static HRESULT WINAPI gi_RegisterReadingCallback(WrapperGameInput*, void* device, u32 input_kind,
                                                  f32 threshold, void* context, void* cb, u64* out_token) {
-    if (g_host_gi && device != &g_virtual_gamepad) {
+    if (visible_kinds(&input_kind) && g_host_gi && device != &g_virtual_gamepad) {
         u64 host_tok = 0;
         HRESULT hr = g_host_gi->vtbl->RegisterReadingCallback(g_host_gi, device, input_kind, threshold,
                                                               context, cb, &host_tok);
@@ -1033,7 +1051,7 @@ static HRESULT WINAPI gi_RegisterDeviceCallback(WrapperGameInput*, void* device,
     u64 tok = register_token(false, 0);
     if (out_token)
         *out_token = tok;
-    if (g_host_gi && device != &g_virtual_gamepad) {
+    if (visible_kinds(&input_kind) && g_host_gi && device != &g_virtual_gamepad) {
         AcquireSRWLockExclusive(&g_device_lock);
         DeviceCallback* c = find_device_callback_locked(0);
         if (c)
@@ -1159,7 +1177,7 @@ static HRESULT WINAPI gi_CreateAggregateDevice(WrapperGameInput*, u32 kind, void
         *out = &g_virtual_gamepad;
         return S_OK;
     }
-    if (g_host_gi)
+    if (visible_kinds(&kind) && g_host_gi)
         return g_host_gi->vtbl->CreateAggregateDevice(g_host_gi, kind, out);
     *out = nullptr;
     return E_NOTIMPL;

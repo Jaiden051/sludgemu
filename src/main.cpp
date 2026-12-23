@@ -68,6 +68,7 @@ struct Options {
     bool selected_xbox_user;
     bool no_store_patches;
     bool break_on_stub;
+    bool kbm;
     bool gpu_debug;
     bool gpu_dred;
     bool gpu_serialize;
@@ -212,6 +213,8 @@ static bool parse_options(int argc, wchar_t** argv, Options* opt) {
             opt->no_warm_pipelines = true;
         } else if (wcscmp(a, L"--warm-all-pipelines") == 0) {
             opt->warm_all_pipelines = true;
+        } else if (wcscmp(a, L"--kbm") == 0) {
+            opt->kbm = true;
         } else if (wcscmp(a, L"--break-on-stub") == 0) {
             opt->break_on_stub = true;
         } else if (wcsncmp(a, L"--dump-threads-after=", 21) == 0) {
@@ -460,6 +463,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     crash_install(dump_path);
     cpu_compat_init();
     stubs_init(opt.break_on_stub);
+    g_local_play.kbm = opt.kbm;
     // The Xbox One models below the X have ESRAM, which isn't emulated.
     console_profile_select(title.xbox_one    ? CONSOLE_ONE_X
                            : opt.model_given ? opt.model

@@ -8,6 +8,7 @@
 #include "gpu/overlay.h"
 #include "hle/kernel/overrides.h"
 #include "hle/xgameruntime/display_timeout.h"
+#include "hle/xgameruntime/user.h"
 
 #define MIN_CLIENT_WIDTH 320
 #define MIN_CLIENT_HEIGHT 180
@@ -200,6 +201,8 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ACTIVATE:
         if (hwnd == g_window.hwnd)
             display_timeout_set_active(LOWORD(wp) != WA_INACTIVE);
+        if (g_local_play.kbm && LOWORD(wp) == WA_INACTIVE)
+            ClipCursor(nullptr);
         break;
     case WM_SHOWWINDOW:
         if (wp && window_is_fullscreen() && g_window.fullscreen_message)
@@ -251,6 +254,19 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (!arrow)
             arrow = LoadCursorW(nullptr, IDC_ARROW);
         SetCursor(arrow);
+        if (g_local_play.kbm)
+            ClipCursor(nullptr);
+        return TRUE;
+    }
+    // The console has no cursor. Kept inside, the mouse can't leave the window or click outside it while it
+    // plays the title.
+    if (msg == WM_SETCURSOR && g_local_play.kbm && hwnd == g_window.hwnd && LOWORD(lp) == HTCLIENT &&
+        GetForegroundWindow() == hwnd) {
+        RECT client;
+        GetClientRect(hwnd, &client);
+        MapWindowPoints(hwnd, nullptr, (POINT*)&client, 2);
+        ClipCursor(&client);
+        SetCursor(nullptr);
         return TRUE;
     }
     if (overlay_panel_open() && overlay_window_message(hwnd, msg, wp, lp))
