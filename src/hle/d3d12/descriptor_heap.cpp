@@ -4057,7 +4057,7 @@ static void sort_mirror_work(MirrorWork* work, u32 n) {
         free(tmp);
 }
 
-static void mirror_heap_tables(ConsoleDescriptorHeap* heap, const ConsoleCommandList::TableUse* tables,
+static void mirror_heap_tables(ConsoleDescriptorHeap* heap, const ListRecording::TableUse* tables,
                                u32 count, bool relocated_only = false) {
     if (!heap->visible || !heap->visible_count)
         return;
@@ -4099,7 +4099,7 @@ static void mirror_heap_tables(ConsoleDescriptorHeap* heap, const ConsoleCommand
     };
 
     for (u32 t = 0; t < count; t++) {
-        const ConsoleCommandList::TableUse& use = tables[t];
+        const ListRecording::TableUse& use = tables[t];
         if (use.heap != heap)
             continue;
         if (relocated_only && use.desktop_first == use.first)
@@ -4252,7 +4252,7 @@ static void mirror_heap_tables(ConsoleDescriptorHeap* heap, const ConsoleCommand
         free(work);
 }
 
-void console_descriptor_mirror_tables(const ConsoleCommandList::TableUse* tables, u32 count) {
+void console_descriptor_mirror_tables(const ListRecording::TableUse* tables, u32 count) {
     if (!count)
         return;
     if (count == 1) {
@@ -4285,7 +4285,7 @@ void console_descriptor_mirror_tables(const ConsoleCommandList::TableUse* tables
         mirror_heap_tables(heaps[hi], tables, count);
     if (overflow) {
         for (u32 t = 0; t < count; t++) {
-            const ConsoleCommandList::TableUse& use = tables[t];
+            const ListRecording::TableUse& use = tables[t];
             if (!use.heap)
                 continue;
             bool done = false;
@@ -4301,14 +4301,14 @@ void console_descriptor_mirror_tables(const ConsoleCommandList::TableUse* tables
     }
 }
 
-void console_descriptor_mirror_relocated_tables(const ConsoleCommandList::TableUse* tables, u32 count) {
+void console_descriptor_mirror_relocated_tables(const ListRecording::TableUse* tables, u32 count) {
     if (!count)
         return;
     ConsoleDescriptorHeap* heaps[4];
     u32 heap_count = 0;
     bool overflow = false;
     for (u32 t = 0; t < count; t++) {
-        const ConsoleCommandList::TableUse& use = tables[t];
+        const ListRecording::TableUse& use = tables[t];
         if (!use.heap || use.desktop_first == use.first)
             continue;
         bool seen = false;
@@ -4329,7 +4329,7 @@ void console_descriptor_mirror_relocated_tables(const ConsoleCommandList::TableU
         mirror_heap_tables(heaps[hi], tables, count, true);
     if (overflow) {
         for (u32 t = 0; t < count; t++) {
-            const ConsoleCommandList::TableUse& use = tables[t];
+            const ListRecording::TableUse& use = tables[t];
             if (!use.heap || use.desktop_first == use.first)
                 continue;
             bool done = false;

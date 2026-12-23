@@ -5,8 +5,9 @@
 
 #include "common/log.h"
 
-// More lists in flight than this means the GPU is far behind the queue (or blocked on later work).
-#define POOL_LARGE 16
+// More lists in flight than this means the GPU is far behind the queue (or blocked on later work). A frame's
+// signals reach their queue together (hle/d3d12/submit_group.h), each with a list: that many are normal.
+#define POOL_LARGE 64
 
 // Releases idle completed list/allocator pairs after a transient backlog burst stayed quiet (see
 // list_pool_trim_keep/due in list_pool.h). Runs only from gpu_list_pool_submitted, after

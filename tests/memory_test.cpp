@@ -4669,6 +4669,7 @@ void test_tile_classes();
 void test_texture_source_plan();
 void test_reserved_pool();
 void test_page_entries();
+void test_submit_group();
 void test_dxil_writer();
 void test_shader_ir();
 void test_shader_translate_ir();
@@ -4774,6 +4775,7 @@ int main(int argc, char** argv) {
     test_texture_source_plan();
     test_reserved_pool();
     test_page_entries();
+    test_submit_group();
     test_xapu_decode();
     test_xapu_convert();
     test_xdsp();

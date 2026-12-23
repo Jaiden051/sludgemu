@@ -311,21 +311,21 @@ struct ConsoleBatchedBuildDesc {
 };
 static_assert(sizeof(ConsoleBatchedBuildDesc) == 80, "console batched build description layout");
 
-// A desktop structure the recording builds, copies into or drops (see ConsoleCommandList::BuiltStructure).
+// A desktop structure the recording builds, copies into or drops (see ListRecording::BuiltStructure).
 // Takes over both leases. The note is indispensable — the build or copy is already recorded naming
 // their ranges, so losing it cannot be shrugged off — hence FATAL on OOM, like Array growth itself.
 static void note_structure(ConsoleCommandList* list, u64 address, u64 location, u64 nodes, bool top,
                            u32 old_view, RtLease lease, RtLease source_lease) {
-    if (list->built_structure_count == list->built_structure_capacity) {
-        u32 capacity = list->built_structure_capacity ? list->built_structure_capacity * 2 : 16;
-        void* grown = realloc(list->built_structures, capacity * sizeof(*list->built_structures));
+    if (list->work->built_structure_count == list->work->built_structure_capacity) {
+        u32 capacity = list->work->built_structure_capacity ? list->work->built_structure_capacity * 2 : 16;
+        void* grown = realloc(list->work->built_structures, capacity * sizeof(*list->work->built_structures));
         if (!grown)
             FATAL("out of memory noting an acceleration structure build");
-        list->built_structures = (ConsoleCommandList::BuiltStructure*)grown;
-        list->built_structure_capacity = capacity;
+        list->work->built_structures = (ListRecording::BuiltStructure*)grown;
+        list->work->built_structure_capacity = capacity;
     }
-    list->built_structures[list->built_structure_count++] = {address, location, nodes, old_view, top,
-                                                             lease, source_lease};
+    list->work->built_structures[list->work->built_structure_count++] = {
+        address, location, nodes, old_view, top, lease, source_lease};
 }
 
 // Top-level structures a target dropped from the directory's table (rt_structure_target).

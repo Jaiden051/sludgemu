@@ -29,6 +29,7 @@ add_executable(sludgemu_tests
     texture_source_plan_test.cpp
     reserved_pool_test.cpp
     page_entries_test.cpp
+    submit_group_test.cpp
     page_write_test.cpp
     dxil_writer_test.cpp
     dxil_from_ir_test.cpp
@@ -91,6 +92,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/gpu/reuse_order.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/ring_space.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/queue_backlog.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/d3d12/submit_group.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/frame_pacing.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/shared_tiles.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/tile_classes.cpp
