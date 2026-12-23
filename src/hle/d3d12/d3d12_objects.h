@@ -141,6 +141,7 @@ struct ConsoleDescriptorHeap;
 
 struct ConsoleCommandAllocator {
     ConsoleObjectHeader header;
+    volatile long mirrors_ahead; // recordings into it queued for mirroring (mirror_ahead.cpp)
 
     D3D12_COMMAND_LIST_TYPE type;
     ID3D12CommandAllocator* desktop;
@@ -402,6 +403,7 @@ enum ClProfBucket : u32 {
 struct ListRecording {
     volatile long refs;  // the list's, and one per queue call holding it
     ListRecording* next; // free ones
+    volatile long mirror_ahead; // MirrorAheadState (mirror_ahead.cpp)
     D3D12_COMMAND_LIST_TYPE type;
     ListSegment* segments; // segment_capacity desktop lists, reused across resets
     u32 segment_count;
@@ -540,6 +542,7 @@ struct ConsoleCommandList {
     u32 bundle_pt_pin_capacity;
     // True once any table noted during the current recording was relocated (desktop_first != first).
     bool has_relocated_tables;
+    bool has_bundle_tables; // some tables are from bundles it runs
     // Per-list direct-mapped cache of pinned read-only page-table root/vertex/index translations for the
     // current recording (invalidated by root_page_gen on Reset and by g_root_view_epoch on mapping changes).
     struct RootPageEntry {
@@ -921,9 +924,18 @@ void console_descriptor_mirror(ConsoleDescriptorHeap* heap, u32 first, u32 count
 
 // Mirrors a command list's noted descriptor tables together, sharing copy/show/window batches per heap.
 void console_descriptor_mirror_tables(const ListRecording::TableUse* tables, u32 count);
-// Pre-mirrors relocated tables (desktop_first != first) at command-list Close() on recording worker threads;
+// Pre-mirrors the relocated tables (desktop_first != first) of a closed list (see mirror_ahead.cpp);
 // submission still runs console_descriptor_mirror_tables to pick up any post-Close descriptor writes.
 void console_descriptor_mirror_relocated_tables(const ListRecording::TableUse* tables, u32 count);
+
+// Mirroring closed lists' relocated tables on workers (mirror_ahead.cpp).
+void console_mirror_ahead_init();
+// The list was closed: its relocated tables are mirrored, on a worker if possible.
+void console_mirror_ahead(ConsoleCommandList* list);
+// Before a submission mirrors the recording's tables: no worker mirrors them from here on.
+void console_mirror_ahead_finish(ListRecording* work);
+// Waits until no worker needs the allocator's relocated tables any more.
+void console_mirror_ahead_wait_allocator(ConsoleCommandAllocator* allocator);
 
 // Where a table of `count` console slots from `first` is visible to shaders: the same index if the
 // heap shows it there, else room in the relocation ring (to be mirrored into) that `allocator`, the

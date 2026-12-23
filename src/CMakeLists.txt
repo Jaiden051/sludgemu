@@ -184,6 +184,7 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/d3d12/queue_backlog.cpp
     hle/d3d12/submit_group.h
     hle/d3d12/submit_group.cpp
+    hle/d3d12/mirror_ahead.cpp
     hle/d3d12/frame_pacing.h
     hle/d3d12/frame_pacing.cpp
     hle/d3d12/bvh_builder.cpp

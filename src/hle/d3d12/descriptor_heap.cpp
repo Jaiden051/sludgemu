@@ -4460,6 +4460,7 @@ u32 console_descriptor_place(ConsoleDescriptorHeap* heap, ConsoleCommandAllocato
 }
 
 void console_allocator_release_relocations(ConsoleCommandAllocator* allocator) {
+    console_mirror_ahead_wait_allocator(allocator);
     for (u32 i = 0; i < allocator->relocation_run_count; i++) {
         ConsoleCommandAllocator::RelocationRun& r = allocator->relocation_runs[i];
         relocation_give_blocks(r.heap, (r.first - r.heap->relocation_first) / RELOCATION_BLOCK,
@@ -4544,6 +4545,7 @@ static const ConsoleEntry k_descriptor_heap_impl[] = {
 };
 
 void console_descriptor_heap_init() {
+    console_mirror_ahead_init();
     g_descriptor_heap_table = console_build_table(
         "ID3D12DescriptorHeap", k_descriptor_heap_entries, ARRAY_COUNT(k_descriptor_heap_entries),
         k_descriptor_heap_impl, ARRAY_COUNT(k_descriptor_heap_impl));

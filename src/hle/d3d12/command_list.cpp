@@ -1520,7 +1520,7 @@ static HRESULT WINAPI list_close(ConsoleCommandList* self) {
     list_end_indirect_batch(self);
     close_segment(self);
     if (self->has_relocated_tables)
-        console_descriptor_mirror_relocated_tables(self->work->tables, self->work->table_count);
+        console_mirror_ahead(self);
     if (t0) {
         static const ProfStat k_cl_stats[CL_PROF_COUNT] = {
             PROF_CL_DRED_MARKER, PROF_CL_USER_DATA, PROF_CL_PIPELINE,  PROF_CL_BARRIER,
@@ -1675,6 +1675,7 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
     reset_list_state(&self->state);
     self->work->table_count = 0;
     self->has_relocated_tables = false;
+    self->has_bundle_tables = false;
     release_built_leases(self->work);
     self->work->built_structure_count = 0;
     self->bundle_pt_pin_count = 0;
@@ -2235,6 +2236,7 @@ static void WINAPI list_execute_bundle(ConsoleCommandList* self, ConsoleCommandL
         bind_heaps(self, bundle->state.heaps);
     self->desktop->ExecuteBundle(bundle->work->segments[0].list);
     // Its descriptor tables are mirrored again when this list is submitted.
+    self->has_bundle_tables |= bundle->work->table_count != 0;
     for (u32 t = 0; t < bundle->work->table_count; t++) {
         const ListRecording::TableUse& use = bundle->work->tables[t];
         list_note_table(self, use.heap, use.first, use.count, use.desktop_first);

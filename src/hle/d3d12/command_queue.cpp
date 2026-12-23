@@ -1151,6 +1151,11 @@ static void execute_lists(ConsoleCommandQueue* self, UINT count, ListRecording* 
 // Brings up to date what the group's lists read, once for all of them.
 static GroupPreparation prepare_group(const QueueCall* calls, u32 count) {
     GroupPreparation group = {};
+    for (u32 i = 0; i < count; i++) {
+        for (u32 k = 0; calls[i].kind == QUEUE_CALL_EXECUTE && k < calls[i].count; k++)
+            if (calls[i].lists[k])
+                console_mirror_ahead_finish(calls[i].lists[k]);
+    }
     // First: the CPU writes and translations the group's work needs were made before its calls.
     group.pt_epoch = gpu_page_tables_epoch();
     // Opportunistic frame-read heap packing requested under memory pressure (see relieve_video_memory):
