@@ -36,6 +36,10 @@
 #define WARM_COMPILE_COMMIT_LIMIT GiB(3) // cap runaway driver shader compiles in a helper process
 #define WARM_MEMORY_PER_HELPER_HEAVY MiB(512) // typical rises are tens-to-hundreds of MiB; the 3 GiB commit cap stops the rare monsters
 #define WARM_MEMORY_PER_HELPER_LIGHT GiB(1)
+// The graphics helper's threads share its device and finished shaders: about 110 MiB each was measured. The
+// least it gets fits beside the 4 GiB or so that a 16 GB PC has free with other programs open.
+#define WARM_MEMORY_PER_THREAD_GRAPHICS MiB(256)
+#define WARM_MIN_THREADS_GRAPHICS       4u
 
 // Many recipes reference the same vertex or pixel program. Cache only the result of a validated
 // read, not the DXIL. A collision costs another read; misses are never retained across translation.
@@ -73,11 +77,12 @@ struct Warmup {
     bool translating;
     u32 programs, programs_done;
     LARGE_INTEGER start, frequency;
+    bool device_behind; // helpers added to the driver's cache since this process made its device
     // The progress window.
     HWND window;
     bool shown;
     bool closed;
-    u32 cut_from_ms;    // when the graphics phase (the one cut short) began
+    u32 cut_from_ms;    // when the graphics phase (the one cut short) began, its programs translated
     bool out_of_time;   // WARM_TITLE_WAIT_MS passed since: the helpers are ended, the title starts
     u32 title_finished; // the progress the window shows (on_tick)
     const wchar_t* display_name;
@@ -769,7 +774,7 @@ static bool pipeline_store_matches_recipe(Warmup* w, const BookRecipe& r, const 
 // each held to `commit_limit` of compile commit (0: uncapped); outcomes go to on_done. Deletes the list
 // after.
 static void run_pool(Warmup* w, const wchar_t* exe_path, u32 count, u32 processes, u32 helper_threads,
-                     u32 batch, u64 commit_limit) {
+                     u32 batch, u64 commit_limit, bool alone = false) {
     WarmPool pool = {};
     pool.exe = exe_path;
     pool.list = w->list_path;
@@ -787,6 +792,7 @@ static void run_pool(Warmup* w, const wchar_t* exe_path, u32 count, u32 processe
     pool.unflushed = on_unflushed;
     pool.context = w;
     pool.dred = gpu_options().dred;
+    pool.alone = alone;
     warm_pool_run(pool);
     DeleteFileW(w->list_path);
 }
@@ -821,6 +827,9 @@ static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorde
     count = provide_programs(w, count, &quit);
     if (quit)
         return false;
+    // The time graphics pipelines get is for making them, not for translating their programs after an update.
+    if (w->graphics && !w->out_of_time)
+        w->cut_from_ms = elapsed_ms(w);
     // Rectangle list pipelines' geometry shaders, compiled before the book is held (a compile takes a
     // while): those that can't be had are dropped, the rest compacted in order (on_done finds a recipe
     // by its index in the list).
@@ -898,8 +907,7 @@ static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorde
         if (item.index == ~0u) {
             reused++;
             forget_failure(w->graphics ? book_recipe_id(w->recipes[i]) : book_entry_id(w->entries[i]));
-        } else if (!w->graphics &&
-                   (item.dxil_bytes >= WARM_HEAVY_DXIL_BYTES || item.driver_ms >= WARM_HEAVY_DRIVER_MS))
+        } else if (item.dxil_bytes >= WARM_HEAVY_DXIL_BYTES || item.driver_ms >= WARM_HEAVY_DRIVER_MS)
             heavy_items[heavy_count++] = item;
         else
             light_idx[light_count++] = i;
@@ -920,6 +928,12 @@ static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorde
     }
     if (heavy_count > 1)
         qsort(heavy_items, heavy_count, sizeof(HeavySortItem), compare_heavy_desc);
+    if (w->graphics) {
+        // One list for the one helper, the quick ones first: the most are ready when the time runs out.
+        for (u32 i = 0; i < heavy_count; i++)
+            light_idx[light_count++] = heavy_items[i].index;
+        heavy_count = 0;
+    }
 
     // Snapshot original arrays before rewriting w->entries / w->recipes per sub-pass.
     BookPipeline* orig_entries = nullptr;
@@ -945,6 +959,9 @@ static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorde
         return !w->closed;
     }
 
+    // The graphics helper is the only process with a device. Closed before looking at the free memory: the
+    // driver's cache file is out of this process then.
+    bool alone = w->graphics && gpu_close_device();
     ShaderSchedule schedule = shader_programs_schedule();
     u64 spare_phys = 0;
     MEMORYSTATUSEX memory = {sizeof(memory)};
@@ -975,11 +992,11 @@ static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorde
         light_threads = (light_count + light_procs - 1) / light_procs;
     if (w->graphics) { // one helper with a thread per shader worker, as far as memory goes
         light_procs = 1;
-        light_threads = schedule.workers;
-        if (spare_phys / WARM_MEMORY_PER_HELPER_HEAVY < light_threads)
-            light_threads = (u32)(spare_phys / WARM_MEMORY_PER_HELPER_HEAVY);
-        if (light_threads == 0)
-            light_threads = 1;
+        light_threads = (u32)(spare_phys / WARM_MEMORY_PER_THREAD_GRAPHICS);
+        if (light_threads < WARM_MIN_THREADS_GRAPHICS)
+            light_threads = WARM_MIN_THREADS_GRAPHICS;
+        if (light_threads > schedule.workers)
+            light_threads = schedule.workers;
     }
 
     // Heavy tier: one isolated single-threaded helper per shader worker for >= 128 KiB DXIL or >= 1 s
@@ -1027,9 +1044,7 @@ static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorde
         if (!write_phase_list(w, w->graphics ? sub_geometry : nullptr, n))
             continue;
         if (w->graphics) {
-            gpu_close_device();
-            run_pool(w, exe_path, n, 1, light_threads, WARM_BATCH_GRAPHICS, 0);
-            gpu_reopen_device();
+            run_pool(w, exe_path, n, 1, light_threads, WARM_BATCH_GRAPHICS, 0, alone);
         } else {
             run_pool(w, exe_path, n, heavy ? heavy_procs : light_procs, heavy ? 1 : light_threads,
                      heavy ? WARM_BATCH_HEAVY : WARM_BATCH_LIGHT, WARM_COMPILE_COMMIT_LIMIT);
@@ -1050,6 +1065,13 @@ static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorde
         if (write_phase_list(w, nullptr, n))
             run_pool(w, exe_path, n, 1, 1, WARM_BATCH_HEAVY, 0);
         w->solo = false;
+    }
+
+    if (w->graphics) {
+        gpu_reopen_device();
+        w->device_behind = false;
+    } else if (phase(w).made) {
+        w->device_behind = true;
     }
 
     free(w->again);
@@ -1231,7 +1253,7 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, b
               "pipeline warm-up: dropped %u compute and %u graphics unflushed cache-key stubs from "
               "terminated helpers (retried next run)",
               c.unflushed, g.unflushed);
-    if (open && (c.made || g.made))
+    if (open && w.device_behind)
         gpu_reopen_device();
     shader_programs_shrink_dxil();
     if (!open) {

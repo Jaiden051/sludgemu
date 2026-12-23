@@ -723,10 +723,11 @@ static BOOL CALLBACK create_device(PINIT_ONCE, void*, void**) {
         LOG_E("gpu", "no suitable D3D12 adapter found");
         return TRUE;
     }
-    if (g_options.device_only) {
+    if (g_options.device_only && !g_options.device_alone) {
         // Drivers may keep a file of their disk cache per process using it at once, and one was seen to
         // write nothing for a device that had to create its file while another process had the cache open:
-        // what a warm-up helper made was lost. The second device finds the file there and keeps its work.
+        // what a warm-up helper made was lost. The second device finds the file there and keeps its work. A
+        // helper alone needs none, and its file is the title's: gigabytes, read whole for each device.
         g_device->Release();
         g_device = nullptr;
         if (FAILED(make_device(g_adapter, &g_device))) {

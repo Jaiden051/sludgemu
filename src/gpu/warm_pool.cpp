@@ -240,7 +240,7 @@ struct Reply {
 
 // --- the pool ----------------------------------------------------------------------------------------
 
-#define WARM_MAX_HELPER_THREADS 16u
+#define WARM_MAX_HELPER_THREADS 24u // SHADER_MAX_WORKERS
 
 static u32 clamped_helper_threads(u32 threads) {
     if (threads <= 1)
@@ -382,6 +382,8 @@ static bool start_helper(Pool* pool, Helper* h) {
                              d.list, (unsigned long long)(uintptr_t)theirs);
         if (pos > 0 && d.dred && (usize)pos < ARRAY_COUNT(command))
             pos += _snwprintf(command + pos, ARRAY_COUNT(command) - (usize)pos, L" --gpu-dred");
+        if (pos > 0 && d.alone && (usize)pos < ARRAY_COUNT(command))
+            pos += _snwprintf(command + pos, ARRAY_COUNT(command) - (usize)pos, L" --alone");
         if (pos > 0 && threads > 1 && (usize)pos < ARRAY_COUNT(command))
             _snwprintf(command + pos, ARRAY_COUNT(command) - (usize)pos, L" --threads=%u", threads);
         command[ARRAY_COUNT(command) - 1] = 0;

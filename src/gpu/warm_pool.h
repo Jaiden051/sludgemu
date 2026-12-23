@@ -101,6 +101,7 @@ struct WarmPool {
     // not have flushed). Optional (nullptr: ignored).
     void (*unflushed)(void* context, u32 entry);
     bool dred; // pass --gpu-dred so the helper's device matches the parent's DRED setting
+    bool alone; // one helper, and this process has no device (GpuOptions::device_alone)
 };
 
 // Runs helpers until every entry has an outcome (or `tick` stops it). Returns false, logged, when no

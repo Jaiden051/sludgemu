@@ -322,7 +322,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         return launcher_achievements(argv[2]);
 
     // A pipeline warm-up helper (gpu/warm_pool.h): its device as the title's process makes it, nothing else.
-    if (argc >= 4 && argc <= 6 && wcscmp(argv[1], L"--warm-pipelines") == 0) {
+    if (argc >= 4 && argc <= 7 && wcscmp(argv[1], L"--warm-pipelines") == 0) {
         GpuOptions helper = {};
         helper.device_only = true;
         u32 helper_threads = 1;
@@ -330,6 +330,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         for (int a = 4; a < argc; a++) {
             if (wcscmp(argv[a], L"--gpu-dred") == 0) {
                 helper.dred = true;
+            } else if (wcscmp(argv[a], L"--alone") == 0) {
+                helper.device_alone = true;
             } else if (wcsncmp(argv[a], L"--threads=", 10) == 0) {
                 int t = _wtoi(argv[a] + 10);
                 helper_threads = t > 1 ? (u32)t : 1u;

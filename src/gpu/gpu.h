@@ -16,6 +16,7 @@ struct GpuOptions {
     bool serialize;   // every title submission waits for the GPU to finish it (diagnostics)
     bool frame_stats; // log presents per second and the longest frame interval (diagnostics)
     bool device_only; // the device alone: no shader workers or cache, no removal watch (warm-up helpers)
+    bool device_alone; // with device_only: no other process of ours has a device meanwhile
 };
 
 void gpu_set_options(const GpuOptions& options);
