@@ -6,15 +6,68 @@
 #include "common/str.h"
 #include "loader/loader.h"
 
+HRESULT STDMETHODCALLTYPE WinRtWeakReference::QueryInterface(REFIID iid, void** out) {
+    bool known = iid == __uuidof(IWeakReference) || iid == __uuidof(IUnknown);
+    *out = known ? this : nullptr;
+    if (known)
+        AddRef();
+    return known ? S_OK : E_NOINTERFACE;
+}
+
+ULONG STDMETHODCALLTYPE WinRtWeakReference::Release() {
+    ULONG refs = (ULONG)InterlockedDecrement(&m_refs);
+    if (!refs)
+        delete this;
+    return refs;
+}
+
+HRESULT STDMETHODCALLTYPE WinRtWeakReference::Resolve(REFIID iid, IInspectable** out) {
+    *out = nullptr;
+    AcquireSRWLockShared(&m_lock); // while it is held the object's memory stays
+    IInspectable* object = m_object;
+    LONG refs = object ? *m_object_refs : 0;
+    while (refs) { // an object without references is on its way out
+        LONG seen = InterlockedCompareExchange(m_object_refs, refs + 1, refs);
+        if (seen == refs)
+            break;
+        refs = seen;
+    }
+    ReleaseSRWLockShared(&m_lock);
+    if (!refs)
+        return S_OK;
+    HRESULT hr = object->QueryInterface(iid, (void**)out);
+    object->Release();
+    return hr;
+}
+
+void WinRtWeakReference::clear() {
+    AcquireSRWLockExclusive(&m_lock);
+    m_object = nullptr;
+    ReleaseSRWLockExclusive(&m_lock);
+    Release();
+}
+
+HRESULT STDMETHODCALLTYPE WinRtWeakSource::GetWeakReference(IWeakReference** out) {
+    if (!m_reference) {
+        WinRtWeakReference* made = new WinRtWeakReference(m_object, m_object_refs);
+        if (InterlockedCompareExchangePointer((void* volatile*)&m_reference, made, nullptr))
+            delete made;
+    }
+    m_reference->AddRef();
+    *out = m_reference;
+    return S_OK;
+}
+
 struct ClassTable {
     const WinRtClass* classes;
     const u32* count;
 };
 
 static const ClassTable k_tables[] = {
-    {g_core_classes, &g_core_class_count},   {g_user_classes, &g_user_class_count},
-    {g_input_classes, &g_input_class_count}, {g_package_classes, &g_package_class_count},
-    {g_chat_classes, &g_chat_class_count},   {g_smart_glass_classes, &g_smart_glass_class_count},
+    {g_core_classes, &g_core_class_count},       {g_user_classes, &g_user_class_count},
+    {g_input_classes, &g_input_class_count},     {g_package_classes, &g_package_class_count},
+    {g_chat_classes, &g_chat_class_count},       {g_smart_glass_classes, &g_smart_glass_class_count},
+    {g_storage_classes, &g_storage_class_count}, {g_party_classes, &g_party_class_count},
 };
 
 // The C++/CX runtime asks for IActivationFactory first, keeps it, and queries it for a class's statics.

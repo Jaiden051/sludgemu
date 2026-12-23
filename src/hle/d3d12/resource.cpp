@@ -1335,7 +1335,8 @@ HRESULT console_create_committed_resource(ConsoleDevice* device, const D3D12_HEA
     u32 object =
         (heap_flags & D3D12_HEAP_FLAG_ALLOW_DISPLAY) ? XMEM_D3D_OBJECT_PRESENTABLE : XMEM_D3D_OBJECT_RESOURCE;
     u32 memory_type = write_combined ? XMEM_TYPE_GRAPHICS_WRITECOMBINE : XMEM_TYPE_GRAPHICS_CACHEABLE;
-    u64 attributes = xmem_d3d_attributes(object, memory_type, info.SizeInBytes, info.Alignment, false);
+    u64 alignment = ALIGN_UP(info.Alignment, MEM_PAGE_SIZE); // pages of its own, which start zeroed
+    u64 attributes = xmem_d3d_attributes(object, memory_type, info.SizeInBytes, alignment, false);
     void* memory = xmem_alloc(info.SizeInBytes, attributes);
     if (!memory) {
         LOG_E("d3d12", "no memory for a committed resource of %llu KiB", info.SizeInBytes >> 10);

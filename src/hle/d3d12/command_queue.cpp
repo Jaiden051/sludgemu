@@ -1340,7 +1340,7 @@ static HRESULT WINAPI queue_signal_x(ConsoleCommandQueue* self, ConsoleFence* fe
     return queue_signal(self, fence, value);
 }
 
-static HRESULT WINAPI queue_wait(ConsoleCommandQueue* self, ConsoleFence* fence, UINT64 value) {
+HRESULT WINAPI queue_wait(ConsoleCommandQueue* self, ConsoleFence* fence, UINT64 value) {
     if (!fence)
         return E_INVALIDARG;
     u64 comp = fence->desktop->GetCompletedValue();

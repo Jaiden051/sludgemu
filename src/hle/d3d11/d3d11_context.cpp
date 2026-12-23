@@ -3,10 +3,12 @@
 
 #include "hle/d3d11/d3d11_objects.h"
 
+#include <libdeflate.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "common/log.h"
+#include "core/memory.h"
 #include "hle/d3d12/barriers.h"
 #include "hle/xmem/xmem.h"
 
@@ -21,9 +23,20 @@ struct D3d11Use {
 #define COMMAND_MEMORY_SIZE KiB(4)
 
 // A command list and what it needs until the GPU is done with it.
+// Titles keep thousands of small command lists around, and a desktop allocator takes at least a megabyte:
+// each context records this many batches in a row on one.
+#define ALLOCATOR_BATCHES 32
+
+struct D3d11Allocator {
+    D3d11Allocator* next; // while free
+    ConsoleCommandAllocator* console;
+    u32 references; // its unfinished batches, and the context recording on it
+    u32 batches;    // since it was reset
+};
+
 struct D3d11Batch {
     D3d11Batch* next;
-    ConsoleCommandAllocator* allocator;
+    D3d11Allocator* allocator; // null for draw bundles
     ConsoleCommandList* list;
     u64 submission;
     void* command_memory; // a deferred context's, see start_batch
@@ -31,6 +44,8 @@ struct D3d11Batch {
     u32 use_count;
     u32 use_capacity;
     D3d11DescriptorBlock* descriptors;
+    D3d11Block* blocks;
+    D3d11Bundle* bundle;       // instead of `list`
     D3d11Query* queries;       // that end in it, until it is submitted
     ConsoleResource** retired; // textures the title let go of while it was recorded
     u32 retired_count;
@@ -39,9 +54,15 @@ struct D3d11Batch {
 
 static const GUID k_iid_context_x = {
     0x48800095, 0x7134, 0x4be7, {0x91, 0x86, 0xb8, 0x6b, 0xec, 0xb2, 0x64, 0x77}};
+static const GUID k_iid_performance_context_x = { // the same object, like the device's
+    0x9458fe06,
+    0xc78d,
+    0x47f7,
+    {0x96, 0xa0, 0xec, 0x7b, 0x72, 0x7b, 0xe1, 0xe9}};
 static const GUID* const k_context_iids[] = {
     &__uuidof(ID3D11DeviceChild),    &__uuidof(ID3D11DeviceContext),       &__uuidof(ID3D11DeviceContext1),
-    &__uuidof(ID3D11DeviceContext2), &__uuidof(ID3DUserDefinedAnnotation), &k_iid_context_x};
+    &__uuidof(ID3D11DeviceContext2), &__uuidof(ID3DUserDefinedAnnotation), &k_iid_context_x,
+    &k_iid_performance_context_x};
 struct D3d11CommandList {
     D3d11DeviceChild child;
     D3d11Batch* batch;
@@ -50,17 +71,39 @@ struct D3d11CommandList {
 static SRWLOCK g_batch_lock = SRWLOCK_INIT; // guards the variables below and the immediate context's batch
 static D3d11Batch* g_submitted_first;       // batches to reuse once the GPU is done with them, oldest first
 static D3d11Batch* g_submitted_last;
+static D3d11Allocator* g_free_allocators;
 
 static void* const* g_context_table;
+static void* const* g_dma_context_table;
 static void* const* g_command_list_table;
 
+static volatile long long g_context_indices = 1; // those taken; the first is the immediate context's
+
+static void context_destroy(void* object) {
+    InterlockedAnd64(&g_context_indices, ~(1ll << ((D3d11Context*)object)->index));
+}
+
 static const D3d11Class k_context_class = {"ID3D11DeviceContext", k_context_iids, ARRAY_COUNT(k_context_iids),
-                                           nullptr};
+                                           context_destroy};
 
 // --- submissions -------------------------------------------------------------------------------------
 
-bool d3d11_submission_done(const D3d11Context* self, u64 submission) {
-    return self->fence->desktop->GetCompletedValue() >= submission;
+static D3d11Context* g_submitting[D3D11_CONTEXTS]; // the contexts with a queue, by index
+
+// The context a submission's number is of, or nullptr.
+static D3d11Context* submitter(u64 submission) {
+    u64 index = submission >> D3D11_SUBMISSION_INDEX_SHIFT;
+    return index < D3D11_CONTEXTS ? g_submitting[index] : nullptr;
+}
+
+bool d3d11_submission_done(u64 submission) {
+    const D3d11Context* c = submitter(submission);
+    return !c || c->fence->desktop->GetCompletedValue() >= submission;
+}
+
+void d3d11_submission_wait(u64 submission) {
+    if (!d3d11_submission_done(submission)) // without an event it returns when the submission is done
+        submitter(submission)->fence->desktop->SetEventOnCompletion(submission, nullptr);
 }
 
 void d3d11_retire(ConsoleResource* resource) {
@@ -76,6 +119,13 @@ void d3d11_retire(ConsoleResource* resource) {
         b->retired_capacity = capacity;
     }
     b->retired[b->retired_count++] = resource;
+    ReleaseSRWLockExclusive(&g_batch_lock);
+}
+
+void d3d11_retire_block(D3d11Block* block) {
+    AcquireSRWLockExclusive(&g_batch_lock);
+    block->next = g_d3d11_context->batch->blocks;
+    g_d3d11_context->batch->blocks = block;
     ReleaseSRWLockExclusive(&g_batch_lock);
 }
 
@@ -95,7 +145,7 @@ void WINAPI d3d11_garbage_collect(D3d11Device*, UINT) {
         memory = nullptr;
         AcquireSRWLockExclusive(&g_batch_lock);
         for (D3d11Batch* b = g_submitted_first; b && !memory; b = b->next)
-            if (b->command_memory && d3d11_submission_done(g_d3d11_context, b->submission)) {
+            if (b->command_memory && d3d11_submission_done(b->submission)) {
                 memory = b->command_memory;
                 b->command_memory = nullptr;
             }
@@ -104,11 +154,49 @@ void WINAPI d3d11_garbage_collect(D3d11Device*, UINT) {
     } while (memory);
 }
 
+static void release_allocator(D3d11Allocator* a) {
+    AcquireSRWLockExclusive(&g_batch_lock);
+    if (!--a->references) {
+        a->next = g_free_allocators;
+        g_free_allocators = a;
+    }
+    ReleaseSRWLockExclusive(&g_batch_lock);
+}
+
+// The allocator for a context's next batch. The previous batch's list is closed, as sharing one needs.
+static D3d11Allocator* take_allocator(D3d11Context* self) {
+    D3d11Allocator* a = self->allocator;
+    if (a && a->batches == ALLOCATOR_BATCHES) {
+        release_allocator(a);
+        a = nullptr;
+    }
+    AcquireSRWLockExclusive(&g_batch_lock);
+    bool fresh = !a;
+    if (fresh && (a = g_free_allocators) != nullptr)
+        g_free_allocators = a->next;
+    if (a)
+        a->references++;
+    ReleaseSRWLockExclusive(&g_batch_lock);
+    if (fresh) {
+        if (a ? FAILED(allocator_reset(a->console))
+              : !(a = (D3d11Allocator*)calloc(1, sizeof(D3d11Allocator))) ||
+                    FAILED(console_create_command_allocator(
+                        g_d3d11_device->d3d12, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        __uuidof(ID3D12CommandAllocator), (void**)&a->console)))
+            FATAL("no command allocator for a Direct3D 11 context");
+        a->references = 2;
+        a->batches = 0;
+        self->allocator = a;
+    }
+    a->batches++;
+    return a;
+}
+
 // A batch to record on, its list open: the oldest submitted one if the GPU is done with it, else a new one.
-static D3d11Batch* take_batch() {
+static D3d11Batch* take_batch(D3d11Context* self) {
     AcquireSRWLockExclusive(&g_batch_lock);
     D3d11Batch* b = g_submitted_first;
-    bool done = b && d3d11_submission_done(g_d3d11_context, b->submission);
+    bool done = b && d3d11_submission_done(b->submission);
     if (done) {
         g_submitted_first = b->next;
         if (!b->next)
@@ -122,21 +210,25 @@ static D3d11Batch* take_batch() {
         b->next = nullptr;
         d3d11_give_descriptors(b->descriptors);
         b->descriptors = nullptr;
+        d3d11_give_blocks(b->blocks);
+        b->blocks = nullptr;
         free_command_memory(b->command_memory);
         b->command_memory = nullptr;
-        if (FAILED(allocator_reset(b->allocator)) || FAILED(list_reset(b->list, b->allocator, nullptr)))
-            FATAL("a command list of a Direct3D 11 context can't be recorded again");
-        return b;
+        if (b->allocator)
+            release_allocator(b->allocator);
+        b->allocator = nullptr;
+    } else if (!(b = (D3d11Batch*)calloc(1, sizeof(D3d11Batch)))) {
+        FATAL("out of memory for a Direct3D 11 context");
     }
-    b = (D3d11Batch*)calloc(1, sizeof(D3d11Batch));
+    if (self->bundles)
+        return b;
+    b->allocator = take_allocator(self);
     ConsoleCommandListDesc desc = {};
     desc.type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    ConsoleDevice* device = g_d3d11_device->d3d12;
-    if (!b ||
-        FAILED(console_create_command_allocator(device, desc.type, __uuidof(ID3D12CommandAllocator),
-                                                (void**)&b->allocator)) ||
-        FAILED(console_create_command_list(device, &desc, b->allocator, nullptr,
-                                           __uuidof(ID3D12GraphicsCommandList), (void**)&b->list)))
+    if (FAILED(b->list
+                   ? list_reset(b->list, b->allocator->console, nullptr)
+                   : console_create_command_list(g_d3d11_device->d3d12, &desc, b->allocator->console, nullptr,
+                                                 __uuidof(ID3D12GraphicsCommandList), (void**)&b->list)))
         FATAL("no command list for a Direct3D 11 context");
     return b;
 }
@@ -153,15 +245,17 @@ static void give_batch(D3d11Batch* batch) {
 // call that starts the list returns: titles hook that to choose the memory and to keep data of their own
 // beside the commands. Nothing is recorded there.
 static void start_batch(D3d11Context* self) {
-    D3d11Batch* next = take_batch();
+    static volatile long long s_lists;
+    D3d11Batch* next = take_batch(self);
     if (self->deferred) {
+        self->list_number = (u64)InterlockedIncrement64(&s_lists);
         next->command_memory = xmem_alloc(COMMAND_MEMORY_SIZE, command_memory_attributes());
         if (!next->command_memory)
             FATAL("no command memory for a deferred context");
     }
     AcquireSRWLockExclusive(&g_batch_lock);
     self->batch = next;
-    self->list = next->list;
+    self->list = self->bundles ? nullptr : next->list;
     ReleaseSRWLockExclusive(&g_batch_lock);
 }
 
@@ -176,11 +270,16 @@ static void submit_batch(D3d11Context* self, D3d11Batch* batch) {
         q->submission = batch->submission;
     batch->queries = nullptr;
     queue_signal(self->queue, self->fence, batch->submission);
+    self->waits = false;
 }
 
 u64 d3d11_submit(D3d11Context* self) {
-    if (!anything_recorded(self))
+    if (!anything_recorded(self)) {
+        if (self->waits) // an empty submission, done when what the queue waits for is
+            queue_signal(self->queue, self->fence, ++self->submitted);
+        self->waits = false;
         return self->submitted;
+    }
     D3d11Batch* done = self->batch;
     list_close(self->list);
     submit_batch(self, done);
@@ -195,6 +294,10 @@ D3d11DescriptorBlock** d3d11_batch_descriptors(D3d11Context* self) {
 
 D3d11Query** d3d11_batch_queries(D3d11Context* self) {
     return &self->batch->queries;
+}
+
+D3d11Block** d3d11_batch_blocks(D3d11Context* self) {
+    return &self->batch->blocks;
 }
 
 static D3d11Use* find_use(D3d11Batch* batch, D3d11Resource* texture) {
@@ -253,6 +356,9 @@ static void command_list_destroy(void* object) {
     for (u32 i = 0; i < batch->use_count; i++)
         d3d11_release(batch->uses[i].texture);
     batch->use_count = 0;
+    if (batch->bundle)
+        d3d11_bundle_free(batch->bundle);
+    batch->bundle = nullptr;
     give_batch(batch);
 }
 
@@ -264,12 +370,14 @@ static HRESULT WINAPI context_finish_command_list(D3d11Context* self, BOOL resto
     if (!self->deferred)
         return DXGI_ERROR_INVALID_CALL;
     D3d11Batch* batch = self->batch;
-    HRESULT hr = list_close(self->list);
+    HRESULT hr = self->bundles ? S_OK : list_close(self->list);
     D3d11CommandList* l = (D3d11CommandList*)d3d11_alloc_child(sizeof(D3d11CommandList),
                                                                &k_command_list_class, g_command_list_table);
     l->batch = batch;
     start_batch(self);
-    if (!restore)
+    if (self->bundles)
+        self->batch->bundle = d3d11_bundle_start(self, restore);
+    else if (!restore)
         d3d11_draw_state_clear(self);
     if (FAILED(hr) || !out) {
         d3d11_release(l);
@@ -285,6 +393,11 @@ static void WINAPI context_execute_command_list(D3d11Context* self, D3d11Command
         return;
     }
     D3d11Batch* batch = list->batch;
+    if (batch->bundle) { // the context has its own state afterwards, whatever `restore` is
+        d3d11_bundle_run(self, batch->bundle);
+        batch->submission = self->submitted + 1;
+        return;
+    }
     for (u32 i = 0; i < batch->use_count; i++)
         d3d11_use(self, batch->uses[i].texture, batch->uses[i].first);
     d3d11_submit(self);
@@ -330,6 +443,16 @@ static UINT64 WINAPI context_insert_fence(D3d11Context* self, UINT flags) {
     if (flags & INSERT_FENCE_NO_KICKOFF)
         return self->submitted + (anything_recorded(self) ? 1 : 0);
     return d3d11_submit(self);
+}
+
+// Work recorded from here on waits for what another context submitted.
+static void WINAPI context_insert_wait_on_fence(D3d11Context* self, UINT, UINT64 fence) {
+    const D3d11Context* other = submitter(fence);
+    if (self->deferred || !other || other == self)
+        return;
+    d3d11_submit(self);
+    queue_wait(self->queue, other->fence, fence);
+    self->waits = true;
 }
 
 static void WINAPI context_write_value_bottom_of_pipe(D3d11Context* self, void* destination, UINT value) {
@@ -392,6 +515,8 @@ static BOOL WINAPI context_pix_get_status(D3d11Context*) {
 }
 
 static const ConsoleEntry k_context_impl[] = {
+    CONSOLE_ENTRY(15, d3d11_map),
+    CONSOLE_ENTRY(16, d3d11_unmap),
     CONSOLE_ENTRY(50, context_clear_render_target_view),
     CONSOLE_ENTRY(53, context_clear_depth_stencil_view),
     CONSOLE_ENTRY(58, context_execute_command_list),
@@ -406,15 +531,51 @@ static const ConsoleEntry k_context_impl[] = {
     CONSOLE_ENTRY(152, context_flush_gpu_cache_range),
     CONSOLE_ENTRY(153, context_insert_wait_until_idle),
     CONSOLE_ENTRY(154, context_insert_fence),
+    CONSOLE_ENTRY(155, context_insert_wait_on_fence),
     CONSOLE_ENTRY(214, context_write_value_bottom_of_pipe),
     CONSOLE_ENTRY(215, context_copy_memory_to_memory),
     CONSOLE_ENTRY(216, context_fill_memory_with_value),
     CONSOLE_ENTRY(252, context_write_timestamp_to_memory),
 };
 
-static D3d11Context* new_context(bool deferred) {
-    D3d11Context* c =
-        (D3d11Context*)d3d11_alloc_child(sizeof(D3d11Context), &k_context_class, g_context_table);
+// --- DMA contexts ------------------------------------------------------------------------------------
+
+// Each has a queue of its own, as on the console, where they are engines beside the graphics one. What the
+// GPU does for them is recorded like the immediate context's.
+
+static const D3d11Class k_dma_context_class = {"ID3D11DmaEngineContextX", nullptr, 0, nullptr};
+
+// shortcut: decompressed right here instead of later on the engine, so the calling thread waits for the GPU
+// work ordered before. To do on a thread of its own once a title orders it after work it submits later.
+static HRESULT WINAPI dma_lz_decompress_memory(D3d11Context* self, void* destination, const void* source,
+                                               UINT size, UINT) {
+    d3d11_submission_wait(d3d11_submit(self));
+    MemRange range;
+    libdeflate_decompressor* d = libdeflate_alloc_decompressor();
+    if (!d)
+        return E_OUTOFMEMORY;
+    size_t written = 0;
+    libdeflate_result result = LIBDEFLATE_BAD_DATA;
+    if (mem_is_mapped(source, size) && mem_query_range(destination, &range)) {
+        usize room = (u8*)range.base + range.size - (u8*)destination;
+        const u8* s = (const u8*)source;
+        bool header = size >= 2 && (s[0] & 0x0F) == 8 && (s[0] << 8 | s[1]) % 31 == 0;
+        result = (header ? libdeflate_zlib_decompress
+                         : libdeflate_deflate_decompress)(d, source, size, destination, room, &written);
+    }
+    libdeflate_free_decompressor(d);
+    self->lz_error = result;
+    if (result != LIBDEFLATE_SUCCESS)
+        LOG_W("d3d11", "%u bytes of compressed data can't be decompressed (%d)", size, result);
+    return S_OK;
+}
+
+static void WINAPI dma_copy_last_error_code_to_memory(D3d11Context* self, UINT* destination) {
+    *destination = self->lz_error;
+}
+
+static D3d11Context* new_context(bool deferred, const D3d11Class* klass, void* const* table) {
+    D3d11Context* c = (D3d11Context*)d3d11_alloc_child(sizeof(D3d11Context), klass, table);
     memcpy(c->functions, g_context_table, sizeof(c->functions));
     c->out_of_line = D3D11_OUT_OF_LINE_FAST_RESOURCES | D3D11_OUT_OF_LINE_FAST_SEMANTICS;
     c->deferred = deferred;
@@ -423,12 +584,72 @@ static D3d11Context* new_context(bool deferred) {
     return c;
 }
 
-HRESULT WINAPI d3d11_create_deferred_context(D3d11Device*, UINT, D3d11Context** out) {
+static bool take_index(unsigned long* index) {
+    do {
+        if (!_BitScanForward64(index, ~(u64)g_context_indices)) {
+            LOG_W("d3d11", "more than %u contexts at once", D3D11_CONTEXTS);
+            return false;
+        }
+    } while (_interlockedbittestandset64(&g_context_indices, *index));
+    return true;
+}
+
+#define CREATE_DRAW_BUNDLES 0x20000
+
+// Entries that record other work than draws, by number: none of it goes into draw bundles.
+static const u8 k_not_in_bundles[] = {27, 28,  46,  47,  48,  49,  50,  51,  52,  53,  54,  57,
+                                      58, 111, 151, 152, 153, 154, 155, 197, 214, 215, 216, 252};
+
+static u64 WINAPI context_not_in_bundles() {
+    LOG_W_ONCE("d3d11", "work other than draws in a draw bundle isn't supported");
+    return 0;
+}
+
+HRESULT WINAPI d3d11_create_deferred_context(D3d11Device*, UINT flags, D3d11Context** out) {
     if (!out)
         return E_INVALIDARG;
-    *out = new_context(true);
+    unsigned long index;
+    if (!take_index(&index))
+        return E_OUTOFMEMORY;
+    *out = new_context(true, &k_context_class, g_context_table);
+    (*out)->index = index;
+    (*out)->bundles = flags & CREATE_DRAW_BUNDLES;
     start_batch(*out);
+    if ((*out)->bundles) {
+        for (u8 entry : k_not_in_bundles)
+            (*out)->functions[entry] = (void*)context_not_in_bundles;
+        (*out)->batch->bundle = d3d11_bundle_start(*out, false);
+    }
     return S_OK;
+}
+
+// Gives a context a queue, and its first batch.
+static HRESULT make_submitting(D3d11Context* c, D3d11Device* device) {
+    D3D12_COMMAND_QUEUE_DESC queue = {};
+    queue.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    c->submitted = (u64)c->index << D3D11_SUBMISSION_INDEX_SHIFT;
+    HRESULT hr =
+        console_create_command_queue(device->d3d12, &queue, __uuidof(ID3D12CommandQueue), (void**)&c->queue);
+    if (SUCCEEDED(hr))
+        hr = console_create_fence(device->d3d12, c->submitted, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
+                                  (void**)&c->fence);
+    if (FAILED(hr))
+        return hr;
+    g_submitting[c->index] = c;
+    start_batch(c);
+    return S_OK;
+}
+
+// Its index stays taken for good: its submissions' numbers may be asked about after it is released.
+HRESULT WINAPI d3d11_create_dma_context(D3d11Device* self, const void*, D3d11Context** out) {
+    if (!out)
+        return E_INVALIDARG;
+    unsigned long index;
+    if (!take_index(&index))
+        return E_OUTOFMEMORY;
+    *out = new_context(false, &k_dma_context_class, g_dma_context_table);
+    (*out)->index = index;
+    return make_submitting(*out, self);
 }
 
 HRESULT d3d11_context_init(D3d11Device* device) {
@@ -442,18 +663,22 @@ HRESULT d3d11_context_init(D3d11Device* device) {
     d3d11_draw_init();
     g_command_list_table = d3d11_build_table("ID3D11CommandList", k_d3d11_shader_entries,
                                              ARRAY_COUNT(k_d3d11_shader_entries), nullptr, 0);
-    D3d11Context* c = new_context(false);
-
-    D3D12_COMMAND_QUEUE_DESC queue = {};
-    queue.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    HRESULT hr =
-        console_create_command_queue(device->d3d12, &queue, __uuidof(ID3D12CommandQueue), (void**)&c->queue);
+    const ConsoleEntry dma[] = {
+        {9, g_context_table[47]},  // CopyResource
+        {10, g_context_table[46]}, // CopySubresourceRegion
+        CONSOLE_ENTRY(16, context_insert_fence),
+        CONSOLE_ENTRY(17, context_insert_wait_on_fence),
+        CONSOLE_ENTRY(18, context_flush),
+        CONSOLE_ENTRY(19, dma_copy_last_error_code_to_memory),
+        CONSOLE_ENTRY(21, context_copy_memory_to_memory),
+        CONSOLE_ENTRY(22, context_fill_memory_with_value),
+        CONSOLE_ENTRY(24, dma_lz_decompress_memory),
+    };
+    g_dma_context_table = d3d11_build_table("ID3D11DmaEngineContextX", k_d3d11_dma_context_entries,
+                                            ARRAY_COUNT(k_d3d11_dma_context_entries), dma, ARRAY_COUNT(dma));
+    D3d11Context* c = new_context(false, &k_context_class, g_context_table);
+    HRESULT hr = make_submitting(c, device);
     if (SUCCEEDED(hr))
-        hr = console_create_fence(device->d3d12, 0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence),
-                                  (void**)&c->fence);
-    if (FAILED(hr))
-        return hr;
-    start_batch(c);
-    g_d3d11_context = c;
-    return S_OK;
+        g_d3d11_context = c;
+    return hr;
 }

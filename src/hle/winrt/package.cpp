@@ -45,13 +45,42 @@ struct TransferWatcherInterface : public IInspectable {
     WINRT_EVENT_SLOTS(TransferCompleted);
 };
 
+struct ChunkCompletedArgsInterface : public IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_ChunkId(u32* value) = 0;
+};
+
+struct ChunkCompletedArgs : WinRtObject<ChunkCompletedArgsInterface> {
+    u32 m_chunk_id;
+    ChunkCompletedArgs(u32 chunk_id)
+        : WinRtObject(L"Windows.Xbox.Management.Deployment.ChunkCompletedEventArgs"), m_chunk_id(chunk_id) {}
+    HRESULT STDMETHODCALLTYPE get_ChunkId(u32* value) override {
+        *value = m_chunk_id;
+        return S_OK;
+    }
+};
+
+// shortcut: an unpacked package doesn't say which chunks it had, so every id below this counts as one. Read
+// the ids from the package itself once packed ones run, or for a title with higher ids.
+#define PACKAGE_CHUNK_IDS 16384
+
 struct TransferWatcher : WinRtObject<TransferWatcherInterface> {
     TransferWatcher() : WinRtObject(L"Windows.Xbox.Management.Deployment.PackageTransferWatcher") {}
     HRESULT STDMETHODCALLTYPE get_ChunkIds(WinRtListInterface** value) override {
         *value = new WinRtList(nullptr, __uuidof(IInspectable));
         return S_OK;
     }
-    WINRT_EVENT(ChunkCompleted)
+    // Titles learn from this event which chunks they have, so it comes for the ones that are there already.
+    HRESULT STDMETHODCALLTYPE add_ChunkCompleted(WinRtHandler* handler,
+                                                 EventRegistrationToken* token) override {
+        token->value = 1;
+        for (u32 id = 0; id < PACKAGE_CHUNK_IDS; id++) {
+            ChunkCompletedArgs* args = new ChunkCompletedArgs(id);
+            handler->Invoke(this, args);
+            args->Release();
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE remove_ChunkCompleted(EventRegistrationToken) override { return S_OK; }
     WINRT_EVENT(ProgressChanged)
     WINRT_EVENT(TransferCompleted)
 };
@@ -72,6 +101,52 @@ struct TransferWatcherStatics : WinRtObject<TransferWatcherStaticsInterface> {
     HRESULT STDMETHODCALLTYPE Create(IPackage*, TransferWatcherInterface** watcher) override {
         *watcher = new TransferWatcher();
         return S_OK;
+    }
+};
+
+struct TransferManagerInterface : public IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE UpdateInstallOrder(IInspectable* chunk_ids, s32 behavior) = 0;
+    virtual HRESULT STDMETHODCALLTYPE IsChunkInstalled(u32 chunk_id, boolean* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE AreChunksInstalled(IInspectable* chunk_ids, boolean* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Slot9(HSTRING text, void* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Transfer(s32* value) = 0; // what is under way
+};
+
+struct TransferManager : WinRtObject<TransferManagerInterface> {
+    TransferManager() : WinRtObject(L"Windows.Xbox.Management.Deployment.PackageTransferManager") {}
+    HRESULT STDMETHODCALLTYPE UpdateInstallOrder(IInspectable*, s32) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE IsChunkInstalled(u32, boolean* value) override {
+        *value = true;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE AreChunksInstalled(IInspectable*, boolean* value) override {
+        *value = true;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Slot9(HSTRING, void*) override { return WINRT_NOT_IMPLEMENTED(); }
+    HRESULT STDMETHODCALLTYPE get_Transfer(s32* value) override {
+        *value = 0; // nothing
+        return S_OK;
+    }
+};
+
+static TransferManager g_transfer_manager;
+
+MIDL_INTERFACE("d6cf4cae-9eb1-4cbe-b426-7e75d429f846")
+TransferManagerStaticsInterface : public IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_Current(TransferManagerInterface * *manager) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Create(IPackage * package, TransferManagerInterface * *manager) = 0;
+};
+
+struct TransferManagerStatics : WinRtObject<TransferManagerStaticsInterface> {
+    TransferManagerStatics() : WinRtObject(L"Windows.Xbox.Management.Deployment.PackageTransferManager") {}
+    HRESULT STDMETHODCALLTYPE get_Current(TransferManagerInterface** manager) override {
+        g_transfer_manager.AddRef();
+        *manager = &g_transfer_manager;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Create(IPackage*, TransferManagerInterface** manager) override {
+        return get_Current(manager);
     }
 };
 
@@ -130,6 +205,7 @@ static IInspectable* live_configuration_statics(REFIID iid) {
 
 static PackageStatics g_package_statics;
 static TransferWatcherStatics g_watcher_statics;
+static TransferManagerStatics g_manager_statics;
 
 static IInspectable* package_statics(REFIID iid) {
     return iid == __uuidof(IPackageStatics) ? &g_package_statics : nullptr;
@@ -139,9 +215,14 @@ static IInspectable* watcher_statics(REFIID iid) {
     return iid == __uuidof(TransferWatcherStaticsInterface) ? &g_watcher_statics : nullptr;
 }
 
+static IInspectable* manager_statics(REFIID iid) {
+    return iid == __uuidof(TransferManagerStaticsInterface) ? &g_manager_statics : nullptr;
+}
+
 const WinRtClass g_package_classes[] = {
     {L"Windows.ApplicationModel.Package", package_statics, nullptr},
     {L"Windows.Xbox.Management.Deployment.PackageTransferWatcher", watcher_statics, nullptr},
+    {L"Windows.Xbox.Management.Deployment.PackageTransferManager", manager_statics, nullptr},
     {L"Windows.Xbox.Management.Deployment.DownloadableContentPackageManager", nullptr,
      content_manager_activate},
     {L"Windows.Xbox.Services.XboxLiveConfiguration", live_configuration_statics, nullptr},

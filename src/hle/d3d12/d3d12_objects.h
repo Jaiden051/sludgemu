@@ -600,6 +600,7 @@ HRESULT WINAPI list_reset(ConsoleCommandList* self, ConsoleCommandAllocator* all
 void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT count,
                                         ConsoleCommandList* const* lists);
 HRESULT WINAPI queue_signal(ConsoleCommandQueue* self, ConsoleFence* fence, UINT64 value);
+HRESULT WINAPI queue_wait(ConsoleCommandQueue* self, ConsoleFence* fence, UINT64 value);
 
 struct ConsoleResource;
 // One plane of a console present: the views' resources (one per view; stereo has two), the part of

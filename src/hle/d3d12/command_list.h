@@ -116,6 +116,9 @@ void WINAPI list_om_set_render_targets(ConsoleCommandList* self, UINT count,
 void WINAPI list_copy_texture_region(ConsoleCommandList* self, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x,
                                      UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION* src,
                                      const D3D12_BOX* box);
+// Copies `data` into a region of a texture's subresource (`box`: all of it if null) when the list gets there.
+void list_update_texture(ConsoleCommandList* self, ConsoleResource* dst, u32 subresource,
+                         const D3D12_BOX* box, const void* data, u32 row_pitch, u32 slice_pitch);
 void WINAPI list_copy_resource(ConsoleCommandList* self, void* dst, void* src);
 void WINAPI list_resolve_subresource(ConsoleCommandList* self, void* dst, UINT dst_subresource, void* src,
                                      UINT src_subresource, DXGI_FORMAT format);

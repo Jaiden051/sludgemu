@@ -106,6 +106,7 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/audio/xma_tables.h
     hle/audio/xapu.cpp
     hle/audio/xaudio2.cpp
+    hle/audio/mmdevice.cpp
     hle/audio/xdsp.cpp
     hle/input/gameinput.h
     hle/input/gameinput.cpp
@@ -123,6 +124,8 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/winrt/package.cpp
     hle/winrt/chat.cpp
     hle/winrt/smart_glass.cpp
+    hle/winrt/connected_storage.cpp
+    hle/winrt/party.cpp
     hle/kernel/module_overrides.cpp
     hle/kernel/memory_overrides.cpp
     hle/kernel/cpu_overrides.cpp

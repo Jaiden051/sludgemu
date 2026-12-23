@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <EventToken.h>
+#include <WeakReference.h>
 #include <windows.foundation.h>
 #include <wrl/client.h>
 #include <wrl/event.h>
@@ -35,11 +36,42 @@ typedef Microsoft::WRL::EventSource<WinRtHandler> WinRtEvent;
         return name.Remove(token);                                                                           \
     }
 
+// A weak reference to a console object. The object holds one reference to it, and clears it when it goes.
+struct WinRtWeakReference final : IWeakReference {
+    volatile LONG m_refs = 1;
+    SRWLOCK m_lock = SRWLOCK_INIT;
+    IInspectable* m_object;
+    volatile LONG* m_object_refs;
+
+    WinRtWeakReference(IInspectable* object, volatile LONG* refs) : m_object(object), m_object_refs(refs) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override;
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&m_refs); }
+    ULONG STDMETHODCALLTYPE Release() override;
+    HRESULT STDMETHODCALLTYPE Resolve(REFIID iid, IInspectable** out) override;
+    void clear();
+};
+
+// What gives out an object's weak reference.
+struct WinRtWeakSource : IWeakReferenceSource {
+    IInspectable* m_object;
+    volatile LONG* m_object_refs;
+    WinRtWeakReference* volatile m_reference = nullptr; // made when first asked for
+
+    WinRtWeakSource(IInspectable* object, volatile LONG* refs) : m_object(object), m_object_refs(refs) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        return m_object->QueryInterface(iid, out);
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return m_object->AddRef(); }
+    ULONG STDMETHODCALLTYPE Release() override { return m_object->Release(); }
+    HRESULT STDMETHODCALLTYPE GetWeakReference(IWeakReference** out) override;
+};
+
 // A console object with one interface of its own. `iid`: that interface's ID, if anything asks for it.
 template <typename Interface> struct WinRtObject : Interface {
     volatile LONG m_refs = 1;
     const wchar_t* m_name;
     IID m_iid;
+    WinRtWeakSource m_weak{this, &m_refs};
 
     WinRtObject(const wchar_t* name, REFIID iid = __uuidof(IInspectable)) : m_name(name), m_iid(iid) {}
     virtual ~WinRtObject() {}
@@ -51,6 +83,11 @@ template <typename Interface> struct WinRtObject : Interface {
             *out = static_cast<Interface*>(this);
             return S_OK;
         }
+        if (iid == __uuidof(IWeakReferenceSource)) {
+            this->AddRef();
+            *out = &m_weak;
+            return S_OK;
+        }
         *out = nullptr;
         LOG_D("winrt", "%ls has no interface %08lx", m_name, iid.Data1);
         return E_NOINTERFACE;
@@ -58,8 +95,11 @@ template <typename Interface> struct WinRtObject : Interface {
     ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&m_refs); }
     ULONG STDMETHODCALLTYPE Release() override {
         ULONG refs = (ULONG)InterlockedDecrement(&m_refs);
-        if (!refs)
+        if (!refs) {
+            if (m_weak.m_reference)
+                m_weak.m_reference->clear();
             delete this;
+        }
         return refs;
     }
     HRESULT STDMETHODCALLTYPE GetIids(ULONG* count, IID** iids) override {
@@ -133,8 +173,8 @@ struct WinRtList : WinRtObject<WinRtListInterface> {
     }
 };
 
-// An asynchronous operation (IAsyncOperation) that ended before it was returned: its handler runs as soon as
-// it's set.
+// An asynchronous operation (IAsyncOperation) that ended before it was returned, with a result or an error:
+// its handler runs as soon as it's set.
 struct WinRtAsyncInterface : public IInspectable {
     virtual HRESULT STDMETHODCALLTYPE set_Completed(WinRtHandler* handler) = 0;
     virtual HRESULT STDMETHODCALLTYPE get_Completed(WinRtHandler** handler) = 0;
@@ -162,11 +202,11 @@ struct WinRtAsync : WinRtObject<WinRtAsyncInterface> {
             return S_OK;
         }
         HRESULT STDMETHODCALLTYPE get_Status(AsyncStatus* value) override {
-            *value = AsyncStatus::Completed;
+            *value = m_operation->status();
             return S_OK;
         }
         HRESULT STDMETHODCALLTYPE get_ErrorCode(HRESULT* value) override {
-            *value = S_OK;
+            *value = m_operation->m_error;
             return S_OK;
         }
         HRESULT STDMETHODCALLTYPE Cancel() override { return S_OK; }
@@ -176,10 +216,14 @@ struct WinRtAsync : WinRtObject<WinRtAsyncInterface> {
     Microsoft::WRL::ComPtr<IInspectable> m_result;
     Microsoft::WRL::ComPtr<WinRtHandler> m_handler;
 
-    WinRtAsync(IInspectable* result) : WinRtObject(L"Windows.Foundation.IAsyncOperation") {
+    HRESULT m_error;
+
+    WinRtAsync(IInspectable* result, HRESULT error = S_OK)
+        : WinRtObject(L"Windows.Foundation.IAsyncOperation"), m_error(error) {
         m_info.m_operation = this;
         m_result.Attach(result); // takes over the reference
     }
+    AsyncStatus status() const { return FAILED(m_error) ? AsyncStatus::Error : AsyncStatus::Completed; }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
         if (iid != __uuidof(IAsyncInfo))
             return WinRtObject::QueryInterface(iid, out);
@@ -190,12 +234,14 @@ struct WinRtAsync : WinRtObject<WinRtAsyncInterface> {
     HRESULT STDMETHODCALLTYPE set_Completed(WinRtHandler* handler) override {
         m_handler = handler;
         // The second argument is the status, not an object.
-        return handler ? handler->Invoke(this, (IInspectable*)(uintptr_t)AsyncStatus::Completed) : S_OK;
+        return handler ? handler->Invoke(this, (IInspectable*)(uintptr_t)status()) : S_OK;
     }
     HRESULT STDMETHODCALLTYPE get_Completed(WinRtHandler** handler) override {
         return m_handler.CopyTo(handler);
     }
-    HRESULT STDMETHODCALLTYPE GetResults(IInspectable** result) override { return m_result.CopyTo(result); }
+    HRESULT STDMETHODCALLTYPE GetResults(IInspectable** result) override {
+        return FAILED(m_error) ? m_error : m_result.CopyTo(result);
+    }
 };
 
 // Creates a string from UTF-8 text.
@@ -220,6 +266,10 @@ extern const WinRtClass g_chat_classes[];
 extern const u32 g_chat_class_count;
 extern const WinRtClass g_smart_glass_classes[];
 extern const u32 g_smart_glass_class_count;
+extern const WinRtClass g_storage_classes[];
+extern const u32 g_storage_class_count;
+extern const WinRtClass g_party_classes[];
+extern const u32 g_party_class_count;
 
 // The one user and the one controller; borrowed references.
 IInspectable* winrt_user();

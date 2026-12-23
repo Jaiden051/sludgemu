@@ -22,14 +22,156 @@ static void* const* g_shader_resource_view_table;
 #define HARDWARE_FORMAT_UINT  4
 #define HARDWARE_FORMAT_FLOAT 7
 
+// --- memory of dynamic buffers -----------------------------------------------------------------------
+
+#define BLOCK_CHUNK   KiB(64) // smaller blocks are carved out of chunks and reused; larger ones aren't kept
+#define BLOCK_MIN     256u    // constants bind without a copy at multiples of it
+#define BLOCK_CLASSES 8       // sizes from BLOCK_MIN to BLOCK_CHUNK / 2
+
+static SRWLOCK g_block_lock = SRWLOCK_INIT;
+static D3d11Block* g_free_blocks[BLOCK_CLASSES];
+static_assert(BLOCK_MIN << BLOCK_CLASSES == BLOCK_CHUNK, "block sizes");
+
+static u64 buffer_attributes(u32 size, u32 cpu_access) {
+    u32 memory_type =
+        cpu_access & D3D11_CPU_ACCESS_READ ? XMEM_TYPE_GRAPHICS_CACHEABLE : XMEM_TYPE_GRAPHICS_WRITECOMBINE;
+    return xmem_d3d_attributes(XMEM_D3D_OBJECT_RESOURCE, memory_type, size, BLOCK_MIN, false);
+}
+
+static D3d11Block* take_block(u32 bytes) {
+    u32 size = bytes, count = 1, index = 0;
+    if (bytes < BLOCK_CHUNK) {
+        while (index < BLOCK_CLASSES && BLOCK_MIN << index < bytes)
+            index++;
+        size = BLOCK_MIN << index;
+        count = BLOCK_CHUNK / size;
+        if (index < BLOCK_CLASSES) {
+            AcquireSRWLockExclusive(&g_block_lock);
+            D3d11Block* b = g_free_blocks[index];
+            if (b)
+                g_free_blocks[index] = b->next;
+            ReleaseSRWLockExclusive(&g_block_lock);
+            if (b)
+                return b;
+        }
+    }
+    u8* memory = (u8*)xmem_alloc((usize)size * count, buffer_attributes(size * count, 0));
+    if (!memory)
+        return nullptr;
+    D3d11Block* blocks = (D3d11Block*)calloc(count, sizeof(D3d11Block)); // a chunk's live forever
+    if (!blocks)
+        FATAL("out of memory for a dynamic buffer");
+    for (u32 i = 0; i < count; i++)
+        blocks[i] = {i + 1 < count ? &blocks[i + 1] : nullptr, memory + (usize)i * size, size,
+                     count > 1 ? 0 : buffer_attributes(size, 0)};
+    if (count > 1) {
+        AcquireSRWLockExclusive(&g_block_lock);
+        blocks[count - 1].next = g_free_blocks[index];
+        g_free_blocks[index] = &blocks[1];
+        ReleaseSRWLockExclusive(&g_block_lock);
+    }
+    return blocks;
+}
+
+void d3d11_give_blocks(D3d11Block* first) {
+    while (D3d11Block* b = first) {
+        first = b->next;
+        if (b->attributes) {
+            xmem_free(b->memory, b->attributes);
+            free(b);
+            continue;
+        }
+        unsigned long index;
+        _BitScanForward(&index, b->size / BLOCK_MIN);
+        AcquireSRWLockExclusive(&g_block_lock);
+        b->next = g_free_blocks[index];
+        g_free_blocks[index] = b;
+        ReleaseSRWLockExclusive(&g_block_lock);
+    }
+}
+
+u64 d3d11_buffer_address(const D3d11Context* c, const D3d11Resource* r) {
+    const D3d11Rename* renames = c->deferred ? r->renames : nullptr;
+    if (renames && renames[c->index].list == c->list_number)
+        return (u64)renames[c->index].memory;
+    return (u64)r->memory;
+}
+
+// New memory for a dynamic buffer: the GPU may still be to read what it has. What was bound stays bound to
+// that, as on the console, whose bindings are addresses too.
+static void* discard(D3d11Context* c, D3d11Resource* r) {
+    D3d11Block* b = take_block(r->buffer.desktop.ByteWidth);
+    if (!b)
+        return nullptr;
+    if (!c->deferred) {
+        d3d11_retire_block(r->block);
+        r->block = b;
+        r->memory = b->memory;
+        r->descriptor[0] = (r->descriptor[0] & ~D3D11_DESCRIPTOR_ADDRESS_MASK) | (u64)b->memory;
+        return b->memory;
+    }
+    if (!r->renames) {
+        void* renames = calloc(D3D11_CONTEXTS, sizeof(D3d11Rename));
+        if (!renames)
+            FATAL("out of memory for a dynamic buffer");
+        if (InterlockedCompareExchangePointer((void* volatile*)&r->renames, renames, nullptr))
+            free(renames);
+    }
+    r->renames[c->index] = {c->list_number, b->memory};
+    D3d11Block** blocks = d3d11_batch_blocks(c);
+    b->next = *blocks;
+    *blocks = b;
+    return b->memory;
+}
+
+HRESULT WINAPI d3d11_map(D3d11Context* self, D3d11Resource* r, UINT, D3D11_MAP type, UINT flags,
+                         D3D11_MAPPED_SUBRESOURCE* out) {
+    if (!r || !out)
+        return E_INVALIDARG;
+    *out = {};
+    if (r->dimension != D3D11_RESOURCE_DIMENSION_BUFFER) {
+        LOG_W_ONCE("d3d11", "mapping textures isn't supported");
+        return E_NOTIMPL;
+    }
+    if (r->buffer.desktop.Usage == D3D11_USAGE_STAGING && !self->deferred) {
+        // shortcut: a list that is recorded before this and executed after it isn't waited for by later maps,
+        // until lists keep the staging buffers they use
+        if (r->submission == D3D11_SUBMISSION_UNKNOWN)
+            r->submission = self->submitted;
+        if (r->submission > self->submitted)
+            d3d11_submit(self);
+        if (!d3d11_submission_done(r->submission)) {
+            if (flags & D3D11_MAP_FLAG_DO_NOT_WAIT)
+                return DXGI_ERROR_WAS_STILL_DRAWING;
+            d3d11_submission_wait(r->submission);
+        }
+    }
+    void* memory =
+        type == D3D11_MAP_WRITE_DISCARD && r->block ? discard(self, r) : (void*)d3d11_buffer_address(self, r);
+    if (!memory)
+        return E_OUTOFMEMORY;
+    *out = {memory, r->buffer.desktop.ByteWidth, r->buffer.desktop.ByteWidth};
+    return S_OK;
+}
+
+void WINAPI d3d11_unmap(D3d11Context*, D3d11Resource*, UINT) {} // the GPU sees the same memory
+
 // --- resources ---------------------------------------------------------------------------------------
 
 static void resource_destroy(void* object) {
     D3d11Resource* r = (D3d11Resource*)object;
+    if (r->block)
+        d3d11_retire_block(r->block);
+    free(r->renames);
     if (r->d3d12)
         d3d11_retire(r->d3d12);
-    if (r->owned_attributes)
-        xmem_free(r->memory, r->owned_attributes);
+    if (r->owned_attributes) {
+        D3d11Block* b = (D3d11Block*)calloc(1, sizeof(D3d11Block));
+        if (!b)
+            FATAL("out of memory releasing a buffer");
+        *b = {nullptr, (u8*)r->memory, r->buffer.desktop.ByteWidth, r->owned_attributes};
+        d3d11_retire_block(b); // the GPU may still be to read it
+    }
 }
 
 static const GUID* const k_buffer_iids[] = {&__uuidof(ID3D11DeviceChild), &__uuidof(ID3D11Resource),
@@ -103,16 +245,18 @@ HRESULT WINAPI d3d11_create_buffer(D3d11Device* self, const D3d11BufferDesc* des
     if (!desc || !out || !desc->desktop.ByteWidth)
         return E_INVALIDARG;
     u32 size = desc->desktop.ByteWidth;
-    u32 memory_type = desc->desktop.CPUAccessFlags & D3D11_CPU_ACCESS_READ ? XMEM_TYPE_GRAPHICS_CACHEABLE
-                                                                           : XMEM_TYPE_GRAPHICS_WRITECOMBINE;
-    u64 attributes = xmem_d3d_attributes(XMEM_D3D_OBJECT_RESOURCE, memory_type, size, KiB(64), false);
-    void* memory = xmem_alloc(size, attributes);
+    bool dynamic = desc->desktop.Usage == D3D11_USAGE_DYNAMIC;
+    D3d11Block* block = dynamic ? take_block(size) : nullptr;
+    u64 attributes = dynamic ? 0 : buffer_attributes(size, desc->desktop.CPUAccessFlags);
+    void* memory = !dynamic ? xmem_alloc(size, attributes) : block ? block->memory : nullptr;
     if (!memory)
         return E_OUTOFMEMORY;
     if (data && data->pSysMem)
         memcpy(memory, data->pSysMem, size);
     HRESULT hr = d3d11_create_placement_buffer(self, desc, memory, out);
     (*out)->owned_attributes = attributes;
+    (*out)->block = block;
+    (*out)->first_memory = (u64)memory;
     return hr;
 }
 
@@ -138,31 +282,70 @@ static D3D12_RESOURCE_DESC1 desc_2d(D3D11_TEXTURE2D_DESC* d) {
     return o;
 }
 
+static D3D12_RESOURCE_DESC1 desc_3d(D3D11_TEXTURE3D_DESC* t) {
+    if (!t->MipLevels)
+        t->MipLevels = full_mip_count(t->Width, t->Height, t->Depth);
+    D3D12_RESOURCE_DESC1 d = {};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    d.Width = t->Width;
+    d.Height = t->Height;
+    d.DepthOrArraySize = (u16)t->Depth;
+    d.MipLevels = (u16)t->MipLevels;
+    d.Format = t->Format;
+    d.SampleDesc.Count = 1;
+    d.Flags = (D3D12_RESOURCE_FLAGS)xg_resource_flags(t->BindFlags, t->MiscFlags);
+    return d;
+}
+
+// A texture in memory of its own, with `data` for each of its subresources, if there is any.
+static HRESULT create_committed(D3d11Device* self, const D3D12_RESOURCE_DESC1* d, u32 subresources,
+                                const D3D11_SUBRESOURCE_DATA* data, ConsoleResource** out) {
+    D3D12_HEAP_PROPERTIES heap = {};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    HRESULT hr = console_create_committed_resource(self->d3d12, &heap, D3D12_HEAP_FLAG_NONE, d,
+                                                   D3D12_BARRIER_LAYOUT_COMMON, nullptr,
+                                                   __uuidof(ID3D12Resource), (void**)out);
+    if (FAILED(hr))
+        return hr;
+    for (u32 i = 0; data && i < subresources && SUCCEEDED(hr); i++)
+        hr = console_resource_write_to_subresource(*out, i, nullptr, data[i].pSysMem, data[i].SysMemPitch,
+                                                   data[i].SysMemSlicePitch);
+    if (FAILED(hr))
+        console_release(*out);
+    return hr;
+}
+
 HRESULT WINAPI d3d11_create_texture_2d(D3d11Device* self, const D3d11Texture2dDesc* desc,
                                        const D3D11_SUBRESOURCE_DATA* data, D3d11Resource** out) {
     if (!desc || !out)
         return E_INVALIDARG;
     D3d11Texture2dDesc full = *desc;
     D3D12_RESOURCE_DESC1 d = desc_2d(&full.desktop);
-    D3D12_HEAP_PROPERTIES heap = {};
-    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
     ConsoleResource* d3d12;
-    HRESULT hr = console_create_committed_resource(self->d3d12, &heap, D3D12_HEAP_FLAG_NONE, &d,
-                                                   D3D12_BARRIER_LAYOUT_COMMON, nullptr,
-                                                   __uuidof(ID3D12Resource), (void**)&d3d12);
+    HRESULT hr = create_committed(self, &d, full.desktop.MipLevels * full.desktop.ArraySize, data, &d3d12);
     if (FAILED(hr))
         return hr;
-    u32 subresources = data ? full.desktop.MipLevels * full.desktop.ArraySize : 0;
-    for (u32 i = 0; i < subresources && SUCCEEDED(hr); i++)
-        hr = console_resource_write_to_subresource(d3d12, i, nullptr, data[i].pSysMem, data[i].SysMemPitch,
-                                                   data[i].SysMemSlicePitch);
-    if (FAILED(hr)) {
-        console_release(d3d12);
-        return hr;
-    }
     D3d11Resource* r =
         new_resource(&k_texture_2d_class, D3D11_RESOURCE_DIMENSION_TEXTURE2D, (void*)d3d12->gpu_address);
     r->texture2d = full;
+    r->d3d12 = d3d12;
+    *out = r;
+    return S_OK;
+}
+
+HRESULT WINAPI d3d11_create_texture_3d(D3d11Device* self, const D3d11Texture3dDesc* desc,
+                                       const D3D11_SUBRESOURCE_DATA* data, D3d11Resource** out) {
+    if (!desc || !out)
+        return E_INVALIDARG;
+    D3d11Texture3dDesc full = *desc;
+    D3D12_RESOURCE_DESC1 d = desc_3d(&full.desktop);
+    ConsoleResource* d3d12;
+    HRESULT hr = create_committed(self, &d, full.desktop.MipLevels, data, &d3d12);
+    if (FAILED(hr))
+        return hr;
+    D3d11Resource* r =
+        new_resource(&k_texture_3d_class, D3D11_RESOURCE_DIMENSION_TEXTURE3D, (void*)d3d12->gpu_address);
+    r->texture3d = full;
     r->d3d12 = d3d12;
     *out = r;
     return S_OK;
@@ -202,18 +385,7 @@ HRESULT WINAPI d3d11_create_placement_texture_3d(D3d11Device* self, const D3d11T
     if (!desc || !out)
         return E_INVALIDARG;
     D3d11Texture3dDesc full = *desc;
-    D3D11_TEXTURE3D_DESC& t = full.desktop;
-    if (!t.MipLevels)
-        t.MipLevels = full_mip_count(t.Width, t.Height, t.Depth);
-    D3D12_RESOURCE_DESC1 d = {};
-    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-    d.Width = t.Width;
-    d.Height = t.Height;
-    d.DepthOrArraySize = (u16)t.Depth;
-    d.MipLevels = (u16)t.MipLevels;
-    d.Format = t.Format;
-    d.SampleDesc.Count = 1;
-    d.Flags = (D3D12_RESOURCE_FLAGS)xg_resource_flags(t.BindFlags, t.MiscFlags);
+    D3D12_RESOURCE_DESC1 d = desc_3d(&full.desktop);
     ConsoleResource* d3d12;
     HRESULT hr = create_placed(self, &d, tile_mode, pitch, memory, &d3d12);
     if (FAILED(hr))
@@ -532,7 +704,7 @@ static void view_buffer(D3d11View* v, DXGI_FORMAT format, u64 first, u32 count, 
     u32 stride = raw      ? 4
                  : format ? format_info(format).bytes_per_element
                           : r->buffer.desktop.StructureByteStride;
-    v->descriptor[0] = (u64)r->memory + first * stride;
+    v->descriptor[0] = (r->block ? r->first_memory : (u64)r->memory) + first * stride;
     if (raw || !stride) {
         v->descriptor[1] = (u64)count * stride;
     } else {

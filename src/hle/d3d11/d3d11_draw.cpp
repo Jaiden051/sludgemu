@@ -111,8 +111,13 @@ struct Bound {
 };
 
 struct D3d11DrawState {
+    Registers saved; // see store_constant_ram
+    // Contexts that record draw bundles:
+    D3d11Bundle* bundle;
+    u32* recorded; // the state words the bundle has set
+
+    // From here to `index_format`: state draw bundles inherit (see bundle_word).
     Registers registers;
-    Registers saved;                   // see store_constant_ram
     D3d11Shader* shaders[STAGE_COUNT]; // the vertex and pixel shaders are in the context's public members
     D3d11State* blend;
     D3d11State* rasterizer;
@@ -131,6 +136,7 @@ struct D3d11DrawState {
     D3D12_RECT scissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE];
     u64 indices;
     DXGI_FORMAT index_format;
+    // State bundles inherit ends here.
     bool writes_pending;          // shaders wrote something no barrier followed
     bool title_orders_dispatches; // no barriers between dispatches but the title's own
     PipelineKey key;              // of `pipeline`
@@ -657,6 +663,117 @@ static ID3D12PipelineState* make_pipeline(const D3d11DrawState* s, const Program
     return pipeline;
 }
 
+// --- draw bundles ------------------------------------------------------------------------------------
+//
+// Lists of a context for draw bundles inherit all state they don't set, when they execute, from the context
+// that executes them. Desktop lists can't, so a bundle keeps what it sets and its draws, which are done
+// again on the executing context.
+
+// What a word of a bundle's state holds until it is set: part of no address, descriptor or usual float.
+#define UNSET         0xFDFDFDFDu
+#define UNSET_POINTER ((void*)0xFDFDFDFDFDFDFDFDull)
+
+enum BundleOp : u32 {
+    BUNDLE_SET,     // state words: the first's index, their count, the words
+    BUNDLE_INHERIT, // the same, from the index of the first in the executing context's state
+    BUNDLE_DRAW,    // and the others: BUNDLE_ARGUMENTS words
+    BUNDLE_DRAW_INDEXED,
+    BUNDLE_DRAW_INDIRECT,
+    BUNDLE_DRAW_INDEXED_INDIRECT,
+    BUNDLE_DISPATCH,
+    BUNDLE_DISPATCH_INDIRECT,
+};
+#define BUNDLE_ARGUMENTS 5
+
+struct D3d11Bundle {
+    Array<u32> words;
+    Array<void*> objects; // referenced
+};
+
+// The state is counted in words: those of the context's public members, then those of the draw state.
+#define PUBLIC_WORDS ((u32)(4 * sizeof(u64) / sizeof(u32)))
+#define DRAW_WORDS                                                                                           \
+    ((u32)((offsetof(D3d11DrawState, index_format) + sizeof(DXGI_FORMAT) -                                   \
+            offsetof(D3d11DrawState, registers)) /                                                           \
+           sizeof(u32)))
+#define STATE_WORDS (PUBLIC_WORDS + DRAW_WORDS)
+static_assert(offsetof(D3d11Context, pixel_shader) - offsetof(D3d11Context, topology) == 3 * sizeof(u64),
+              "the public state is together");
+
+static u32* bundle_word(D3d11Context* c, u32 index) {
+    return index < PUBLIC_WORDS ? (u32*)&c->topology + index
+                                : (u32*)&c->draw->registers + index - PUBLIC_WORDS;
+}
+
+static u32 bundle_index(const D3d11DrawState* s, const void* member) {
+    return PUBLIC_WORDS + (u32)((const u32*)member - (const u32*)&s->registers);
+}
+
+template <typename T> static void hold(T** slot, T* object) {
+    if (*slot == object)
+        return;
+    if (object)
+        d3d11_add_ref(object);
+    if (*slot != UNSET_POINTER)
+        d3d11_release(*slot);
+    *slot = object;
+}
+
+// Keeps the objects among the words a bundle sets.
+static void bundle_keep_objects(D3d11Context* c, D3d11Bundle* b, u32 index, u32 count) {
+    const u32 ranges[][2] = {
+        {2, PUBLIC_WORDS}, // after the topology
+        {bundle_index(c->draw, c->draw->shaders), bundle_index(c->draw, &c->draw->depth + 1)}};
+    for (const u32* range : ranges)
+        for (u32 i = range[0]; i < range[1]; i += 2) {
+            void* object = *(void**)bundle_word(c, i);
+            if (i + 2 <= index || i >= index + count || !object || object == UNSET_POINTER)
+                continue;
+            d3d11_add_ref(object);
+            b->objects.push(object);
+        }
+}
+
+// Records what changed in the words from `first` to `end`, which are together in memory.
+static void bundle_record_state(D3d11Context* c, u32 first, u32 end) {
+    D3d11Bundle* b = c->draw->bundle;
+    const u32* now = bundle_word(c, first);
+    u32* recorded = c->draw->recorded + first;
+    u32 count = end - first;
+    for (u32 i = 0; i < count;) {
+        if (i + 16 <= count && memcmp(now + i, recorded + i, 16 * sizeof(u32)) == 0) {
+            i += 16;
+            continue;
+        }
+        u32 from = i;
+        while (i < count && now[i] != recorded[i])
+            i++;
+        if (u32 run = i - from) {
+            u32* out = b->words.grow(3 + run);
+            out[0] = BUNDLE_SET;
+            out[1] = first + from;
+            out[2] = run;
+            memcpy(out + 3, now + from, run * sizeof(u32));
+            memcpy(recorded + from, now + from, run * sizeof(u32));
+            bundle_keep_objects(c, b, first + from, run);
+        } else {
+            i++;
+        }
+    }
+}
+
+// False if the context doesn't record bundles: then the work is to be done.
+static bool bundle_record(D3d11Context* c, BundleOp op, u32 a0 = 0, u32 a1 = 0, u32 a2 = 0, u32 a3 = 0,
+                          u32 a4 = 0) {
+    if (!c->draw->bundle)
+        return false;
+    bundle_record_state(c, 0, PUBLIC_WORDS);
+    bundle_record_state(c, PUBLIC_WORDS, STATE_WORDS);
+    const u32 words[] = {op, a0, a1, a2, a3, a4};
+    memcpy(c->draw->bundle->words.grow(ARRAY_COUNT(words)), words, sizeof(words));
+    return true;
+}
+
 // --- recording ---------------------------------------------------------------------------------------
 
 #define READ_STATE                                                                                           \
@@ -1060,7 +1177,7 @@ static bool bind_indices(D3d11Context* c, ID3D12GraphicsCommandList8* l, u32 fir
 // --- draws -------------------------------------------------------------------------------------------
 
 static void draw(D3d11Context* c, u32 count, u32 instances, u32 first, u32 first_instance) {
-    if (!count || !instances)
+    if (!count || !instances || bundle_record(c, BUNDLE_DRAW, count, instances, first, first_instance))
         return;
     if (ID3D12GraphicsCommandList8* l = prepare_draw(c, false))
         l->DrawInstanced(count, instances, first, first_instance);
@@ -1068,7 +1185,8 @@ static void draw(D3d11Context* c, u32 count, u32 instances, u32 first, u32 first
 
 static void draw_indexed(D3d11Context* c, u64 indices, u64 base, u32 instances) {
     u32 count = (u32)(indices >> 32);
-    if (!count || !instances)
+    if (!count || !instances ||
+        bundle_record(c, BUNDLE_DRAW_INDEXED, (u32)indices, count, (u32)base, (u32)(base >> 32), instances))
         return;
     if (ID3D12GraphicsCommandList8* l = prepare_draw(c, true))
         if (bind_indices(c, l, (u32)indices, count))
@@ -1107,33 +1225,46 @@ static ID3D12CommandSignature* new_command_signature(D3D12_INDIRECT_ARGUMENT_TYP
 }
 
 static void execute_indirect(D3d11Context* c, ID3D12GraphicsCommandList8* l,
-                             ID3D12CommandSignature* signature, const D3d11Resource* arguments, u32 offset) {
+                             ID3D12CommandSignature* signature, u64 arguments) {
     GpuAddress a;
-    if (!arguments ||
-        !list_translate_gpu(c->list, (u64)arguments->memory + offset, sizeof(D3D12_DRAW_INDEXED_ARGUMENTS),
-                            GPU_READ, &a, true, false, true))
+    if (!list_translate_gpu(c->list, arguments, sizeof(D3D12_DRAW_INDEXED_ARGUMENTS), GPU_READ, &a, true,
+                            false, true))
         return;
     l->ExecuteIndirect(signature, 1, a.buffer, a.offset, nullptr, 0);
     if (!a.permanent && a.buffer)
         a.buffer->Release();
 }
 
-static void WINAPI context_draw_instanced_indirect(D3d11Context* self, D3d11Resource* arguments,
-                                                   UINT offset) {
-    if (ID3D12GraphicsCommandList8* l = prepare_draw(self, false))
-        execute_indirect(self, l, g_draw_signature, arguments, offset);
+static void draw_indirect(D3d11Context* c, u64 arguments) {
+    if (bundle_record(c, BUNDLE_DRAW_INDIRECT, (u32)arguments, (u32)(arguments >> 32)))
+        return;
+    if (ID3D12GraphicsCommandList8* l = prepare_draw(c, false))
+        execute_indirect(c, l, g_draw_signature, arguments);
 }
 
-static void WINAPI context_draw_indexed_instanced_indirect(D3d11Context* self, D3d11Resource* arguments,
-                                                           UINT offset) {
-    D3d11DrawState* s = self->draw;
-    ID3D12GraphicsCommandList8* l = prepare_draw(self, true);
+static void draw_indexed_indirect(D3d11Context* c, u64 arguments) {
+    if (bundle_record(c, BUNDLE_DRAW_INDEXED_INDIRECT, (u32)arguments, (u32)(arguments >> 32)))
+        return;
+    D3d11DrawState* s = c->draw;
+    ID3D12GraphicsCommandList8* l = prepare_draw(c, true);
     MemRange range;
     if (!l || !s->indices || !mem_query_range((void*)s->indices, &range))
         return;
     u64 bytes = min((u64)range.base + range.size - s->indices, (u64)MiB(4)); // how many it reads isn't known
-    if (bind_indices(self, l, 0, (u32)(bytes / (s->index_format == DXGI_FORMAT_R16_UINT ? 2 : 4))))
-        execute_indirect(self, l, g_draw_indexed_signature, arguments, offset);
+    if (bind_indices(c, l, 0, (u32)(bytes / (s->index_format == DXGI_FORMAT_R16_UINT ? 2 : 4))))
+        execute_indirect(c, l, g_draw_indexed_signature, arguments);
+}
+
+static void WINAPI context_draw_instanced_indirect(D3d11Context* self, D3d11Resource* arguments,
+                                                   UINT offset) {
+    if (arguments)
+        draw_indirect(self, d3d11_buffer_address(self, arguments) + offset);
+}
+
+static void WINAPI context_draw_indexed_instanced_indirect(D3d11Context* self, D3d11Resource* arguments,
+                                                           UINT offset) {
+    if (arguments)
+        draw_indexed_indirect(self, d3d11_buffer_address(self, arguments) + offset);
 }
 
 static ID3D12GraphicsCommandList8* prepare_dispatch(D3d11Context* c) {
@@ -1154,15 +1285,22 @@ static ID3D12GraphicsCommandList8* prepare_dispatch(D3d11Context* c) {
 }
 
 static void WINAPI context_dispatch(D3d11Context* self, UINT x, UINT y, UINT z) {
-    if (!x || !y || !z)
+    if (!x || !y || !z || bundle_record(self, BUNDLE_DISPATCH, x, y, z))
         return;
     if (ID3D12GraphicsCommandList8* l = prepare_dispatch(self))
         l->Dispatch(x, y, z);
 }
 
+static void dispatch_indirect(D3d11Context* c, u64 arguments) {
+    if (bundle_record(c, BUNDLE_DISPATCH_INDIRECT, (u32)arguments, (u32)(arguments >> 32)))
+        return;
+    if (ID3D12GraphicsCommandList8* l = prepare_dispatch(c))
+        execute_indirect(c, l, g_dispatch_signature, arguments);
+}
+
 static void WINAPI context_dispatch_indirect(D3d11Context* self, D3d11Resource* arguments, UINT offset) {
-    if (ID3D12GraphicsCommandList8* l = prepare_dispatch(self))
-        execute_indirect(self, l, g_dispatch_signature, arguments, offset);
+    if (arguments)
+        dispatch_indirect(self, d3d11_buffer_address(self, arguments) + offset);
 }
 
 static void WINAPI context_enable_automatic_flush(D3d11Context* self, BOOL enable) {
@@ -1180,8 +1318,16 @@ static void views_changed(D3d11DrawState* s, u32 stage) {
     s->bound.views[stage == STAGE_COMPUTE] = false;
 }
 
-static void set_buffer(u64 slot[2], const D3d11Resource* buffer) {
-    slot[0] = buffer ? buffer->descriptor[0] : 0;
+// How far a view's buffer is from where the view's descriptor has it.
+static u64 view_moved(const D3d11Context* c, const D3d11View* view) {
+    const D3d11Resource* r = view->resource;
+    return r->block ? d3d11_buffer_address(c, r) - r->first_memory : 0;
+}
+
+static void set_buffer(const D3d11Context* c, u64 slot[2], const D3d11Resource* buffer) {
+    slot[0] = buffer
+                  ? (buffer->descriptor[0] & ~D3D11_DESCRIPTOR_ADDRESS_MASK) | d3d11_buffer_address(c, buffer)
+                  : 0;
     slot[1] = buffer ? buffer->descriptor[1] : 0;
 }
 
@@ -1189,7 +1335,7 @@ template <u32 Stage>
 static void WINAPI context_set_constant_buffers(D3d11Context* self, UINT start, UINT count,
                                                 D3d11Resource* const* buffers) {
     for (UINT i = 0; i < count && start + i < CONSTANT_BUFFERS; i++)
-        set_buffer(self->draw->registers.stages[Stage].constant_buffers[start + i],
+        set_buffer(self, self->draw->registers.stages[Stage].constant_buffers[start + i],
                    buffers ? buffers[i] : nullptr);
 }
 
@@ -1213,9 +1359,10 @@ static void WINAPI context_set_shader_resources(D3d11Context* self, UINT start, 
     D3d11DrawState* s = self->draw;
     for (UINT i = 0; i < count && start + i < VIEWS; i++) {
         u64* slot = s->registers.stages[Stage].views[start + i];
-        if (views && views[i])
+        if (views && views[i]) {
             memcpy(slot, views[i]->descriptor, sizeof(views[i]->descriptor));
-        else
+            slot[0] += view_moved(self, views[i]);
+        } else
             memset(slot, 0, sizeof(views[i]->descriptor));
     }
     views_changed(s, Stage);
@@ -1255,6 +1402,10 @@ static void set_unordered_views(D3d11Context* c, u32 stage, u32 start, u32 count
         u32 counter = descriptor_counter(slot);
         if (!counter || !counts || counts[i] == ~0u)
             continue;
+        if (c->bundles) {
+            LOG_W_ONCE("d3d11", "draw bundles that set append counters aren't supported");
+            continue;
+        }
         d3d11_full_barrier(c);
         D3D12_WRITEBUFFERIMMEDIATE_PARAMETER p = {
             g_counters->GetGPUVirtualAddress() + (u64)counter * COUNTER_STRIDE, counts[i]};
@@ -1316,13 +1467,21 @@ static void WINAPI context_set_fast_resources(D3d11Context* self, const u32* at,
                 views_changed(s, stage);
                 memset(slot, 0, 4 * sizeof(u64));
             }
-            if (from && h & FAST_FROM_OBJECT)
+            u64 moved = 0;
+            if (from && h & FAST_FROM_OBJECT) {
+                if (type == FAST_VIEW)
+                    moved = view_moved(self, (const D3d11View*)from);
+                else if (type == FAST_BUFFER)
+                    moved = d3d11_buffer_address(self, (const D3d11Resource*)from) -
+                            (u64)((const D3d11Resource*)from)->memory;
                 from +=
                     type == FAST_VIEW ? offsetof(D3d11View, descriptor) : offsetof(D3d11Resource, descriptor);
+            }
             if (from)
                 memcpy(slot, from, words * sizeof(u64));
             else
                 memset(slot, 0, words * sizeof(u64));
+            slot[0] += moved;
             if (!(h & FAST_ADD_OFFSET))
                 continue;
             if (words == 4 && slot[2] == D3D11_TEXTURE_DESCRIPTOR) {
@@ -1352,15 +1511,6 @@ static void WINAPI context_load_constant_ram(D3d11Context* self, UINT, D3d11Reso
 
 // --- other state -------------------------------------------------------------------------------------
 
-template <typename T> static void hold(T** slot, T* object) {
-    if (*slot == object)
-        return;
-    if (object)
-        d3d11_add_ref(object);
-    d3d11_release(*slot);
-    *slot = object;
-}
-
 template <u32 Stage>
 static void WINAPI context_set_shader(D3d11Context* self, D3d11Shader* shader, void*, UINT) {
     hold(&self->draw->shaders[Stage], shader);
@@ -1387,7 +1537,7 @@ static void WINAPI context_set_vertex_buffers(D3d11Context* self, UINT start, UI
         u32 stride = b && strides ? strides[i] : 0;
         u32 offset = b && offsets ? offsets[i] : 0;
         u32 bytes = b && offset < b->buffer.desktop.ByteWidth ? b->buffer.desktop.ByteWidth - offset : 0;
-        slot[0] = b ? ((u64)b->memory + offset) | (u64)stride << 48 : 0;
+        slot[0] = b ? (d3d11_buffer_address(self, b) + offset) | (u64)stride << 48 : 0;
         slot[1] = bytes / (stride ? stride : 1);
     }
 }
@@ -1402,7 +1552,8 @@ static void WINAPI context_set_placement_index_buffer(D3d11Context* self, UINT f
 
 static void WINAPI context_set_index_buffer(D3d11Context* self, UINT format, D3d11Resource* buffer,
                                             UINT offset) {
-    context_set_placement_index_buffer(self, format, buffer, buffer ? (u8*)buffer->memory + offset : nullptr);
+    context_set_placement_index_buffer(
+        self, format, buffer, buffer ? (void*)(d3d11_buffer_address(self, buffer) + offset) : nullptr);
 }
 
 static void set_targets(D3d11DrawState* s, u32 count, D3d11View* const* targets, D3d11View* depth) {
@@ -1422,6 +1573,20 @@ static void WINAPI context_om_set_render_targets(D3d11Context* self, UINT count,
                                                  D3d11View* depth) {
     set_targets(self->draw, count, targets, depth);
     set_unordered_views(self, STAGE_PIXEL, 0, UNORDERED_VIEWS, nullptr, nullptr);
+}
+
+static void WINAPI context_om_get_render_targets(D3d11Context* self, UINT count, D3d11View** targets,
+                                                 D3d11View** depth) {
+    for (UINT i = 0; targets && i < count; i++) {
+        targets[i] = i < ARRAY_COUNT(self->draw->targets) ? self->draw->targets[i] : nullptr;
+        if (targets[i])
+            d3d11_add_ref(targets[i]);
+    }
+    if (!depth)
+        return;
+    *depth = self->draw->depth;
+    if (*depth)
+        d3d11_add_ref(*depth);
 }
 
 static void WINAPI context_om_set_render_targets_and_uavs(D3d11Context* self, UINT count,
@@ -1446,6 +1611,24 @@ static void WINAPI context_om_set_blend_state(D3d11Context* self, D3d11State* st
     s->bound.fixed = false;
 }
 
+static void get_state(D3d11State* state, D3d11State** out) {
+    if (!out)
+        return;
+    *out = state;
+    if (state)
+        d3d11_add_ref(state);
+}
+
+static void WINAPI context_om_get_blend_state(D3d11Context* self, D3d11State** state, FLOAT factor[4],
+                                              UINT* sample_mask) {
+    const D3d11DrawState* s = self->draw;
+    get_state(s->blend, state);
+    if (factor)
+        memcpy(factor, s->blend_factor, sizeof(s->blend_factor));
+    if (sample_mask)
+        *sample_mask = (UINT)(s->sample_mask & 0xFFFF);
+}
+
 static void WINAPI context_om_set_sample_mask(D3d11Context* self, UINT64 mask) {
     self->draw->sample_mask = mask;
 }
@@ -1454,6 +1637,12 @@ static void WINAPI context_om_set_depth_stencil_state(D3d11Context* self, D3d11S
     hold(&self->draw->depth_stencil, state);
     self->draw->stencil_ref = ref;
     self->draw->bound.fixed = false;
+}
+
+static void WINAPI context_om_get_depth_stencil_state(D3d11Context* self, D3d11State** state, UINT* ref) {
+    get_state(self->draw->depth_stencil, state);
+    if (ref)
+        *ref = self->draw->stencil_ref;
 }
 
 static void WINAPI context_om_set_depth_bounds(D3d11Context* self, FLOAT low, FLOAT high) {
@@ -1467,6 +1656,10 @@ static void WINAPI context_rs_set_state(D3d11Context* self, D3d11State* state) {
     self->draw->bound.fixed = false; // whether there are scissors
 }
 
+static void WINAPI context_rs_get_state(D3d11Context* self, D3d11State** state) {
+    get_state(self->draw->rasterizer, state);
+}
+
 static void WINAPI context_rs_set_viewports(D3d11Context* self, UINT count, const D3D11_VIEWPORT* viewports) {
     D3d11DrawState* s = self->draw;
     s->viewport_count = min(count, (UINT)ARRAY_COUNT(s->viewports));
@@ -1474,6 +1667,15 @@ static void WINAPI context_rs_set_viewports(D3d11Context* self, UINT count, cons
     if (s->viewport_count)
         memcpy(s->viewports, viewports, s->viewport_count * sizeof(*viewports));
     s->bound.fixed = false;
+}
+
+static void WINAPI context_rs_get_viewports(D3d11Context* self, UINT* count, D3D11_VIEWPORT* viewports) {
+    const D3d11DrawState* s = self->draw;
+    if (viewports) { // the rest of the title's are zeroed
+        memset(viewports, 0, *count * sizeof(*viewports));
+        memcpy(viewports, s->viewports, min(*count, s->viewport_count) * sizeof(*viewports));
+    }
+    *count = s->viewport_count;
 }
 
 static void WINAPI context_rs_set_scissor_rects(D3d11Context* self, UINT count, const D3D11_RECT* rects) {
@@ -1511,6 +1713,148 @@ D3d11DrawState* d3d11_draw_state_new() {
     return s;
 }
 
+// --- draw bundles: lists -------------------------------------------------------------------------------
+
+// Starts a bundle, which inherits everything, or with `keep` only what the last one did.
+D3d11Bundle* d3d11_bundle_start(D3d11Context* c, bool keep) {
+    D3d11DrawState* s = c->draw;
+    if (!s->recorded) {
+        s->recorded = (u32*)malloc(STATE_WORDS * sizeof(u32));
+        if (!s->recorded)
+            FATAL("out of memory creating a Direct3D 11 context");
+    } else if (!keep) {
+        d3d11_draw_state_clear(c); // lets go of the objects
+    }
+    memset(s->recorded, UNSET & 0xFF, STATE_WORDS * sizeof(u32));
+    if (!keep) {
+        memset(bundle_word(c, 0), UNSET & 0xFF, PUBLIC_WORDS * sizeof(u32));
+        memset(bundle_word(c, PUBLIC_WORDS), UNSET & 0xFF, DRAW_WORDS * sizeof(u32));
+    }
+    s->bundle = (D3d11Bundle*)calloc(1, sizeof(D3d11Bundle));
+    if (!s->bundle)
+        FATAL("out of memory recording a command list");
+    return s->bundle;
+}
+
+void d3d11_bundle_free(D3d11Bundle* b) {
+    for (u32 i = 0; i < b->objects.count; i++)
+        d3d11_release(b->objects[i]);
+    b->objects.release();
+    b->words.release();
+    free(b);
+}
+
+// Makes slots of a bundle's state inherit from others than themselves, as if they were never set.
+static void bundle_inherit(D3d11Context* c, const u64* slot, const u64* from, u32 size) {
+    D3d11DrawState* s = c->draw;
+    if (!s->bundle)
+        return;
+    u32 index = bundle_index(s, slot), count = size / sizeof(u32);
+    const u32 words[] = {BUNDLE_INHERIT, index, count, bundle_index(s, from)};
+    memcpy(s->bundle->words.grow(ARRAY_COUNT(words)), words, sizeof(words));
+    memset(bundle_word(c, index), UNSET & 0xFF, size);
+    memset(s->recorded + index, UNSET & 0xFF, size);
+}
+
+static void WINAPI context_remap_constant_buffer(D3d11Context* self, UINT stage, UINT slot, UINT from_stage,
+                                                 UINT from) {
+    const auto& r = self->draw->registers.stages;
+    if (stage < STAGE_COUNT && from_stage < STAGE_COUNT && slot < CONSTANT_BUFFERS && from < CONSTANT_BUFFERS)
+        bundle_inherit(self, r[stage].constant_buffers[slot], r[from_stage].constant_buffers[from],
+                       sizeof(r[stage].constant_buffers[slot]));
+}
+
+static void WINAPI context_remap_shader_resource(D3d11Context* self, UINT stage, UINT slot, UINT from_stage,
+                                                 UINT from) {
+    const auto& r = self->draw->registers.stages;
+    if (stage < STAGE_COUNT && from_stage < STAGE_COUNT && slot < VIEWS && from < VIEWS)
+        bundle_inherit(self, r[stage].views[slot], r[from_stage].views[from], sizeof(r[stage].views[slot]));
+}
+
+static void WINAPI context_remap_sampler(D3d11Context* self, UINT stage, UINT slot, UINT from_stage,
+                                         UINT from) {
+    const auto& r = self->draw->registers.stages;
+    if (stage < STAGE_COUNT && from_stage < STAGE_COUNT && slot < SAMPLERS && from < SAMPLERS)
+        bundle_inherit(self, r[stage].samplers[slot], r[from_stage].samplers[from],
+                       sizeof(r[stage].samplers[slot]));
+}
+
+static void WINAPI context_remap_vertex_buffer(D3d11Context* self, UINT slot, UINT from) {
+    const auto& v = self->draw->registers.vertex_buffers;
+    if (slot < ARRAY_COUNT(v) && from < ARRAY_COUNT(v))
+        bundle_inherit(self, v[slot], v[from], sizeof(v[slot]));
+}
+
+// Sets words of the state, without references: the bundle has them, and the state gets its own back after it.
+static void bundle_apply(D3d11Context* c, u32 index, u32 count, const u32* words) {
+    memcpy(bundle_word(c, index), words, count * sizeof(u32));
+    if (index < PUBLIC_WORDS)
+        return;
+    D3d11DrawState* s = c->draw;
+    usize at = (index - PUBLIC_WORDS) * sizeof(u32), end = at + count * sizeof(u32);
+    usize stage_size = sizeof(s->registers.stages[0]);
+    if (at < offsetof(Registers, vertex_buffers)) {
+        // Constants and vertex buffers are compared with what is bound; tables of views aren't.
+        usize views = sizeof(s->registers.stages[0].constant_buffers);
+        for (usize stage = at / stage_size; stage < STAGE_COUNT && stage * stage_size < end; stage++)
+            if (end > stage * stage_size + views)
+                views_changed(s, (u32)stage);
+    }
+    if (end > sizeof(Registers))
+        s->bound.fixed = s->bound.targets = false;
+}
+
+void d3d11_bundle_run(D3d11Context* c, const D3d11Bundle* b) {
+    Array<u32> before = {}; // runs of the words the bundle sets: the words, their index and their count
+    auto set = [&](u32 index, u32 count, const u32* words) {
+        u32* old = before.grow(count + 2);
+        memcpy(old, bundle_word(c, index), count * sizeof(u32));
+        old[count] = index;
+        old[count + 1] = count;
+        bundle_apply(c, index, count, words);
+    };
+    for (const u32 *w = b->words.data, *end = w + b->words.count; w < end;) {
+        const u32* a = w + 1;
+        u64 arguments = a[0] | (u64)a[1] << 32;
+        w += 1 + BUNDLE_ARGUMENTS;
+        switch ((BundleOp)a[-1]) {
+        case BUNDLE_SET:
+            set(a[0], a[1], a + 2);
+            w = a + 2 + a[1];
+            break;
+        case BUNDLE_INHERIT:
+            set(a[0], a[1], bundle_word(c, a[2]));
+            w = a + 3;
+            break;
+        case BUNDLE_DRAW:
+            draw(c, a[0], a[1], a[2], a[3]);
+            break;
+        case BUNDLE_DRAW_INDEXED:
+            draw_indexed(c, a[0] | (u64)a[1] << 32, a[2] | (u64)a[3] << 32, a[4]);
+            break;
+        case BUNDLE_DRAW_INDIRECT:
+            draw_indirect(c, arguments);
+            break;
+        case BUNDLE_DRAW_INDEXED_INDIRECT:
+            draw_indexed_indirect(c, arguments);
+            break;
+        case BUNDLE_DISPATCH:
+            context_dispatch(c, a[0], a[1], a[2]);
+            break;
+        case BUNDLE_DISPATCH_INDIRECT:
+            dispatch_indirect(c, arguments);
+            break;
+        }
+    }
+    while (before.count) {
+        const u32* end = before.data + before.count;
+        u32 count = end[-1], index = end[-2];
+        bundle_apply(c, index, count, end - 2 - count);
+        before.count -= count + 2;
+    }
+    before.release();
+}
+
 // --- copies and clears -------------------------------------------------------------------------------
 
 // Around work other than draws and dispatches: it sees what shaders wrote before, and they what it wrote.
@@ -1524,12 +1868,18 @@ static void end_other_work(D3d11Context* c) {
     d3d11_draw_state_unbound(c);
 }
 
+// Where a copy finds a buffer, which maps wait for the copy with.
+static u64 use_buffer(const D3d11Context* c, D3d11Resource* r) {
+    r->submission = c->deferred ? D3D11_SUBMISSION_UNKNOWN : c->submitted + 1;
+    return d3d11_buffer_address(c, r);
+}
+
 static void WINAPI context_copy_resource(D3d11Context* self, D3d11Resource* dst, D3d11Resource* src) {
     if (!dst || !src || dst == src)
         return;
     begin_other_work(self);
     if (dst->dimension == D3D11_RESOURCE_DIMENSION_BUFFER) {
-        list_copy_memory_to_memory_x(self->list, (u64)dst->memory, (u64)src->memory,
+        list_copy_memory_to_memory_x(self->list, use_buffer(self, dst), use_buffer(self, src),
                                      min(dst->buffer.desktop.ByteWidth, src->buffer.desktop.ByteWidth), 0);
     } else {
         d3d11_use(self, dst, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -1549,8 +1899,8 @@ static void WINAPI context_copy_subresource_region(D3d11Context* self, D3d11Reso
         u32 from = box ? box->left : 0;
         u32 to = box ? box->right : src->buffer.desktop.ByteWidth;
         if (to > from)
-            list_copy_memory_to_memory_x(self->list, (u64)dst->memory + x, (u64)src->memory + from, to - from,
-                                         0);
+            list_copy_memory_to_memory_x(self->list, use_buffer(self, dst) + x, use_buffer(self, src) + from,
+                                         to - from, 0);
     } else if (dst == src) {
         LOG_W_ONCE("d3d11", "copies within one texture aren't supported");
     } else {
@@ -1563,6 +1913,39 @@ static void WINAPI context_copy_subresource_region(D3d11Context* self, D3d11Reso
         d.SubresourceIndex = dst_index;
         s.SubresourceIndex = src_index;
         list_copy_texture_region(self->list, &d, x, y, z, &s, (const D3D12_BOX*)box);
+    }
+    end_other_work(self);
+}
+
+static void WINAPI context_update_subresource(D3d11Context* self, D3d11Resource* dst, UINT subresource,
+                                              const D3D11_BOX* box, const void* data, UINT row_pitch,
+                                              UINT slice_pitch) {
+    if (!dst || !data)
+        return;
+    begin_other_work(self);
+    if (dst->dimension != D3D11_RESOURCE_DIMENSION_BUFFER) {
+        d3d11_use(self, dst, D3D12_RESOURCE_STATE_COPY_DEST);
+        list_update_texture(self->list, dst->d3d12, subresource, (const D3D12_BOX*)box, data, row_pitch,
+                            slice_pitch);
+        end_other_work(self);
+        return;
+    }
+    u32 size = dst->buffer.desktop.ByteWidth;
+    u32 from = box ? box->left : 0;
+    u32 to = box ? min(box->right, size) : size;
+    u64 address = use_buffer(self, dst) + from;
+    u8* copy;
+    ID3D12Resource* upload;
+    u64 offset;
+    GpuAddress a;
+    if (to > from &&
+        console_allocator_upload(self->list->allocator, to - from, 16, &copy, &upload, &offset) &&
+        list_translate_gpu(self->list, address, to - from, GPU_WRITE, &a, true, false, true)) {
+        memcpy(copy, data, to - from);
+        self->list->desktop->CopyBufferRegion(a.buffer, a.offset, upload, offset, to - from);
+        if (!a.permanent && a.buffer)
+            a.buffer->Release();
+        list_note_written_at(self->list, address, to - from);
     }
     end_other_work(self);
 }
@@ -1587,13 +1970,13 @@ static void WINAPI context_copy_structure_count(D3d11Context* self, D3d11Resourc
     u32 counter = view ? descriptor_counter(view->descriptor) : 0;
     GpuAddress a;
     if (!dst || !counter ||
-        !list_translate_gpu(self->list, (u64)dst->memory + offset, 4, GPU_WRITE, &a, true, false, true))
+        !list_translate_gpu(self->list, use_buffer(self, dst) + offset, 4, GPU_WRITE, &a, true, false, true))
         return;
     d3d11_full_barrier(self);
     self->list->desktop->CopyBufferRegion(a.buffer, a.offset, g_counters, (u64)counter * COUNTER_STRIDE, 4);
     if (!a.permanent && a.buffer)
         a.buffer->Release();
-    list_note_written_at(self->list, (u64)dst->memory + offset, 4);
+    list_note_written_at(self->list, d3d11_buffer_address(self, dst) + offset, 4);
     end_other_work(self);
 }
 
@@ -1788,7 +2171,7 @@ static HRESULT WINAPI context_get_data(D3d11Context* self, D3d11Query* query, vo
         return E_INVALIDARG;
     if (!query->submission && !(flags & D3D11_ASYNC_GETDATA_DONOTFLUSH) && !self->deferred)
         d3d11_submit(self);
-    if (!query->submission || !d3d11_submission_done(g_d3d11_context, query->submission))
+    if (!query->submission || !d3d11_submission_done(query->submission))
         return S_FALSE;
     if (!data)
         return S_OK;
@@ -1849,6 +2232,7 @@ const ConsoleEntry k_d3d11_draw_entries[] = {
     CONSOLE_ENTRY(45, context_rs_set_scissor_rects),
     CONSOLE_ENTRY(46, context_copy_subresource_region),
     CONSOLE_ENTRY(47, context_copy_resource),
+    CONSOLE_ENTRY(48, context_update_subresource),
     CONSOLE_ENTRY(49, context_copy_structure_count),
     CONSOLE_ENTRY(51, context_clear_uav_uint),
     CONSOLE_ENTRY(52, context_clear_uav_float),
@@ -1858,7 +2242,16 @@ const ConsoleEntry k_d3d11_draw_entries[] = {
     CONSOLE_ENTRY(64, context_set_shader<STAGE_DOMAIN>),
     CONSOLE_ENTRY(68, context_cs_set_unordered_access_views),
     CONSOLE_ENTRY(69, context_set_shader<STAGE_COMPUTE>),
+    CONSOLE_ENTRY(89, context_om_get_render_targets),
+    CONSOLE_ENTRY(91, context_om_get_blend_state),
+    CONSOLE_ENTRY(92, context_om_get_depth_stencil_state),
+    CONSOLE_ENTRY(94, context_rs_get_state),
+    CONSOLE_ENTRY(95, context_rs_get_viewports),
     CONSOLE_ENTRY(110, d3d11_draw_state_clear),
+    CONSOLE_ENTRY(156, context_remap_constant_buffer),
+    CONSOLE_ENTRY(157, context_remap_shader_resource),
+    CONSOLE_ENTRY(158, context_remap_sampler),
+    CONSOLE_ENTRY(159, context_remap_vertex_buffer),
     CONSOLE_ENTRY(193, context_set_placement_index_buffer),
     CONSOLE_ENTRY(196, context_enable_automatic_flush),
     CONSOLE_ENTRY(197, context_send_event),

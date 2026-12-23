@@ -22,6 +22,9 @@ extern const u32 g_copy_override_count;
 extern const HleExport g_registry_overrides[];
 extern const u32 g_registry_override_count;
 
+extern const HleExport g_audio_overrides[];
+extern const u32 g_audio_override_count;
+
 extern const HleExport g_cpu_overrides[];
 extern const u32 g_cpu_override_count;
 void cpu_overrides_init();

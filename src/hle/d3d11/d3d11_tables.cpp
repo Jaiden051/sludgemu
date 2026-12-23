@@ -558,6 +558,33 @@ const char* const k_d3d11_dxgi_adapter_entries[13] = {
     "GetDesc2",
 };
 
+const char* const k_d3d11_dxgi_output_entries[24] = {
+    "QueryInterface",
+    "AddRef",
+    "Release",
+    "SetPrivateData",
+    "SetPrivateDataInterface",
+    "SetPrivateDataInterfaceGraphics",
+    "GetPrivateData",
+    "GetParent",
+    "GetDesc",
+    "GetDisplayModeList",
+    "FindClosestMatchingMode",
+    "WaitForVBlank",
+    "TakeOwnership",
+    "ReleaseOwnership",
+    "GetGammaControlCapabilities",
+    "SetGammaControl",
+    "GetGammaControl",
+    "SetDisplaySurface",
+    "GetDisplaySurfaceData",
+    "GetFrameStatistics",
+    "GetDisplayModeList1",
+    "FindClosestMatchingMode1",
+    "GetDisplaySurfaceData1",
+    "DuplicateOutput",
+};
+
 const char* const k_d3d11_dxgi_factory_entries[26] = {
     "QueryInterface",
     "AddRef",

@@ -15,5 +15,6 @@ extern const char* const k_d3d11_query_entries[10];
 extern const char* const k_d3d11_shader_entries[8];
 extern const char* const k_d3d11_dxgi_device_entries[18];
 extern const char* const k_d3d11_dxgi_adapter_entries[13];
+extern const char* const k_d3d11_dxgi_output_entries[24];
 extern const char* const k_d3d11_dxgi_factory_entries[26];
 extern const char* const k_d3d11_swap_chain_entries[30];

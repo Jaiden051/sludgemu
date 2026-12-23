@@ -22,11 +22,13 @@ static_assert(sizeof(D3d11CreateDeviceParams) == 0x30, "device parameters layout
 
 static const GUID k_iid_device_x = {
     0x177700f9, 0x876a, 0x4436, {0xb3, 0x68, 0x36, 0xa6, 0x04, 0xf8, 0x2c, 0xef}};
+// The console's fast path: the same object.
+static const GUID k_iid_performance_device_x = {
+    0x88671610, 0x712e, 0x4f1e, {0x84, 0xab, 0x01, 0xb5, 0x94, 0x8b, 0xd3, 0x73}};
 static const GUID* const k_device_iids[] = {&__uuidof(ID3D11Device), &__uuidof(ID3D11Device1),
-                                            &__uuidof(ID3D11Device2), &k_iid_device_x};
+                                            &__uuidof(ID3D11Device2), &k_iid_device_x,
+                                            &k_iid_performance_device_x};
 static const D3d11Class k_device_class = {"ID3D11Device", k_device_iids, ARRAY_COUNT(k_device_iids), nullptr};
-static const D3d11Class k_dma_context_class = {"ID3D11DmaEngineContextX", nullptr, 0, nullptr};
-static void* const* g_dma_context_table;
 
 // The device answers for its DXGI device too.
 static HRESULT WINAPI device_query_interface(D3d11Device* self, REFIID iid, void** out) {
@@ -40,12 +42,6 @@ static HRESULT WINAPI device_set_driver_hint(D3d11Device*, UINT, UINT) {
     return S_OK;
 }
 
-static HRESULT WINAPI device_create_dma_engine_context(D3d11Device*, const void*, D3d11DeviceChild** out) {
-    *out = (D3d11DeviceChild*)d3d11_alloc_child(sizeof(D3d11DeviceChild), &k_dma_context_class,
-                                                g_dma_context_table);
-    return S_OK;
-}
-
 static HRESULT WINAPI device_check_multisample_quality_levels(D3d11Device* self, DXGI_FORMAT format,
                                                               UINT samples, UINT* levels) {
     D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS q = {format, samples};
@@ -56,7 +52,7 @@ static HRESULT WINAPI device_check_multisample_quality_levels(D3d11Device* self,
 }
 
 static BOOL WINAPI device_is_fence_pending(D3d11Device*, UINT64 fence) {
-    return !d3d11_submission_done(g_d3d11_context, fence);
+    return !d3d11_submission_done(fence);
 }
 
 static void WINAPI device_get_immediate_context(D3d11Device*, D3d11Context** out) {
@@ -68,6 +64,7 @@ static const ConsoleEntry k_device_impl[] = {
     CONSOLE_ENTRY(0, device_query_interface),
     CONSOLE_ENTRY(3, d3d11_create_buffer),
     CONSOLE_ENTRY(5, d3d11_create_texture_2d),
+    CONSOLE_ENTRY(6, d3d11_create_texture_3d),
     CONSOLE_ENTRY(7, d3d11_create_shader_resource_view),
     CONSOLE_ENTRY(8, d3d11_create_unordered_access_view),
     CONSOLE_ENTRY(9, d3d11_create_render_target_view),
@@ -85,14 +82,17 @@ static const ConsoleEntry k_device_impl[] = {
     CONSOLE_ENTRY(23, d3d11_create_sampler_state),
     CONSOLE_ENTRY(24, d3d11_create_query),
     CONSOLE_ENTRY(25, d3d11_create_query), // predicates
+    CONSOLE_ENTRY(27, d3d11_create_deferred_context),
     CONSOLE_ENTRY(30, device_check_multisample_quality_levels),
     CONSOLE_ENTRY(41, device_get_immediate_context),
     CONSOLE_ENTRY(44, device_get_immediate_context),
+    CONSOLE_ENTRY(45, d3d11_create_deferred_context),
     CONSOLE_ENTRY(46, d3d11_create_blend_state1),
     CONSOLE_ENTRY(51, device_get_immediate_context),
+    CONSOLE_ENTRY(52, d3d11_create_deferred_context),
     CONSOLE_ENTRY(55, device_get_immediate_context),
     CONSOLE_ENTRY(58, device_set_driver_hint),
-    CONSOLE_ENTRY(59, device_create_dma_engine_context),
+    CONSOLE_ENTRY(59, d3d11_create_dma_context),
     CONSOLE_ENTRY(60, device_is_fence_pending),
     CONSOLE_ENTRY(62, d3d11_create_placement_buffer),
     CONSOLE_ENTRY(64, d3d11_create_placement_texture_2d),
@@ -117,8 +117,6 @@ static HRESULT WINAPI D3D11XCreateDeviceX(const D3d11CreateDeviceParams* params,
         HRESULT hr = console_create_device(nullptr, &p, __uuidof(ID3D12Device), (void**)&d3d12);
         if (FAILED(hr))
             return hr;
-        g_dma_context_table = d3d11_build_table("ID3D11DmaEngineContextX", k_d3d11_dma_context_entries,
-                                                ARRAY_COUNT(k_d3d11_dma_context_entries), nullptr, 0);
         void* const* table =
             d3d11_build_table("ID3D11Device", k_d3d11_device_entries, ARRAY_COUNT(k_d3d11_device_entries),
                               k_device_impl, ARRAY_COUNT(k_device_impl));

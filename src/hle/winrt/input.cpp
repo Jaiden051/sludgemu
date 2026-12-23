@@ -108,6 +108,64 @@ struct RawGamepadReading {
     f32 right_thumbstick_y;
 };
 
+struct ReadingInterface : public IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_Timestamp(u64* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Buttons(u32* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_IsDPadUpPressed(boolean* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_IsDPadDownPressed(boolean* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_IsDPadLeftPressed(boolean* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_IsDPadRightPressed(boolean* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_IsMenuPressed(boolean* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_IsViewPressed(boolean* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_IsLeftThumbstickPressed(boolean* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_IsRightThumbstickPressed(boolean* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_IsLeftShoulderPressed(boolean* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_IsRightShoulderPressed(boolean* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_IsAPressed(boolean* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_IsBPressed(boolean* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_IsXPressed(boolean* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_IsYPressed(boolean* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_LeftTrigger(f32* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_RightTrigger(f32* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_LeftThumbstickX(f32* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_LeftThumbstickY(f32* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_RightThumbstickX(f32* value) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_RightThumbstickY(f32* value) = 0;
+};
+
+#define READING(type, name, expression)                                                                      \
+    HRESULT STDMETHODCALLTYPE get_##name(type* value) override {                                             \
+        *value = expression;                                                                                 \
+        return S_OK;                                                                                         \
+    }
+
+struct Reading : WinRtObject<ReadingInterface> {
+    RawGamepadReading m_raw;
+    Reading() : WinRtObject(L"Windows.Xbox.Input.GamepadReading") {}
+    READING(u64, Timestamp, m_raw.timestamp)
+    READING(u32, Buttons, m_raw.buttons)
+    READING(boolean, IsDPadUpPressed, (m_raw.buttons & 0x0100) != 0)
+    READING(boolean, IsDPadDownPressed, (m_raw.buttons & 0x0200) != 0)
+    READING(boolean, IsDPadLeftPressed, (m_raw.buttons & 0x0400) != 0)
+    READING(boolean, IsDPadRightPressed, (m_raw.buttons & 0x0800) != 0)
+    READING(boolean, IsMenuPressed, (m_raw.buttons & PAD_MENU) != 0)
+    READING(boolean, IsViewPressed, (m_raw.buttons & PAD_VIEW) != 0)
+    READING(boolean, IsLeftThumbstickPressed, (m_raw.buttons & 0x4000) != 0)
+    READING(boolean, IsRightThumbstickPressed, (m_raw.buttons & 0x8000) != 0)
+    READING(boolean, IsLeftShoulderPressed, (m_raw.buttons & 0x1000) != 0)
+    READING(boolean, IsRightShoulderPressed, (m_raw.buttons & 0x2000) != 0)
+    READING(boolean, IsAPressed, (m_raw.buttons & 0x0010) != 0)
+    READING(boolean, IsBPressed, (m_raw.buttons & 0x0020) != 0)
+    READING(boolean, IsXPressed, (m_raw.buttons & 0x0040) != 0)
+    READING(boolean, IsYPressed, (m_raw.buttons & 0x0080) != 0)
+    READING(f32, LeftTrigger, m_raw.left_trigger)
+    READING(f32, RightTrigger, m_raw.right_trigger)
+    READING(f32, LeftThumbstickX, m_raw.left_thumbstick_x)
+    READING(f32, LeftThumbstickY, m_raw.left_thumbstick_y)
+    READING(f32, RightThumbstickX, m_raw.right_thumbstick_x)
+    READING(f32, RightThumbstickY, m_raw.right_thumbstick_y)
+};
+
 struct GamepadVibration {
     f32 left_motor;
     f32 right_motor;
@@ -138,7 +196,11 @@ struct Gamepad : WinRtObject<GamepadInterface> {
         hid_pad_set_rumble(vibration.left_motor, vibration.right_motor);
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE GetCurrentReading(IInspectable**) override { return WINRT_NOT_IMPLEMENTED(); }
+    HRESULT STDMETHODCALLTYPE GetCurrentReading(IInspectable** reading) override {
+        Reading* r = new Reading();
+        *reading = r;
+        return GetRawCurrentReading(&r->m_raw);
+    }
     HRESULT STDMETHODCALLTYPE GetRawCurrentReading(RawGamepadReading* reading) override {
         GiGamepadState s = gameinput_gamepad_state();
         *reading = {GetTickCount64() * 10000, // in 100 ns

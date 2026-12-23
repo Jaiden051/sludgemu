@@ -19,8 +19,10 @@
 // This console's allocation types. Both page sizes are made of 64 KiB frames here.
 #define KERNELX_MEM_GRAPHICS  0x10000000u
 #define KERNELX_MEM_64K_PAGES 0x20000000u
+#define KERNELX_MEM_TITLE     0x40000000u // at an address of the part kept for titles: any is fine here
 #define KERNELX_MEM_4M_PAGES  0x80000000u
-#define KERNELX_MEM_MASK      (KERNELX_MEM_GRAPHICS | KERNELX_MEM_64K_PAGES | KERNELX_MEM_4M_PAGES)
+#define KERNELX_MEM_MASK                                                                                     \
+    (KERNELX_MEM_GRAPHICS | KERNELX_MEM_64K_PAGES | KERNELX_MEM_TITLE | KERNELX_MEM_4M_PAGES)
 
 static LPVOID WINAPI kx_VirtualAlloc(LPVOID base, SIZE_T size, DWORD type, DWORD protect) {
     DWORD win32_type = type & ~KERNELX_MEM_MASK;
@@ -126,6 +128,8 @@ static const HleExport k_exports[] = {
     HLE_EXPORT_AS(kx_TitleMemoryStatus, "TitleMemoryStatus"),
     HLE_EXPORT_AS(kx_GetVersionExW, "GetVersionExW"),
     HLE_EXPORT_AS(xmem_set_allocation_hooks, "XMemSetAllocationHooks"),
+    HLE_EXPORT_AS(xmem_alloc, "XMemAlloc"),
+    HLE_EXPORT_AS(xmem_free, "XMemFree"),
     HLE_EXPORT_AS(xmem_alloc_default, "XMemAllocDefault"),
     HLE_EXPORT_AS(xmem_free_default, "XMemFreeDefault"),
 };

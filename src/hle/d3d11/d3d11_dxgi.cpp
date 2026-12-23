@@ -26,6 +26,7 @@ static_assert(offsetof(D3d11SwapChain, desc) == 0x18, "swap chain layout");
 void* g_d3d11_dxgi_device = nullptr;
 static void* g_adapter;
 static void* g_factory;
+static void* g_output;
 static void* const* g_swap_chain_table;
 
 static void swap_chain_destroy(void* object) {
@@ -40,11 +41,14 @@ static const GUID* const k_factory_iids[] = {&__uuidof(IDXGIObject), &__uuidof(I
                                              &__uuidof(IDXGIFactory1), &__uuidof(IDXGIFactory2)};
 static const GUID* const k_swap_chain_iids[] = {&__uuidof(IDXGIObject), &__uuidof(IDXGIDeviceSubObject),
                                                 &__uuidof(IDXGISwapChain), &__uuidof(IDXGISwapChain1)};
+static const GUID* const k_output_iids[] = {&__uuidof(IDXGIObject), &__uuidof(IDXGIOutput),
+                                            &__uuidof(IDXGIOutput1)};
 static const D3d11Class k_device_class = {"IDXGIDevice", k_device_iids, ARRAY_COUNT(k_device_iids), nullptr};
 static const D3d11Class k_adapter_class = {"IDXGIAdapter", k_adapter_iids, ARRAY_COUNT(k_adapter_iids),
                                            nullptr};
 static const D3d11Class k_factory_class = {"IDXGIFactory", k_factory_iids, ARRAY_COUNT(k_factory_iids),
                                            nullptr};
+static const D3d11Class k_output_class = {"IDXGIOutput", k_output_iids, ARRAY_COUNT(k_output_iids), nullptr};
 static const D3d11Class k_swap_chain_class = {"IDXGISwapChain", k_swap_chain_iids,
                                               ARRAY_COUNT(k_swap_chain_iids), swap_chain_destroy};
 
@@ -58,6 +62,11 @@ static HRESULT WINAPI device_get_adapter(void*, void** out) {
 
 static HRESULT WINAPI adapter_get_parent(void*, REFIID iid, void** out) {
     return d3d11_query(g_factory, iid, out);
+}
+
+static HRESULT WINAPI adapter_enum_outputs(void*, UINT index, void** out) {
+    *out = nullptr;
+    return index ? DXGI_ERROR_NOT_FOUND : d3d11_query(g_output, __uuidof(IDXGIOutput), out);
 }
 
 static HRESULT WINAPI factory_create_swap_chain_for_core_window(void*, void*, void*,
@@ -101,6 +110,7 @@ static const ConsoleEntry k_device_impl[] = {
 };
 static const ConsoleEntry k_adapter_impl[] = {
     CONSOLE_ENTRY(7, adapter_get_parent),
+    CONSOLE_ENTRY(8, adapter_enum_outputs),
 };
 static const ConsoleEntry k_factory_impl[] = {
     CONSOLE_ENTRY(17, factory_create_swap_chain_for_core_window),
@@ -119,6 +129,9 @@ void d3d11_dxgi_init() {
                               ARRAY_COUNT(k_d3d11_dxgi_adapter_entries), k_adapter_impl,
                               ARRAY_COUNT(k_adapter_impl));
     g_adapter = d3d11_alloc(sizeof(D3d11DxgiObject), &k_adapter_class, table);
+    table = d3d11_build_table("IDXGIOutput", k_d3d11_dxgi_output_entries,
+                              ARRAY_COUNT(k_d3d11_dxgi_output_entries), nullptr, 0);
+    g_output = d3d11_alloc(sizeof(D3d11DxgiObject), &k_output_class, table);
     table = d3d11_build_table("IDXGIFactory", k_d3d11_dxgi_factory_entries,
                               ARRAY_COUNT(k_d3d11_dxgi_factory_entries), k_factory_impl,
                               ARRAY_COUNT(k_factory_impl));

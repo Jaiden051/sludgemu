@@ -10,6 +10,7 @@
 
 static void* const* g_state_table;
 static void* const* g_depth_stencil_table;
+static void* const* g_sampler_table;
 static void* const* g_child_table;
 static void* const* g_query_table;
 
@@ -140,10 +141,19 @@ static const ConsoleEntry k_depth_stencil_impl[] = {
     CONSOLE_ENTRY(9, depth_stencil_get_desc),
 };
 
+// In the hardware's format, as CreateSamplerStateX takes it.
+static void WINAPI sampler_get_desc_x(D3d11State* self, u64 out[2]) {
+    memcpy(out, self->descriptor, sizeof(self->descriptor));
+}
+
+static const ConsoleEntry k_sampler_impl[] = {
+    CONSOLE_ENTRY(9, sampler_get_desc_x),
+};
+
 HRESULT WINAPI d3d11_create_sampler_state_x(D3d11Device*, const u64 desc[2], D3d11State** out) {
     if (!desc || !out)
         return E_INVALIDARG;
-    D3d11State* s = new_state(&k_sampler_class, g_state_table);
+    D3d11State* s = new_state(&k_sampler_class, g_sampler_table);
     memcpy(s->descriptor, desc, sizeof(s->descriptor));
     *out = s;
     return S_OK;
@@ -164,7 +174,7 @@ HRESULT WINAPI d3d11_create_sampler_state(D3d11Device*, const D3D11_SAMPLER_DESC
     u64 mag = (filter & 0x4 ? 1 : 0) + (anisotropic ? 2 : 0);
     u64 min = (filter & 0x10 ? 1 : 0) + (anisotropic ? 2 : 0);
     u64 border = desc->BorderColor[0] > 0.5f ? 2 : desc->BorderColor[3] > 0.5f ? 1 : 0;
-    D3d11State* s = new_state(&k_sampler_class, g_state_table);
+    D3d11State* s = new_state(&k_sampler_class, g_sampler_table);
     s->sampler = *desc;
     s->descriptor[0] = clamp(desc->AddressU) | clamp(desc->AddressV) << 3 | clamp(desc->AddressW) << 6 |
                        ratio << 9 | (u64)((desc->ComparisonFunc - 1) & 7) << 12 |
@@ -191,8 +201,9 @@ HRESULT WINAPI d3d11_create_sampler_state(D3d11Device*, const D3D11_SAMPLER_DESC
 #define TOKEN_DCL_UAV_STRUCTURED  158
 #define TOKEN_DCL_RESOURCE_RAW    161
 #define TOKEN_DCL_RESOURCE_STRUCT 162
+#define TOKEN_ATOMIC_ALLOC        178
+#define TOKEN_ATOMIC_CONSUME      179
 #define TOKEN_SAMPLER_COMPARISON  1
-#define TOKEN_UAV_COUNTER         0x00800000
 
 // The registers the shader in container `code` declares.
 static void read_slots(D3d11Shader* s) {
@@ -246,11 +257,18 @@ static void read_slots(D3d11Shader* s) {
             break;
         case TOKEN_DCL_UAV_STRUCTURED:
             slot.size = length > 3 ? d[3] : 0;
-            slot.counter = (t & TOKEN_UAV_COUNTER) != 0;
             [[fallthrough]];
         case TOKEN_DCL_UAV_RAW:
             slot.kind = D3D11_SLOT_UNORDERED_VIEW;
             break;
+        case TOKEN_ATOMIC_ALLOC:
+        case TOKEN_ATOMIC_CONSUME:
+            // Only these tell that a buffer has a counter: its declaration's flag is about the order of what
+            // is appended. The register is the last token.
+            for (u32 k = 0; k < s->slot_count; k++)
+                if (s->slots[k].kind == D3D11_SLOT_UNORDERED_VIEW && s->slots[k].index == d[length - 1])
+                    s->slots[k].counter = true;
+            continue;
         default:
             continue;
         }
@@ -326,6 +344,9 @@ void d3d11_state_init() {
     g_depth_stencil_table = d3d11_build_table("ID3D11DepthStencilState", k_d3d11_state_entries,
                                               ARRAY_COUNT(k_d3d11_state_entries), k_depth_stencil_impl,
                                               ARRAY_COUNT(k_depth_stencil_impl));
+    g_sampler_table =
+        d3d11_build_table("ID3D11SamplerState", k_d3d11_state_entries, ARRAY_COUNT(k_d3d11_state_entries),
+                          k_sampler_impl, ARRAY_COUNT(k_sampler_impl));
     g_child_table = d3d11_build_table("ID3D11DeviceChild", k_d3d11_shader_entries,
                                       ARRAY_COUNT(k_d3d11_shader_entries), nullptr, 0);
     g_query_table = d3d11_build_table("ID3D11Query", k_d3d11_query_entries,

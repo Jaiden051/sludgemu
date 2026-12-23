@@ -83,6 +83,12 @@ struct UserInterface : public IInspectable {
                                                                     IInspectable** operation) = 0;
 };
 
+// Tokens come from Xbox Live, which can't be reached: the operation starts, then fails.
+static HRESULT no_token(IInspectable** operation) {
+    *operation = new WinRtAsync(nullptr, HRESULT_FROM_WIN32(ERROR_NETWORK_UNREACHABLE));
+    return S_OK;
+}
+
 struct User : WinRtObject<UserInterface> {
     UserDisplayInfo m_display_info;
     User() : WinRtObject(L"Windows.Xbox.System.User") {}
@@ -125,16 +131,17 @@ struct User : WinRtObject<UserInterface> {
         snprintf(text, sizeof(text), "%llu", LOCAL_USER_XUID);
         return winrt_string(text, value);
     }
-    HRESULT STDMETHODCALLTYPE GetTokenAndSignatureAsync(HSTRING, HSTRING, HSTRING, IInspectable**) override {
-        return WINRT_NOT_IMPLEMENTED();
+    HRESULT STDMETHODCALLTYPE GetTokenAndSignatureAsync(HSTRING, HSTRING, HSTRING,
+                                                        IInspectable** operation) override {
+        return no_token(operation);
     }
     HRESULT STDMETHODCALLTYPE GetTokenAndSignatureBytesAsync(HSTRING, HSTRING, HSTRING, u32, const u8*,
-                                                             IInspectable**) override {
-        return WINRT_NOT_IMPLEMENTED();
+                                                             IInspectable** operation) override {
+        return no_token(operation);
     }
     HRESULT STDMETHODCALLTYPE GetTokenAndSignatureTextAsync(HSTRING, HSTRING, HSTRING, HSTRING,
-                                                            IInspectable**) override {
-        return WINRT_NOT_IMPLEMENTED();
+                                                            IInspectable** operation) override {
+        return no_token(operation);
     }
 };
 
@@ -187,16 +194,17 @@ struct UserStatics : WinRtObject<UserStaticsInterface> {
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetTokenAndSignatureForAllUsersAsync(HSTRING, HSTRING, HSTRING,
-                                                                   IInspectable**) override {
-        return WINRT_NOT_IMPLEMENTED();
+                                                                   IInspectable** operation) override {
+        return no_token(operation);
     }
     HRESULT STDMETHODCALLTYPE GetTokenAndSignatureBytesForAllUsersAsync(HSTRING, HSTRING, HSTRING, u32,
-                                                                        const u8*, IInspectable**) override {
-        return WINRT_NOT_IMPLEMENTED();
+                                                                        const u8*,
+                                                                        IInspectable** operation) override {
+        return no_token(operation);
     }
     HRESULT STDMETHODCALLTYPE GetTokenAndSignatureTextForAllUsersAsync(HSTRING, HSTRING, HSTRING, HSTRING,
-                                                                       IInspectable**) override {
-        return WINRT_NOT_IMPLEMENTED();
+                                                                       IInspectable** operation) override {
+        return no_token(operation);
     }
     HRESULT STDMETHODCALLTYPE GetNetworkCacheIdForUsers(WinRtListInterface*, GUID*) override {
         return WINRT_NOT_IMPLEMENTED();
