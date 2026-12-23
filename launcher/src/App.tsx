@@ -368,7 +368,7 @@ export function App() {
                         <FolderOpen className="size-10 text-muted-foreground" />
                         <p className="text-sm font-medium text-foreground">No games yet</p>
                         <p className="max-w-sm text-xs leading-relaxed text-muted-foreground">
-                          Add a game executable or a package folder with MicrosoftGame.Config.
+                          Add a game executable or a package folder.
                           Nothing in the game folder is modified.
                         </p>
                         <Button className="mt-2" disabled={adding} onClick={openAdd}>

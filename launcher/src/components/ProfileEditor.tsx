@@ -122,6 +122,18 @@ export function ProfileEditor({ value, onChange, variant = "full" }: EditorProps
             </Select>
           </UserRow>
           <UserRow
+            label="Keyboard and mouse"
+            description="For games that support them on the console. When off, the keyboard plays the controller. Alt+Tab releases the mouse."
+          >
+            <div className="flex justify-end">
+              <Switch
+                checked={value.kbm}
+                onCheckedChange={(kbm) => set({ kbm })}
+                aria-label="Keyboard and mouse"
+              />
+            </div>
+          </UserRow>
+          <UserRow
             label="Local players"
             description="One player shares keyboard and controller. For local guests, player 1 uses the keyboard. Connect GameInput pads in player order. Native Xbox sign-in manages its own users."
           >

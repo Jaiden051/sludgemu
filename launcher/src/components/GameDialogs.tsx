@@ -251,7 +251,7 @@ export function AddGameDialog({
       <DialogContent>
         <DialogTitle>Add a game</DialogTitle>
         <DialogDescription>
-          Choose a game executable, or a package folder containing MicrosoftGame.Config.
+          Choose a game executable, or its package folder (Xbox Series or Xbox One).
           Nothing in the game folder is modified.
         </DialogDescription>
         <div className="grid gap-2">
@@ -277,7 +277,7 @@ export function AddGameDialog({
             <span className="text-left">
               <span className="block">Choose package folder…</span>
               <span className="block text-[11px] font-normal text-muted-foreground">
-                A folder containing MicrosoftGame.Config
+                A folder containing MicrosoftGame.Config or AppxManifest.xml
               </span>
             </span>
           </Button>

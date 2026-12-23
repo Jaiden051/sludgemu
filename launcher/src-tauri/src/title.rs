@@ -3,6 +3,8 @@ use crate::paths::{canonical_stripped, check_max_path, is_under};
 use std::path::{Path, PathBuf};
 
 const CONFIG_NAME: &str = "MicrosoftGame.Config";
+/// What first-generation Xbox One packages describe themselves with instead.
+const MANIFEST_NAME: &str = "AppxManifest.xml";
 const CONFIG_MAX_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -78,22 +80,50 @@ fn xml_text<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     Some(rest[..end].trim())
 }
 
+/// A package description, read as text. None if absent or implausibly large.
+fn read_xml(dir: &Path, name: &str) -> Option<String> {
+    let path = dir.join(name);
+    let metadata = std::fs::metadata(&path).ok()?;
+    if !metadata.is_file() || metadata.len() > CONFIG_MAX_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The manifest of a first-generation Xbox One package: only without a
+/// MicrosoftGame.Config, which later packages carry beside their manifest,
+/// and only for that system ("era"), not for Windows apps.
+fn read_manifest(dir: &Path) -> Option<String> {
+    if dir.join(CONFIG_NAME).exists() {
+        return None;
+    }
+    read_xml(dir, MANIFEST_NAME).filter(|xml| xml_text(xml, "mx:OSName") == Some("era"))
+}
+
+/// Whether the native side can find the executable from the folder alone.
+pub fn has_config(dir: &Path) -> bool {
+    dir.join(CONFIG_NAME).is_file()
+}
+
 /// Reads MicrosoftGame.Config strictly read-only (modeled on
 /// title_resolve in src/core/title.cpp). The title package may be on
 /// read-only media; the launcher never writes into it.
 fn read_meta(dir: &Path) -> TitleMeta {
-    let path = dir.join(CONFIG_NAME);
     let mut meta = TitleMeta::default();
-    let Ok(metadata) = std::fs::metadata(&path) else {
+    let manifest = read_manifest(dir);
+    let Some(xml) = manifest.clone().or_else(|| read_xml(dir, CONFIG_NAME)) else {
         return meta;
     };
-    if !metadata.is_file() || metadata.len() > CONFIG_MAX_BYTES {
-        return meta;
+    if manifest.is_some() {
+        let text = |tag| xml_text(&xml, tag).unwrap_or_default().to_string();
+        meta.display_name = text("DisplayName");
+        meta.publisher = text("PublisherDisplayName");
+        meta.description = text("Description");
+        if let Some(id) = find_tag(&xml, "mx:XboxLive").and_then(|t| xml_attr(t, "TitleId")) {
+            meta.title_id = id.to_string();
+        }
     }
-    let Ok(bytes) = std::fs::read(&path) else {
-        return meta;
-    };
-    let xml = String::from_utf8_lossy(&bytes);
     if let Some(exe_tag) = find_tag(&xml, "Executable") {
         if let Some(d) = xml_attr(exe_tag, "OverrideDisplayName") {
             meta.display_name = d.to_string();
@@ -207,29 +237,23 @@ pub fn parse_shell_artwork(xml: &str) -> Vec<String> {
 }
 
 pub fn shell_artwork_names(dir: &Path) -> Vec<String> {
-    let path = dir.join(CONFIG_NAME);
-    let Ok(metadata) = std::fs::metadata(&path) else {
-        return Vec::new();
-    };
-    if !metadata.is_file() || metadata.len() > CONFIG_MAX_BYTES {
-        return Vec::new();
+    if let Some(xml) = read_manifest(dir) {
+        let splash = find_tag(&xml, "SplashScreen").and_then(|t| xml_attr(t, "Image"));
+        return splash.map(str::to_string).into_iter().collect();
     }
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Vec::new();
-    };
-    parse_shell_artwork(&String::from_utf8_lossy(&bytes))
+    read_xml(dir, CONFIG_NAME)
+        .map(|xml| parse_shell_artwork(&xml))
+        .unwrap_or_default()
 }
 
 fn config_exe_name(dir: &Path) -> Option<String> {
-    let path = dir.join(CONFIG_NAME);
-    let metadata = std::fs::metadata(&path).ok()?;
-    if !metadata.is_file() || metadata.len() > CONFIG_MAX_BYTES {
-        return None;
-    }
-    let bytes = std::fs::read(&path).ok()?;
-    let xml = String::from_utf8_lossy(&bytes);
-    let exe_tag = find_tag(&xml, "Executable")?;
-    let name = xml_attr(exe_tag, "Name")?;
+    let manifest = read_manifest(dir);
+    let config = read_xml(dir, CONFIG_NAME);
+    let name = match (&manifest, &config) {
+        (Some(xml), _) => xml_attr(find_tag(xml, "Application")?, "Executable")?,
+        (None, Some(xml)) => xml_attr(find_tag(xml, "Executable")?, "Name")?,
+        (None, None) => return None,
+    };
     if name.is_empty() {
         None
     } else {
@@ -237,7 +261,7 @@ fn config_exe_name(dir: &Path) -> Option<String> {
     }
 }
 
-/// The executable name from MicrosoftGame.Config is a path relative to the
+/// The executable name from the package description is a path relative to the
 /// package root and may name a subfolder. Only plain folder and file names
 /// are accepted: a root, drive prefix, '.' or '..' would let a crafted config
 /// point the launcher outside the package (the native loader joins it the
@@ -248,7 +272,7 @@ fn package_relative(name: &str) -> Result<String, String> {
         .all(|c| matches!(c, std::path::Component::Normal(_)));
     if name.is_empty() || name.contains(':') || !normal {
         return Err(format!(
-            "Executable name in MicrosoftGame.Config is not a path inside the package: {}",
+            "Executable name in the package description is not a path inside the package: {}",
             name
         ));
     }
@@ -272,7 +296,7 @@ pub fn resolve_for_add(input: &Path) -> Result<ResolvedTitle, String> {
         let dir = canonical;
         let exe_name = config_exe_name(&dir).ok_or_else(|| {
             format!(
-                "No executable listed in MicrosoftGame.Config in: {}",
+                "No MicrosoftGame.Config or Xbox One AppxManifest.xml that lists an executable in: {}",
                 dir.display()
             )
         })?;
@@ -402,6 +426,35 @@ mod tests {
         assert_eq!(resolved.meta.display_name, "My Game");
         assert_eq!(resolved.meta.title_id, "ABCD1234");
         assert_eq!(resolved.meta.version, "1.0.2.1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_first_generation_package_from_its_manifest() {
+        let xml = "<Package><Identity Name=\"x\" Version=\"1.5.0.0\"/><Properties><DisplayName>My Game</DisplayName><PublisherDisplayName>Pub</PublisherDisplayName><Description>Desc</Description></Properties><Prerequisites><mx:OSName>era</mx:OSName></Prerequisites><Applications><Application Id=\"App\" Executable=\"game.exe\" EntryPoint=\"My.App\"><VisualElements Logo=\"Logo.png\"><SplashScreen Image=\"Splash.png\"/></VisualElements><mx:XboxLive TitleId=\"ABCD1234\"/></Application></Applications></Package>";
+        let dir = fixture("<Game/>", "game.exe");
+        std::fs::write(dir.join(MANIFEST_NAME), xml).unwrap();
+        // Later packages have both files: the config decides.
+        assert!(resolve_for_add(&dir).is_err());
+        std::fs::remove_file(dir.join(CONFIG_NAME)).unwrap();
+        let resolved = resolve_for_add(&dir).unwrap();
+        assert_eq!((resolved.kind.as_str(), resolved.exe_name.as_str()), ("package", "game.exe"));
+        assert_eq!(
+            resolved.meta,
+            TitleMeta {
+                display_name: "My Game".into(),
+                title_id: "ABCD1234".into(),
+                store_id: String::new(),
+                publisher: "Pub".into(),
+                description: "Desc".into(),
+                version: "1.5.0.0".into(),
+            }
+        );
+        assert!(!has_config(&dir));
+        assert_eq!(shell_artwork_names(&dir), ["Splash.png"]);
+        // A Windows app's manifest isn't a console package.
+        std::fs::write(dir.join(MANIFEST_NAME), xml.replace(">era<", ">windows<")).unwrap();
+        assert!(resolve_for_add(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

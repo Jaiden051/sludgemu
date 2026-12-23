@@ -130,9 +130,12 @@ pub fn reveal_exe(target: &std::path::Path) -> Result<(), String> {
     if !target.exists() {
         return Err("Title media is missing.".to_string());
     }
-    let arg = format!("/select,{}", target.display());
+    // Explorer wants the quotes around the path alone. arg() would put them
+    // around the switch too when the path has spaces, and Explorer then opens
+    // the Documents folder.
+    use std::os::windows::process::CommandExt;
     Command::new("explorer.exe")
-        .arg(arg)
+        .raw_arg(format!("/select,\"{}\"", target.display()))
         .spawn()
         .map_err(|e| format!("Cannot reveal the title in Explorer: {}", e))?;
     Ok(())

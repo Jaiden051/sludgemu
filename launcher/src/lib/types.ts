@@ -10,6 +10,7 @@ export interface Profile {
   model: ConsoleModel;
   upscaler: Upscaler;
   logLevel: LogLevel;
+  kbm: boolean;
   console: boolean;
   gpuDebug: boolean;
   gpuDred: boolean;
@@ -39,6 +40,7 @@ export const DEFAULT_PROFILE: Profile = {
   // supports it and falls back to FidelityFX otherwise.
   upscaler: "auto",
   logLevel: "info",
+  kbm: false,
   console: false,
   gpuDebug: false,
   gpuDred: false,
