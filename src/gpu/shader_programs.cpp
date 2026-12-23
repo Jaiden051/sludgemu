@@ -1853,7 +1853,8 @@ static void note_title_use(ShaderProgram* p) {
 // shader_program_get, and for the warm-up's programs (`by_title` false) without noting a use in the code
 // store: an entry only the warm-up reads would never age out.
 static u64 program_key(const void* code, u32 code_size, const ShaderInfo& info) {
-    return hash_bytes(&info, sizeof(info), hash_bytes(code, code_size, 0xcbf29ce484222325ull));
+    return hash_bytes(&info, code_store_info_bytes(&info, sizeof(info)),
+                      hash_bytes(code, code_size, 0xcbf29ce484222325ull));
 }
 
 static ShaderProgram* get_program(const void* code, u32 code_size, const ShaderInfo& info, bool by_title) {

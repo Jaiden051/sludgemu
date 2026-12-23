@@ -262,6 +262,9 @@ struct ShaderInfo {
     // Pixel shaders after a geometry shader: 1 + the parameter export holding the render target array index
     // (0: none), which the console gives them in the ancillary input.
     u8 ps_layer_param;
+
+    // Add fields here only, zero for programs they don't concern: users then keep their stored programs and
+    // pipelines (gpu/code_store.h).
 };
 
 // Mesh shaders: groups along X per row of a desktop dispatch. A translated mesh program's group is

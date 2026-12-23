@@ -28,6 +28,10 @@
 // it was written with (its size, and the offset and size of every field, are part of the header and the
 // file name). A change in what a field means without a change in layout needs CODE_INFO_VERSION bumped.
 //
+// A field added to the end of ShaderInfo leaves the layout alone: what is past SHADER_INFO_BASE_BYTES is
+// stored, and part of a program's key, only where it isn't zero (code_store_info_bytes). Programs that don't
+// use the field keep their keys and entries, so an update costs users nothing.
+//
 // Two processes at once: entries are written whole and renamed (readers see a whole entry or none);
 // deletions happen only to entries that are damaged or past their age, and a reader that loses one to
 // the other process misses it (the title translates the program when it creates it).
@@ -39,6 +43,13 @@
 
 #define CODE_STORE_HEADER_BYTES 40
 #define CODE_STORE_MAX_CODE     (16u << 20) // console programs are far smaller; a larger one is damage
+
+// The size of ShaderInfo when entries of this layout were first written. It stays when fields are added.
+#define SHADER_INFO_BASE_BYTES 13444u
+
+// How many of the `size` bytes of a ShaderInfo are stored and hashed: the base, or all of them when any past
+// it is set.
+u32 code_store_info_bytes(const void* info, u32 size);
 
 // The ShaderInfo layout this build reads and writes (see above).
 u64 code_store_info_layout();
@@ -53,8 +64,8 @@ u64 code_store_cutoff(u64 newest, u32 max_age_days);
 
 // --- entries ---
 
-usize code_entry_bytes(u32 code_size);
-// Writes the entry of program `key` to `out` (code_entry_bytes(code_size) bytes); returns its size.
+usize code_entry_bytes(const ShaderInfo& info, u32 code_size);
+// Writes the entry of program `key` to `out` (code_entry_bytes(info, code_size) bytes); returns its size.
 usize code_entry_encode(u64 key, const void* code, u32 code_size, const ShaderInfo& info, u8* out);
 // Checks `data` as the entry of program `key`: false unless it is whole, of this format and ShaderInfo
 // layout, and its checksum matches. On success `*code` points into `data`.

@@ -31,15 +31,16 @@ static void make_code(u8* code, u32 size, u32 seed) {
 }
 
 static void test_entries() {
-    CHECK(code_store_info_layout() == code_store_info_layout());
-    CHECK(code_store_info_layout() != 0);
+    // The layout of the entries users have. If this fails, a change to ShaderInfo makes every one of them
+    // unreadable, and all their pipelines compile again in play: add fields at its end instead.
+    CHECK(code_store_info_layout() == 0xaf83679589ef3b03ull);
 
     const u64 key = 0x0123456789ABCDEFull;
     ShaderInfo info, got_info;
     make_info(&info, 1);
     u8 code[300];
     make_code(code, sizeof(code), 1);
-    usize bytes = code_entry_bytes(sizeof(code));
+    usize bytes = code_entry_bytes(info, sizeof(code));
     CHECK(bytes == CODE_STORE_HEADER_BYTES + sizeof(ShaderInfo) + sizeof(code));
     u8* entry = (u8*)malloc(bytes + 1);
     CHECK(code_entry_encode(key, code, sizeof(code), info, entry) == bytes);
@@ -74,6 +75,16 @@ static void test_entries() {
     entry[16] ^= 1;
     CHECK(code_entry_decode(entry, bytes, key, &got_code, &got_size, &got_info));
     free(entry);
+}
+
+// Fields added past the base count only where they are set.
+static void test_added_fields() {
+    static u8 info[SHADER_INFO_BASE_BYTES + 8];
+    memset(info, 1, SHADER_INFO_BASE_BYTES);
+    CHECK(code_store_info_bytes(info, SHADER_INFO_BASE_BYTES) == SHADER_INFO_BASE_BYTES);
+    CHECK(code_store_info_bytes(info, sizeof(info)) == SHADER_INFO_BASE_BYTES);
+    info[sizeof(info) - 1] = 1;
+    CHECK(code_store_info_bytes(info, sizeof(info)) == sizeof(info));
 }
 
 static void test_names() {
@@ -385,6 +396,7 @@ static void test_graphics_entries() {
 
 void test_code_store() {
     test_entries();
+    test_added_fields();
     test_names();
     test_files();
     test_graphics_entries();

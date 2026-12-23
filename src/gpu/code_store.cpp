@@ -46,12 +46,14 @@ static u64 hash_bytes(const void* data, usize size, u64 h) {
 #define INFO_FIELD(type, field) (u32) offsetof(type, field), (u32)sizeof(((type*)nullptr)->field)
 
 u64 code_store_info_layout() {
-    // Every field of ShaderInfo and the structures it holds: a field added, removed, moved or resized
-    // changes the layout. A renamed field fails to compile here, which is the moment to check whether
-    // its meaning changed too (CODE_INFO_VERSION).
+    // The fields of ShaderInfo's first SHADER_INFO_BASE_BYTES and of the structures it holds. Changing any of
+    // them loses every program users have stored, and with those the pipelines recorded for the warm-up:
+    // everything is compiled again while the title runs. Fields are therefore added after the base, zero
+    // where they don't apply, and not listed here (code_store.h). A renamed field fails to compile here,
+    // which is the moment to check whether its meaning changed too (CODE_INFO_VERSION).
     static const u32 layout[] = {
         CODE_INFO_VERSION,
-        (u32)sizeof(ShaderInfo),
+        SHADER_INFO_BASE_BYTES,
         INFO_FIELD(ShaderInfo, stage),
         INFO_FIELD(ShaderInfo, user_sgprs),
         INFO_FIELD(ShaderInfo, parameter_count),
@@ -150,8 +152,26 @@ u64 code_store_cutoff(u64 newest, u32 max_age_days) {
 
 // --- entries -----------------------------------------------------------------------------------------
 
-usize code_entry_bytes(u32 code_size) {
-    return sizeof(CodeHeader) + sizeof(ShaderInfo) + (usize)code_size;
+static_assert(sizeof(ShaderInfo) >= SHADER_INFO_BASE_BYTES, "ShaderInfo lost fields that entries hold");
+
+u32 code_store_info_bytes(const void* info, u32 size) {
+    const u8* p = (const u8*)info;
+    for (u32 i = SHADER_INFO_BASE_BYTES; i < size; i++)
+        if (p[i])
+            return size;
+    return SHADER_INFO_BASE_BYTES;
+}
+
+usize code_entry_bytes(const ShaderInfo& info, u32 code_size) {
+    return sizeof(CodeHeader) + code_store_info_bytes(&info, sizeof(info)) + (usize)code_size;
+}
+
+// Whether `h` heads an entry of program `key` this build reads, `size` bytes in all.
+static bool header_valid(const CodeHeader& h, u64 key, u64 size) {
+    return h.magic == CODE_MAGIC && h.format == CODE_FORMAT && h.key == key &&
+           h.info_layout == code_store_info_layout() && h.info_size >= SHADER_INFO_BASE_BYTES &&
+           h.info_size <= sizeof(ShaderInfo) && h.code_size && h.code_size <= CODE_STORE_MAX_CODE &&
+           size == sizeof(CodeHeader) + (u64)h.info_size + h.code_size;
 }
 
 static u64 payload_checksum(u64 key, const u8* payload, usize size) {
@@ -160,14 +180,15 @@ static u64 payload_checksum(u64 key, const u8* payload, usize size) {
 
 usize code_entry_encode(u64 key, const void* code, u32 code_size, const ShaderInfo& info, u8* out) {
     u8* payload = out + sizeof(CodeHeader);
-    memcpy(payload, &info, sizeof(info));
-    memcpy(payload + sizeof(info), code, code_size);
-    usize payload_size = sizeof(info) + (usize)code_size;
+    u32 info_size = code_store_info_bytes(&info, sizeof(info));
+    memcpy(payload, &info, info_size);
+    memcpy(payload + info_size, code, code_size);
+    usize payload_size = info_size + (usize)code_size;
     CodeHeader h = {CODE_MAGIC,
                     CODE_FORMAT,
                     key,
                     code_store_info_layout(),
-                    (u32)sizeof(ShaderInfo),
+                    info_size,
                     code_size,
                     payload_checksum(key, payload, payload_size)};
     memcpy(out, &h, sizeof(h));
@@ -180,15 +201,14 @@ bool code_entry_decode(const u8* data, usize size, u64 key, const u8** code, u32
         return false;
     CodeHeader h;
     memcpy(&h, data, sizeof(h));
-    if (h.magic != CODE_MAGIC || h.format != CODE_FORMAT || h.key != key ||
-        h.info_layout != code_store_info_layout() || h.info_size != sizeof(ShaderInfo) || h.code_size == 0 ||
-        h.code_size > CODE_STORE_MAX_CODE || size != code_entry_bytes(h.code_size))
+    if (!header_valid(h, key, size))
         return false;
     const u8* payload = data + sizeof(h);
     if (h.checksum != payload_checksum(key, payload, size - sizeof(h)))
         return false;
-    memcpy(info, payload, sizeof(ShaderInfo));
-    *code = payload + sizeof(ShaderInfo);
+    memset(info, 0, sizeof(ShaderInfo));
+    memcpy(info, payload, h.info_size);
+    *code = payload + h.info_size;
     *code_size = h.code_size;
     return true;
 }
@@ -205,7 +225,6 @@ static struct {
     bool open;
     wchar_t folder[MAX_PATH]; // root + "code\", with a trailing backslash
     u64 tag;                  // code_store_tag()
-    u64 info_layout;          // code_store_info_layout()
     Array<KnownEntry> known;  // the entries listed at open, by key; not changed until closed
 } g_store;
 
@@ -280,7 +299,6 @@ bool code_store_open(const wchar_t* root, u32 max_age_days) {
     _snwprintf(g_store.folder, MAX_PATH, L"%s%s", root, FOLDER_NAME);
     g_store.folder[MAX_PATH - 1] = 0;
     g_store.tag = code_store_tag();
-    g_store.info_layout = code_store_info_layout();
     if ((!CreateDirectoryW(g_store.folder, nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) ||
         !list_entries(max_age_days)) {
         code_store_close();
@@ -336,10 +354,9 @@ static bool present(const wchar_t* path, u64 key, u32 code_size) {
     DWORD read = 0;
     BY_HANDLE_FILE_INFORMATION info;
     bool found = GetFileInformationByHandle(f, &info) && ReadFile(f, &h, sizeof(h), &read, nullptr) &&
-                 read == sizeof(h) && h.magic == CODE_MAGIC && h.format == CODE_FORMAT && h.key == key &&
-                 h.info_layout == g_store.info_layout && h.info_size == sizeof(ShaderInfo) && h.code_size &&
-                 h.code_size <= CODE_STORE_MAX_CODE && (!code_size || h.code_size == code_size) &&
-                 (((u64)info.nFileSizeHigh << 32) | info.nFileSizeLow) == code_entry_bytes(h.code_size);
+                 read == sizeof(h) &&
+                 header_valid(h, key, ((u64)info.nFileSizeHigh << 32) | info.nFileSizeLow) &&
+                 (!code_size || h.code_size == code_size);
     if (found) {
         FILETIME stamp;
         GetSystemTimeAsFileTime(&stamp);
@@ -359,7 +376,7 @@ CodeStorePut code_store_put(u64 key, const void* code, u32 code_size, const Shad
     }
     wchar_t path[MAX_PATH], temp[MAX_PATH], suffix[48];
     entry_path(path, key, L".code");
-    usize bytes = code_entry_bytes(code_size);
+    usize bytes = code_entry_bytes(info, code_size);
     if (present(path, key, code_size))
         return CODE_PUT_PRESENT;
     u8* file = (u8*)malloc(bytes);
@@ -423,8 +440,9 @@ bool code_store_get(u64 key, u8** code, u32* code_size, ShaderInfo* info) {
     LARGE_INTEGER size;
     u8* file = nullptr;
     DWORD read = 0;
-    bool whole = GetFileSizeEx(f, &size) && size.QuadPart >= (LONGLONG)code_entry_bytes(1) &&
-                 size.QuadPart <= (LONGLONG)code_entry_bytes(CODE_STORE_MAX_CODE) &&
+    constexpr LONGLONG least = sizeof(CodeHeader) + SHADER_INFO_BASE_BYTES + 1;
+    constexpr LONGLONG most = sizeof(CodeHeader) + sizeof(ShaderInfo) + CODE_STORE_MAX_CODE;
+    bool whole = GetFileSizeEx(f, &size) && size.QuadPart >= least && size.QuadPart <= most &&
                  (file = (u8*)malloc((usize)size.QuadPart)) != nullptr &&
                  ReadFile(f, file, (DWORD)size.QuadPart, &read, nullptr) && read == (DWORD)size.QuadPart;
     CloseHandle(f);
