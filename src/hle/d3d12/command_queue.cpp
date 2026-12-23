@@ -855,11 +855,13 @@ static void queue_destroy(void* object) {
 // filled yet. Left pending, the next submission on a queue holding nothing takes them first. Queue lock
 // held.
 static void upload_textures(ConsoleCommandQueue* self) {
-    if (self->type == D3D12_COMMAND_LIST_TYPE_COPY || !texture_sync_pending())
+    if (!texture_sync_pending())
         return;
     // Not held back with the queue's work: the tile queue waits for none of it.
     if (run_uploads_on_tile_queue(false, nullptr, nullptr, true))
         return;
+    if (self->type == D3D12_COMMAND_LIST_TYPE_COPY)
+        return; // its lists can't detile
     if (self->backlog.count) {
         if (backlog_back(&self->backlog)->kind == BACKLOG_UPLOAD)
             return; // that one takes whatever is pending when it runs
@@ -1000,23 +1002,21 @@ void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT count,
         if (self->type != D3D12_COMMAND_LIST_TYPE_COPY)
             console_descriptor_sync_written();
     }
-    u64 upload_rel_gen = 0;
     bool tile_uploads_drained = false;
-    if (self->type != D3D12_COMMAND_LIST_TYPE_COPY) {
-        upload_rel_gen = texture_sync_release_gen();
-        if (run_uploads_on_tile_queue(false, nullptr, &tile_uploads_drained)) {
-            tile_uploads_done = true;
-            // A pass uploads a budget's worth. What the title wrote before this submission is in memory
-            // for its work on console, whatever the GPU reads it through (bindless reads included, which
-            // no table mirror wakes): passes go on while they make progress. What is still being written
-            // (device writes) or written meanwhile stays for later submissions.
-            for (u32 prev = texture_sync_dirty_count(); !tile_uploads_drained && prev;) {
-                run_uploads_on_tile_queue(false, nullptr, &tile_uploads_drained);
-                u32 now = texture_sync_dirty_count();
-                if (now >= prev)
-                    break;
-                prev = now;
-            }
+    // Copy queues too: a load left waiting would run after their copies into its texture, and undo them.
+    u64 upload_rel_gen = texture_sync_release_gen();
+    if (run_uploads_on_tile_queue(false, nullptr, &tile_uploads_drained)) {
+        tile_uploads_done = true;
+        // A pass uploads a budget's worth. What the title wrote before this submission is in memory
+        // for its work on console, whatever the GPU reads it through (bindless reads included, which
+        // no table mirror wakes): passes go on while they make progress. What is still being written
+        // (device writes) or written meanwhile stays for later submissions.
+        for (u32 prev = texture_sync_dirty_count(); !tile_uploads_drained && prev;) {
+            run_uploads_on_tile_queue(false, nullptr, &tile_uploads_drained);
+            u32 now = texture_sync_dirty_count();
+            if (now >= prev)
+                break;
+            prev = now;
         }
     }
     // The preparation above (uploads, console_memory_check) may have requested a pack: run it now, still
