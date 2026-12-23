@@ -98,6 +98,7 @@ static HRESULT transport_activate(IInspectable** instance) {
 }
 
 struct RawGamepadReading {
+    u64 timestamp;
     u32 buttons;
     f32 left_trigger;
     f32 right_trigger;
@@ -108,10 +109,10 @@ struct RawGamepadReading {
 };
 
 struct GamepadVibration {
-    f32 left_trigger;
-    f32 right_trigger;
     f32 left_motor;
     f32 right_motor;
+    f32 left_trigger;
+    f32 right_trigger;
 };
 
 MIDL_INTERFACE("082e402c-07df-45e1-a5ab-a3127af197b5")
@@ -140,7 +141,8 @@ struct Gamepad : WinRtObject<GamepadInterface> {
     HRESULT STDMETHODCALLTYPE GetCurrentReading(IInspectable**) override { return WINRT_NOT_IMPLEMENTED(); }
     HRESULT STDMETHODCALLTYPE GetRawCurrentReading(RawGamepadReading* reading) override {
         GiGamepadState s = gameinput_gamepad_state();
-        *reading = {0,
+        *reading = {GetTickCount64() * 10000, // in 100 ns
+                    0,
                     s.left_trigger,
                     s.right_trigger,
                     s.left_thumbstick_x,
