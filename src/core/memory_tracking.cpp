@@ -2087,6 +2087,7 @@ void mem_flush_taken_pages(const void* base, u64 size) {
 // Gives [start, end) of a view just mapped `level` (read-only or no access). (The range's region list
 // catches up after the mapping, so protect_va can't go by it yet.)
 static void protect_new_view(const RangeSlot* s, u64 start, u64 end, u32 level) {
+    note_protected(start, end, true);
     DWORD old;
     if (!VirtualProtect((void*)start, end - start, level == LEVEL_NONE ? PAGE_NOACCESS : read_only(s), &old))
         LOG_W_ONCE("memory", "cannot change the protection of %p (+0x%llx) for access tracking (%lu)",
@@ -2094,6 +2095,9 @@ static void protect_new_view(const RangeSlot* s, u64 start, u64 end, u32 level) 
 }
 
 void tracking_view_mapped(const RangeSlot* s, u32 first_page, u32 count, u32 real) {
+    // The view starts with the range's own protection, whatever was protected at its addresses before.
+    u64 view = (u64)page_va(s, first_page);
+    note_protected(view, view + (u64)count * MEM_PAGE_SIZE, false);
     if (!tracking_active() || !takeable(s))
         return;
     u32* ids = (u32*)malloc(count * sizeof(u32));
@@ -2132,6 +2136,7 @@ void tracking_view_mapped(const RangeSlot* s, u32 first_page, u32 count, u32 rea
 }
 
 void tracking_committed(const RangeSlot* s, u64 lo, u64 hi) {
+    note_protected(lo, hi, false);
     if (!tracking_active() || !s->watch_counts || !takeable(s))
         return;
     AcquireSRWLockShared(&g_track.lock);
@@ -2211,6 +2216,7 @@ void tracking_range_released(RangeSlot* s) {
     }
     free(s->watch_counts);
     s->watch_counts = nullptr;
+    note_protected((u64)s->info.base, (u64)s->info.base + s->info.size, false);
 }
 
 void tracking_frame_freed(u32 id) {

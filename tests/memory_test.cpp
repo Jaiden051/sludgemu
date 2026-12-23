@@ -4400,6 +4400,18 @@ static void test_served_stores() {
         CHECK(g_served_reports == 0 && g_served_ended == 1 && page_writable(a + 0x3000));
         CHECK(!mem_write_watch_armed(a, PAGE, 8));
 
+        // What stores look at first follows the mapping: an address whose watched frame gives way to another
+        // isn't protected any more, one the watched frame is mapped at is.
+        CHECK(mem_map_physical(a, 2, frames) && mem_map_physical(b + PAGE, 1, frames));
+        mem_watch_writes(b + PAGE, PAGE, client);
+        CHECK(mem_write_watched_hint(a, PAGE) && !mem_write_watched_hint(b, PAGE));
+        CHECK(mem_map_physical(a, 1, &frames[1]));
+        (void)*(volatile u32*)a; // mapped when touched
+        CHECK(page_writable(a) && !mem_write_watched_hint(a, PAGE));
+        CHECK(mem_map_physical(b, 1, frames));
+        (void)*(volatile u32*)b; // mapped when touched
+        CHECK(!page_writable(b) && mem_write_watched_hint(b, PAGE));
+
         CHECK(mem_release(a));
         CHECK(mem_release(b));
         mem_physical_free(2, frames);
