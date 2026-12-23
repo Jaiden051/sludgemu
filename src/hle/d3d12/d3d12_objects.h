@@ -120,10 +120,13 @@ struct AllocatorChunk {
     u32 size;
 };
 
-// GPU memory of our own for work recordings add (checked indirect records), also used front to back and
-// rewound when the allocator is reset: desktop-only buffers allowing unordered access.
+// GPU memory of our own for work recordings add (checked indirect records, acceleration structure builds): a
+// piece of a desktop-only buffer allowing unordered access, used front to back and given back when the
+// allocator is reset.
 struct AllocatorScratch {
-    ID3D12Resource* buffer;
+    ID3D12Resource* buffer; // the block's (command_allocator.cpp owns it)
+    u32 block;              // which block
+    u32 base;               // where in it the chunk starts
     u32 size;
     u32 used;
 };

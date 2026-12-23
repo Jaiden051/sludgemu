@@ -328,54 +328,39 @@ static void test_root_view_cache() {
 }
 
 static void test_allocator_scratch() {
-    // Sub-power-of-two bucket ladder: 64 KiB small chunk, 512K/1M/2M, then half-step powers of two to 256M.
-    CHECK(allocator_scratch_bucket_size(0) == KiB(64));
-    CHECK(allocator_scratch_bucket_size(1) == KiB(64));
-    CHECK(allocator_scratch_bucket_size(KiB(64)) == KiB(64));
-    CHECK(allocator_scratch_bucket_size(KiB(64) + 1) == KiB(512));
-    CHECK(allocator_scratch_bucket_size(KiB(512)) == KiB(512));
-    CHECK(allocator_scratch_bucket_size(KiB(512) + 1) == MiB(1));
-    CHECK(allocator_scratch_bucket_size(MiB(1)) == MiB(1));
-    CHECK(allocator_scratch_bucket_size(MiB(1) + 1) == MiB(2));
-    CHECK(allocator_scratch_bucket_size(MiB(2)) == MiB(2));
-    CHECK(allocator_scratch_bucket_size(MiB(2) + 1) == MiB(3));
-    CHECK(allocator_scratch_bucket_size(MiB(3)) == MiB(3));
-    CHECK(allocator_scratch_bucket_size(MiB(3) + 1) == MiB(4));
-    CHECK(allocator_scratch_bucket_size(MiB(4)) == MiB(4));
-    CHECK(allocator_scratch_bucket_size(MiB(5)) == MiB(6));
-    CHECK(allocator_scratch_bucket_size(MiB(7)) == MiB(8));
-    CHECK(allocator_scratch_bucket_size(MiB(10)) == MiB(12));
-    CHECK(allocator_scratch_bucket_size(MiB(17)) == MiB(24));
-    CHECK(allocator_scratch_bucket_size(MiB(33)) == MiB(48));
-    CHECK(allocator_scratch_bucket_size(MiB(193)) == MiB(256));
-    CHECK(allocator_scratch_bucket_size(MiB(256) + 1) == MiB(256) + KiB(64));
+    const u32 none = ALLOCATOR_SCRATCH_BLOCK_SLOTS;
+    ScratchSlots s = {};
+    CHECK(scratch_slots_empty(s));
+    CHECK(scratch_slots_find(s, 1) == 0);
+    CHECK(scratch_slots_find(s, none) == 0);
+    CHECK(scratch_slots_find(s, none + 1) == none);
 
-    // Pool match ceilings keep 64 KiB overflow chunks from taking multi-MiB BVH buffers.
-    CHECK(allocator_scratch_pool_max_match(KiB(64)) == KiB(256));
-    CHECK(allocator_scratch_pool_max_match(KiB(512)) == MiB(1));
-    CHECK(allocator_scratch_pool_max_match(MiB(12)) == MiB(24));
+    // The first run long enough, also one reaching over the two words.
+    scratch_slots_set(&s, 0, 3, true);
+    scratch_slots_set(&s, 5, 55, true); // free: 3, 4, and 60 on
+    CHECK(!scratch_slots_empty(s));
+    CHECK(scratch_slot_taken(s, 2) && !scratch_slot_taken(s, 3) && scratch_slot_taken(s, 59));
+    CHECK(scratch_slots_find(s, 1) == 3);
+    CHECK(scratch_slots_find(s, 2) == 3);
+    CHECK(scratch_slots_find(s, 3) == 60);
+    CHECK(scratch_slots_find(s, 68) == 60);
+    CHECK(scratch_slots_find(s, 69) == none);
 
-    // Pool admission & victim selection.
-    const u32 sizes1[3] = {MiB(48), MiB(16), MiB(16)};
-    const u64 parked1[3] = {1000, 2000, 2000};
-    // Direct fit (80 + 16 <= 96 MiB).
-    CHECK(allocator_scratch_pool_can_admit(sizes1, parked1, 3, MiB(80), MiB(16), 2000));
-    // Oversized > 96 MiB never admitted.
-    CHECK(!allocator_scratch_pool_can_admit(sizes1, parked1, 3, 0, MiB(128), 2000));
-    // Burst buffer > 32 MiB never displaces active entries when pool would exceed 96 MiB.
-    CHECK(!allocator_scratch_pool_can_admit(sizes1, parked1, 3, MiB(80), MiB(48), 3000));
-    // Steady-state buffer <= 32 MiB admits when older entries can free enough bytes.
-    CHECK(allocator_scratch_pool_can_admit(sizes1, parked1, 3, MiB(80), MiB(24), 2000));
-    // Same-tick entries cannot be evicted: refuses rather than doing pointless partial eviction.
-    const u32 sizes2[3] = {MiB(4), MiB(48), MiB(32)};
-    const u64 parked2[3] = {1000, 2000, 2000};
-    CHECK(!allocator_scratch_pool_can_admit(sizes2, parked2, 3, MiB(84), MiB(24), 2000));
+    // A full first word, and a run at the very end.
+    scratch_slots_set(&s, 0, 64, true);
+    CHECK(scratch_slots_find(s, 1) == 64);
+    scratch_slots_set(&s, 64, 62, true);
+    CHECK(scratch_slots_find(s, 2) == 126);
+    CHECK(scratch_slots_find(s, 3) == none);
+    scratch_slots_set(&s, 126, 2, true);
+    CHECK(scratch_slots_find(s, 1) == none);
 
-    // Victim picks strictly oldest first, largest on equal parked_ms, -1 if none older.
-    const u32 vsizes[3] = {MiB(8), MiB(32), MiB(16)};
-    const u64 vparked[3] = {1000, 1000, 2000};
-    CHECK(allocator_scratch_pool_pick_victim(vsizes, vparked, 3, 2000) == 1);
-    CHECK(allocator_scratch_pool_pick_victim(vsizes, vparked, 3, 1000) == -1);
+    // Given back, only those.
+    scratch_slots_set(&s, 62, 4, false);
+    CHECK(scratch_slot_taken(s, 61) && !scratch_slot_taken(s, 62) && scratch_slot_taken(s, 66));
+    CHECK(scratch_slots_find(s, 4) == 62);
+    scratch_slots_set(&s, 0, none, false);
+    CHECK(scratch_slots_empty(s));
 }
 
 void test_command_args() {
