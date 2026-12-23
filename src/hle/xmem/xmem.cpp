@@ -154,9 +154,11 @@ void* xmem_virtual_alloc(void* base, usize size, u32 alloc_type, u64 xflags, u32
     } else if (alloc_type & XMEM_TYPE_PHYSICAL) {
         // As with plain VirtualAlloc, MEM_COMMIT without a base address implies MEM_RESERVE.
         bool pages_64k = (alloc_type & XMEM_TYPE_64K_PAGES) == XMEM_TYPE_64K_PAGES;
+        if (base) // a new range goes exactly there
+            limits = {(u64)base, (u64)base + ALIGN_UP(size, MEM_PAGE_SIZE) - 1, 0};
         if (base && (alloc_type & MEM_COMMIT) && pages_64k) {
             p = commit_64k_pages(base, size);
-        } else if (base || !(alloc_type & (MEM_RESERVE | MEM_COMMIT))) {
+        } else if (!(alloc_type & (base ? MEM_RESERVE : MEM_RESERVE | MEM_COMMIT))) {
             LOG_E("xmem", "unsupported physical allocation (base=%p type=0x%x xflags=0x%llx prot=0x%x)", base,
                   alloc_type, xflags, protect);
             SetLastError(ERROR_INVALID_PARAMETER);
@@ -260,12 +262,107 @@ static BOOL WINAPI XMemTransferMemory(DWORD type, SIZE_T size) {
 
 // --- default allocator -------------------------------------------------------------------------
 //
-// Heap memory goes to the process heap with an alignment header; graphics memory types get their
-// own page-granular GPU-visible ranges for now (sub-allocation can come later if it matters).
+// Heap memory goes to the process heap with an alignment header. Graphics memory gets GPU-visible ranges of
+// its own, except smaller blocks, which share slabs: titles make thousands (a buffer of a few vertices each,
+// the textures and meshes of a scene).
 
 struct HeapBlockHeader {
     void* raw;
 };
+
+#define SLAB_BLOCK_MIN  256u
+#define SLAB_BLOCKS_MAX 4096u
+#define SLAB_LARGE_MAX  KiB(512) // larger blocks get ranges of their own
+
+// A range cut into blocks of one size.
+struct Slab {
+    Slab* next;
+    u8* memory;
+    u32 block_size;
+    u32 block_count;
+    u32 free_count;
+    bool gpu_32bit;
+    u64 used[SLAB_BLOCKS_MAX / 64]; // a bit per block
+};
+
+static SRWLOCK g_slab_lock = SRWLOCK_INIT;
+static Slab* g_slabs;
+
+// The size of the block for an allocation, 0 if it gets a range of its own. Blocks smaller than a page have
+// a power of two, so each is aligned to it; the others are as many pages as the range would have.
+static u32 slab_block_size(u64 size, u64 align) {
+    if (align > MEM_PAGE_SIZE || size > SLAB_LARGE_MAX)
+        return 0;
+    if (size > MEM_PAGE_SIZE / 2)
+        return (u32)ALIGN_UP(size, (u64)MEM_PAGE_SIZE);
+    u32 block = SLAB_BLOCK_MIN;
+    while (block < size || block < align)
+        block *= 2;
+    return block;
+}
+
+static u32 slab_size(u32 block_size) {
+    return block_size < MEM_PAGE_SIZE ? MiB(1) : MiB(4);
+}
+
+// Lock held exclusively.
+static Slab* new_slab(u32 block_size, bool gpu_32bit) {
+    u64 xflags = XMEMF_CPU | XMEMF_GPU | (gpu_32bit ? XMEMF_GPU_32BIT : 0);
+    void* memory =
+        xmem_virtual_alloc(nullptr, slab_size(block_size), MEM_RESERVE | MEM_COMMIT, xflags, PAGE_READWRITE);
+    if (!memory)
+        return nullptr;
+    Slab* s = (Slab*)calloc(1, sizeof(Slab));
+    if (!s)
+        FATAL("out of memory tracking graphics memory");
+    u32 count = slab_size(block_size) / block_size;
+    *s = {g_slabs, (u8*)memory, block_size, count, count, gpu_32bit};
+    return g_slabs = s;
+}
+
+static void* slab_alloc(u32 block_size, bool gpu_32bit) {
+    void* p = nullptr;
+    AcquireSRWLockExclusive(&g_slab_lock);
+    Slab* s = g_slabs;
+    while (s && (!s->free_count || s->block_size != block_size || s->gpu_32bit != gpu_32bit))
+        s = s->next;
+    if (s || (s = new_slab(block_size, gpu_32bit))) {
+        u32 word = 0;
+        unsigned long bit;
+        while (!_BitScanForward64(&bit, ~s->used[word])) // a free one is there, below the block count
+            word++;
+        s->used[word] |= 1ull << bit;
+        s->free_count--;
+        p = s->memory + (usize)(word * 64 + bit) * s->block_size;
+    }
+    ReleaseSRWLockExclusive(&g_slab_lock);
+    return p;
+}
+
+// False if `p` isn't in a slab.
+static bool slab_free(void* p) {
+    void* unused = nullptr;
+    AcquireSRWLockExclusive(&g_slab_lock);
+    Slab** link = &g_slabs;
+    while (*link && (usize)((u8*)p - (*link)->memory) >= slab_size((*link)->block_size))
+        link = &(*link)->next;
+    Slab* s = *link;
+    if (s) {
+        u32 block = (u32)((usize)((u8*)p - s->memory) / s->block_size);
+        u64 bit = 1ull << (block & 63);
+        s->free_count += (s->used[block / 64] & bit) != 0;
+        s->used[block / 64] &= ~bit;
+        if (s->free_count == s->block_count) {
+            unused = s->memory;
+            *link = s->next;
+            free(s);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_slab_lock);
+    if (unused)
+        mem_release(unused);
+    return s != nullptr;
+}
 
 static void* WINAPI XMemAllocDefault(SIZE_T size, ULONGLONG attributes) {
     u32 type = xalloc_memory_type(attributes);
@@ -283,6 +380,10 @@ static void* WINAPI XMemAllocDefault(SIZE_T size, ULONGLONG attributes) {
         return p;
     }
 
+    u32 block_size = xalloc_page_size_code(attributes) == XALLOC_PAGE_2M ? 0 : slab_block_size(size, align);
+    if (block_size)
+        return slab_alloc(block_size, xalloc_32bit_gpu(attributes));
+
     u64 xflags = XMEMF_CPU | XMEMF_GPU | (xalloc_32bit_gpu(attributes) ? XMEMF_GPU_32BIT : 0);
     u32 alloc_type = MEM_RESERVE | MEM_COMMIT;
     if (xalloc_page_size_code(attributes) == XALLOC_PAGE_2M || align > MEM_PAGE_SIZE)
@@ -299,7 +400,7 @@ static void WINAPI XMemFreeDefault(PVOID p, ULONGLONG attributes) {
         HeapFree(GetProcessHeap(), 0, ((HeapBlockHeader*)p)[-1].raw);
         return;
     }
-    if (!mem_release(p))
+    if (!slab_free(p) && !mem_release(p))
         LOG_W("xmem", "FreeDefault(%p): not a range we allocated", p);
 }
 
@@ -356,7 +457,7 @@ void __stdcall xmem_set_allocation_hooks(XMemAllocHookFn alloc, XMemFreeHookFn f
 }
 
 u64 xmem_d3d_attributes(u32 object_type, u32 memory_type, u64 size, u64 alignment, bool gpu_32bit) {
-    u32 alignment_log2 = MEM_PAGE_SHIFT;
+    u32 alignment_log2 = 0;
     while ((1ull << alignment_log2) < alignment)
         alignment_log2++;
     u32 page_size = size >= MiB(2) ? XALLOC_PAGE_2M : XALLOC_PAGE_64K;
