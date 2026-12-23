@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <intrin.h>
+#include <stddef.h>
 #include <string.h>
 
 #include "common/log.h"
@@ -21,8 +22,8 @@
 //          the instructions moved with the store
 //          jmp back
 //
-// The gate for a protected page asks first what the thread remembers of it, which takes a few general
-// registers; only where that doesn't answer are the vector registers saved for the whole of tracking.
+// The gate for a protected page looks first at what the thread remembers of it (ServeThread), which takes
+// a dozen instructions more; only where that doesn't answer is tracking called, with every register saved.
 //
 // The gate tests one bit (is the page protected by write tracking?) and returns at once if it isn't: that
 // path is the cost every execution of a patched store pays, a dozen instructions. The bit may be stale
@@ -157,10 +158,10 @@ static void e_ymm(Emit* e, u32 reg, u32 disp, bool load) {
 
 #define YMM_AREA (16u * 32u)
 
-// What a call into our own code that uses no vector register may change is saved: the volatile registers
-// (rcx and rdx are on the stack already). Leaves rbp as the frame: [rbp+8] r11, +16 r10, +24 r9, +32 r8,
-// +40 rax, +48 rdx, +56 rcx, +64 return address.
-static void e_save_general(Emit* e) {
+// A call into our own code: the volatile registers are saved around it (rcx and rdx are on the stack
+// already), and all vector registers, whose upper halves no calling convention keeps. Leaves rbp as the
+// frame: [rbp+8] r11, +16 r10, +24 r9, +32 r8, +40 rax, +48 rdx, +56 rcx, +64 return address.
+static void e_save_registers(Emit* e) {
     e_push(e, 0);
     e_push(e, 8);
     e_push(e, 9);
@@ -171,42 +172,18 @@ static void e_save_general(Emit* e) {
     EB(e, 0x48, 0x83, 0xE4, 0xE0); // and rsp, -32
     EB(e, 0x48, 0x81, 0xEC);       // sub rsp, ymm area + shadow space
     e4(e, YMM_AREA + 32);
+    for (u32 r = 0; r < 16; r++)
+        e_ymm(e, r, 32 + r * 32, false);
 }
 
 static void e_call(Emit* e, const void* function) {
     EB(e, 0x48, 0xB8); // mov rax, function
     e8(e, (u64)function);
     EB(e, 0xFF, 0xD0); // call rax
-}
-
-// Any other call: all vector registers are saved around it too, whose upper halves no calling convention
-// keeps.
-static void e_save_ymm(Emit* e) {
-    for (u32 r = 0; r < 16; r++)
-        e_ymm(e, r, 32 + r * 32, false);
-}
-
-static void e_restore_ymm(Emit* e) {
     for (u32 r = 0; r < 16; r++)
         e_ymm(e, r, 32 + r * 32, true);
-}
-
-static void e_leave_frame(Emit* e) {
     EB(e, 0x48, 0x89, 0xEC); // mov rsp, rbp
     EB(e, 0x5D);             // pop rbp
-}
-
-// A jnz forward over what is emitted between the two.
-static u32 e_jnz(Emit* e) {
-    EB(e, 0x0F, 0x85);
-    e4(e, 0);
-    return e->n;
-}
-
-static void e_jnz_here(Emit* e, u32 from) {
-    u32 distance = e->n - from;
-    if (e->ok)
-        memcpy(e->p + from - 4, &distance, 4);
 }
 
 static void e_restore_volatile(Emit* e) {
@@ -215,6 +192,57 @@ static void e_restore_volatile(Emit* e) {
     e_pop(e, 9);
     e_pop(e, 8);
     e_pop(e, 0);
+}
+
+// Forward jumps to one place, not emitted yet.
+struct Jumps {
+    u32 from[8];
+    u32 count;
+};
+
+#define CC_E  0x4u
+#define CC_NE 0x5u
+#define CC_A  0x7u
+
+static void e_jcc(Emit* e, u32 cc, Jumps* to) {
+    EB(e, 0x0F, (u8)(0x80 | cc));
+    e4(e, 0);
+    if (to->count < ARRAY_COUNT(to->from))
+        to->from[to->count++] = e->n;
+    else
+        e->ok = false;
+}
+
+static void e_here(Emit* e, const Jumps& jumps) {
+    for (u32 i = 0; e->ok && i < jumps.count; i++) {
+        u32 distance = e->n - jumps.from[i];
+        memcpy(e->p + jumps.from[i] - 4, &distance, 4);
+    }
+}
+
+// A field of the thread's ServeThread, in rdx: `op` is the instruction up to its ModRM byte's register.
+#define THREAD_FIELD(e, field, reg, ...)                                                                     \
+    do {                                                                                                     \
+        EB(e, __VA_ARGS__, (u8)(0x82 | ((reg) << 3)));                                                       \
+        e4(e, (u32)offsetof(ServeThread, field));                                                            \
+    } while (0)
+// The same of the ServeCacheEntry in rcx.
+#define ENTRY_FIELD(e, field, reg, ...)                                                                      \
+    EB(e, __VA_ARGS__, (u8)(0x41 | ((reg) << 3)), (u8)offsetof(ServeCacheEntry, field))
+#define RAX 0u
+#define RCX 1u
+
+// mov rdx, the thread's ServeThread (null if it has none), from where Windows keeps the first thread slots
+static void e_thread(Emit* e, u32 thread_slot) {
+    EB(e, 0x65, 0x48, 0x8B, 0x14, 0x25); // mov rdx, gs:[...]
+    e4(e, 0x1480u + thread_slot * 8);
+}
+
+// mov rax, [address]
+static void e_load(Emit* e, const volatile void* address) {
+    EB(e, 0x48, 0xB8);
+    e8(e, (u64)address);
+    EB(e, 0x48, 0x8B, 0x00);
 }
 
 // --- the gates ---------------------------------------------------------------------------------------
@@ -246,7 +274,7 @@ static u8* arena_take(u32 size) {
 // lost (the thunk saved them in rax, which is kept like every other register). On return `s` is where
 // the store goes and [rsp+8] says whether tracking redirected it.
 static u8* make_begin_gate(u32 s) {
-    u8 code[640];
+    u8 code[1024];
     Emit e = {code, 0, sizeof(code), true};
     EB(&e, 0x51, 0x52); // push rcx ; push rdx
     e_mov(&e, 1, s);
@@ -276,23 +304,56 @@ static u8* make_begin_gate(u32 s) {
     code[jae_at] = (u8)(native - (jae_at + 1));
     code[jz_at] = (u8)(native - (jz_at + 1));
     code[jc_at] = (u8)(slow - (jc_at + 1));
-    e_save_general(&e);
+    // What tracking_patched_store_begin does for a page the thread remembers.
+    ServeGateInfo info = tracking_serve_gate_info();
+    if (info.thread_slot < TLS_MINIMUM_AVAILABLE) {
+        Jumps full = {}, stale = {};
+        EB(&e, 0x50); // push rax. Stack: rax, rdx, rcx, return address, the size
+        e_thread(&e, info.thread_slot);
+        EB(&e, 0x48, 0x85, 0xD2); // test rdx, rdx
+        e_jcc(&e, CC_E, &full);
+        THREAD_FIELD(&e, active, 7, 0x80); // cmp byte [active], 0
+        e1(&e, 0);
+        e_jcc(&e, CC_NE, &full);
+        e_mov(&e, RAX, s);
+        EB(&e, 0x25, 0xFF, 0x0F, 0x00, 0x00); // and eax, 0xFFF
+        EB(&e, 0x03, 0x44, 0x24, 0x20);       // add eax, [rsp+32]
+        EB(&e, 0x3D, 0x00, 0x10, 0x00, 0x00); // cmp eax, 0x1000
+        e_jcc(&e, CC_A, &full);
+        // rcx: the page's entry
+        static_assert(sizeof(ServeCacheEntry) == 64 && !(SERVE_CACHE & (SERVE_CACHE - 1)) &&
+                      SERVE_CACHE <= 128);
+        e_mov(&e, RCX, s);
+        EB(&e, 0x48, 0xC1, 0xE9, 0x0C);            // shr rcx, 12
+        EB(&e, 0x83, 0xE1, (u8)(SERVE_CACHE - 1)); // and ecx, SERVE_CACHE - 1
+        EB(&e, 0xC1, 0xE1, 0x06);                  // shl ecx, 6
+        EB(&e, 0x48, 0x8D, 0x8C, 0x0A);            // lea rcx, [rdx + rcx + cache]
+        e4(&e, (u32)offsetof(ServeThread, cache));
+        e_mov(&e, RAX, s);
+        EB(&e, 0x48, 0x25, 0x00, 0xF0, 0xFF, 0xFF); // and rax, -0x1000
+        ENTRY_FIELD(&e, page, RAX, 0x48, 0x3B);     // cmp rax, [page]
+        e_jcc(&e, CC_NE, &full);
+        ENTRY_FIELD(&e, token, RAX, 0x48, 0x8B);   // mov rax, [token]
+        THREAD_FIELD(&e, flight, RAX, 0x48, 0x89); // mov [flight], rax: see wait_served_stores for its order
+        e_load(&e, info.generation);
+        ENTRY_FIELD(&e, generation, RAX, 0x48, 0x3B); // cmp rax, [generation]
+        e_jcc(&e, CC_NE, &stale);
+        THREAD_FIELD(&e, current, RCX, 0x48, 0x89); // mov [current], rcx
+        THREAD_FIELD(&e, active, 0, 0xC6);          // mov byte [active], 1
+        e1(&e, 1);
+        ENTRY_FIELD(&e, to_view, s & 7, (u8)(0x48 | (s >= 8 ? 4 : 0)), 0x03); // add S, [to_view]
+        EB(&e, 0x58, 0x5A, 0x59);                                             // pop rax ; pop rdx ; pop rcx
+        EB(&e, 0x48, 0xC7, 0x44, 0x24, 0x08, 0x01, 0x00, 0x00, 0x00, 0xC3);   // mov qword [rsp+8], 1 ; ret
+        e_here(&e, stale);
+        THREAD_FIELD(&e, flight, 0, 0x48, 0xC7); // mov qword [flight], 0
+        e4(&e, 0);
+        e_here(&e, full);
+        EB(&e, 0x58); // pop rax
+    }
+    e_save_registers(&e);
     e_mov(&e, 1, s);          // rcx: the address
     EB(&e, 0x8B, 0x55, 0x48); // mov edx, [rbp+72]: the size
-    e_call(&e, (const void*)&tracking_patched_store_begin_quick);
-    EB(&e, 0x48, 0x85, 0xC0); // test rax, rax
-    u32 done = e_jnz(&e);
-    e_save_ymm(&e);
-    // rcx: the address again, from where a volatile S was saved.
-    if (s >= 8 && s <= 11)
-        EB(&e, 0x48, 0x8B, 0x4D, (u8)(8 + (11 - s) * 8)); // mov rcx, [rbp + saved]
-    else
-        e_mov(&e, 1, s);
-    EB(&e, 0x8B, 0x55, 0x48); // mov edx, [rbp+72]
     e_call(&e, (const void*)&patched_store_begin);
-    e_restore_ymm(&e);
-    e_jnz_here(&e, done);
-    e_leave_frame(&e);
     // rax: where the store goes. Stack: r11, r10, r9, r8, rax, rdx, rcx, return address, the size slot.
     bool is_volatile = s >= 8 && s <= 11;
     u8 saved = (u8)((11 - s) * 8); // where a volatile S was saved
@@ -316,18 +377,33 @@ static u8* make_begin_gate(u32 s) {
 }
 
 static u8* make_end_gate() {
-    u8 code[640];
+    u8 code[1024];
     Emit e = {code, 0, sizeof(code), true};
     EB(&e, 0x51, 0x52); // push rcx ; push rdx
-    e_save_general(&e);
-    e_call(&e, (const void*)&tracking_patched_store_end_quick);
-    EB(&e, 0x84, 0xC0); // test al, al
-    u32 done = e_jnz(&e);
-    e_save_ymm(&e);
+    // What tracking_patched_store_end does for a page reported already (the store was redirected: the thread
+    // has its ServeThread).
+    ServeGateInfo info = tracking_serve_gate_info();
+    if (info.thread_slot < TLS_MINIMUM_AVAILABLE) {
+        Jumps full = {};
+        EB(&e, 0x50); // push rax
+        e_thread(&e, info.thread_slot);
+        THREAD_FIELD(&e, current, RCX, 0x48, 0x8B); // mov rcx, [current]
+        EB(&e, 0x48, 0x85, 0xC9);                   // test rcx, rcx
+        e_jcc(&e, CC_E, &full);
+        e_load(&e, info.epoch);
+        ENTRY_FIELD(&e, reported, RAX, 0x48, 0x3B); // cmp rax, [reported]
+        e_jcc(&e, CC_NE, &full);
+        THREAD_FIELD(&e, active, 0, 0xC6); // mov byte [active], 0
+        e1(&e, 0);
+        THREAD_FIELD(&e, served, 0, 0x48, 0xFF); // inc qword [served]
+        THREAD_FIELD(&e, flight, 0, 0x48, 0xC7); // mov qword [flight], 0
+        e4(&e, 0);
+        EB(&e, 0x58, 0x5A, 0x59, 0xC3); // pop rax ; pop rdx ; pop rcx ; ret
+        e_here(&e, full);
+        EB(&e, 0x58); // pop rax
+    }
+    e_save_registers(&e);
     e_call(&e, (const void*)&patched_store_end);
-    e_restore_ymm(&e);
-    e_jnz_here(&e, done);
-    e_leave_frame(&e);
     e_restore_volatile(&e);
     EB(&e, 0x5A, 0x59, 0xC3);
     u8* at = e.ok ? arena_take(e.n) : nullptr;

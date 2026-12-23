@@ -4420,6 +4420,87 @@ static void test_served_stores() {
     mem_remove_write_listener(on_write_served);
 }
 
+// Threads store through a watch while its client takes its reports and copies what they name, as fast as
+// both can: whatever was stored before the client's last look is in its copy.
+#define SERVED_RACE_THREADS 6u
+static struct {
+    PatchedStores code;
+    u8* page;
+    volatile long reported;
+    volatile long go; // the round the threads may run
+    volatile long done;
+    volatile bool stop;
+} g_served_race;
+
+static void on_write_served_race(u64, u64, MemWriteKind kind) {
+    if (kind == MEM_STORE_SERVED)
+        InterlockedExchange(&g_served_race.reported, 1);
+}
+
+static DWORD WINAPI served_race_thread(void* parameter) {
+    u32 index = (u32)(uptr)parameter;
+    long round = 0;
+    for (;;) {
+        while (g_served_race.go == round && !g_served_race.stop)
+            _mm_pause();
+        if (g_served_race.stop)
+            return 0;
+        round++;
+        for (u32 k = 0; k < 3 + index; k++)
+            g_served_race.code.store32(g_served_race.page + index * 256 + k * 4, (u32)round);
+        InterlockedIncrement(&g_served_race.done);
+    }
+}
+
+static void test_served_stores_race() {
+    const u32 client = 7;
+    g_served_race.code = patched_stores_make();
+    CHECK(g_served_race.code.ok);
+    if (!g_served_race.code.ok)
+        return;
+    mem_add_write_listener(on_write_served_race, client);
+    mem_serve_stores(client);
+    MemAddressLimits limits = {};
+    u8* a = (u8*)mem_reserve_placeholder(PAGE, limits, 0, PAGE_READWRITE, 0);
+    u64 frame;
+    CHECK(a && mem_physical_alloc(1, &frame));
+    if (a) {
+        CHECK(mem_map_physical(a, 1, &frame));
+        memset(a, 0, PAGE);
+        g_served_race.page = a;
+        mem_watch_writes(a, PAGE, client);
+        HANDLE threads[SERVED_RACE_THREADS];
+        for (u32 i = 0; i < SERVED_RACE_THREADS; i++)
+            threads[i] = CreateThread(nullptr, 0, served_race_thread, (void*)(uptr)i, 0, nullptr);
+        static u8 copy[4096];
+        memset(copy, 0, sizeof(copy));
+        u32 lost = 0;
+        for (long round = 1; round <= 20000; round++) {
+            g_served_race.done = 0;
+            InterlockedExchange(&g_served_race.go, round);
+            for (bool last = false; !last;) {
+                last = g_served_race.done == SERVED_RACE_THREADS;
+                if (InterlockedExchange(&g_served_race.reported, 0)) {
+                    mem_served_reports_taken();
+                    memcpy(copy, a, sizeof(copy));
+                }
+            }
+            lost += memcmp(copy, a, sizeof(copy)) != 0;
+        }
+        CHECK(lost == 0);
+        CHECK(!page_writable(a));
+        g_served_race.stop = true;
+        for (u32 i = 0; i < SERVED_RACE_THREADS; i++) {
+            CHECK(WaitForSingleObject(threads[i], 10000) == WAIT_OBJECT_0);
+            CloseHandle(threads[i]);
+        }
+        CHECK(mem_release(a));
+        mem_physical_free(1, &frame);
+    }
+    mem_serve_stores(0);
+    mem_remove_write_listener(on_write_served_race);
+}
+
 // A store whose fault is stepped over: its thread is held in the handler of the step, about to go on at the
 // instruction after the store.
 static struct {
@@ -4768,6 +4849,7 @@ int main(int argc, char** argv) {
     test_tracking_coalesce_and_index();
     test_tracking_race_fastpath();
     test_served_stores();
+    test_served_stores_race();
     test_patch_while_stepping();
     test_device_writes();
     test_shared_tiles();

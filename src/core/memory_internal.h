@@ -307,10 +307,38 @@ bool tracking_single_step(EXCEPTION_POINTERS* ep);
 // tracking_patched_store_end on the same thread.
 u8* tracking_patched_store_begin(u64 addr, u32 size);
 void tracking_patched_store_end();
-// The same for pages the thread remembers, without touching a vector register: 0 and false if the ones
-// above have to do it.
-u64 tracking_patched_store_begin_quick(u64 addr, u32 size);
-bool tracking_patched_store_end_quick();
+// What a thread that runs patched stores knows. The gates (core/store_patch.cpp) read and write it in
+// machine code: a store to a page the thread remembers is done with no call.
+struct alignas(64) ServeCacheEntry {
+    u64 page;          // title address of the 4 KiB page; 0: nothing remembered
+    u64 token;         // what `flight` is during a store to it: its canonical address | 1
+    u64 to_view;       // added to a title address of it: our own writable address of the same memory
+    LONG64 generation; // tracking's when this was found
+    LONG64 reported;   // the client's epoch the page was last reported in
+    u64 report;        // what the watch's client is told was written
+};
+#define SERVE_CACHE   64u // pages a thread remembers the answer for (power of two)
+#define SERVE_REPORTS 4u
+struct ServeThread {
+    alignas(64) volatile LONG64 flight; // the store between its begin and its end; 0: none
+    u64 served;                         // stores done
+    ServeCacheEntry*
+        current; // the remembered page the store goes to, or nullptr: reports[] name what to tell
+    bool active; // a store sent to our view is between its begin and its end
+    bool listed; // takers look at `flight`: without that no store of the thread goes to our view
+    u32 report_count;
+    struct {
+        u64 base, size;
+        u32 client;
+    } reports[SERVE_REPORTS];
+    ServeCacheEntry cache[SERVE_CACHE]; // by page number
+};
+struct ServeGateInfo {
+    u32 thread_slot; // TLS index of the ServeThread pointer
+    const volatile LONG64* generation;
+    const volatile LONG64* epoch;
+};
+ServeGateInfo tracking_serve_gate_info();
 // Mappings are about to change (range lock held exclusively): what patched stores remember is void.
 void tracking_ranges_changed();
 // Bitmaps of the pages write tracking has protected, by GiB of address space (null where none), one bit
