@@ -21,6 +21,9 @@
 //          the instructions moved with the store
 //          jmp back
 //
+// The gate for a protected page asks first what the thread remembers of it, which takes a few general
+// registers; only where that doesn't answer are the vector registers saved for the whole of tracking.
+//
 // The gate tests one bit (is the page protected by write tracking?) and returns at once if it isn't: that
 // path is the cost every execution of a patched store pays, a dozen instructions. The bit may be stale
 // either way: a store sent to its own address on a protected page faults as an unpatched one does, and a
@@ -154,10 +157,10 @@ static void e_ymm(Emit* e, u32 reg, u32 disp, bool load) {
 
 #define YMM_AREA (16u * 32u)
 
-// Everything a call into our own code may change is saved: the volatile registers (rcx and rdx are on
-// the stack already) and all vector registers, whose upper halves no calling convention keeps. Leaves
-// rbp as the frame: [rbp+8] r11, +16 r10, +24 r9, +32 r8, +40 rax, +48 rdx, +56 rcx, +64 return address.
-static void e_save_all(Emit* e) {
+// What a call into our own code that uses no vector register may change is saved: the volatile registers
+// (rcx and rdx are on the stack already). Leaves rbp as the frame: [rbp+8] r11, +16 r10, +24 r9, +32 r8,
+// +40 rax, +48 rdx, +56 rcx, +64 return address.
+static void e_save_general(Emit* e) {
     e_push(e, 0);
     e_push(e, 8);
     e_push(e, 9);
@@ -168,15 +171,42 @@ static void e_save_all(Emit* e) {
     EB(e, 0x48, 0x83, 0xE4, 0xE0); // and rsp, -32
     EB(e, 0x48, 0x81, 0xEC);       // sub rsp, ymm area + shadow space
     e4(e, YMM_AREA + 32);
+}
+
+static void e_call(Emit* e, const void* function) {
+    EB(e, 0x48, 0xB8); // mov rax, function
+    e8(e, (u64)function);
+    EB(e, 0xFF, 0xD0); // call rax
+}
+
+// Any other call: all vector registers are saved around it too, whose upper halves no calling convention
+// keeps.
+static void e_save_ymm(Emit* e) {
     for (u32 r = 0; r < 16; r++)
         e_ymm(e, r, 32 + r * 32, false);
 }
 
-static void e_restore_ymm_and_frame(Emit* e) {
+static void e_restore_ymm(Emit* e) {
     for (u32 r = 0; r < 16; r++)
         e_ymm(e, r, 32 + r * 32, true);
+}
+
+static void e_leave_frame(Emit* e) {
     EB(e, 0x48, 0x89, 0xEC); // mov rsp, rbp
     EB(e, 0x5D);             // pop rbp
+}
+
+// A jnz forward over what is emitted between the two.
+static u32 e_jnz(Emit* e) {
+    EB(e, 0x0F, 0x85);
+    e4(e, 0);
+    return e->n;
+}
+
+static void e_jnz_here(Emit* e, u32 from) {
+    u32 distance = e->n - from;
+    if (e->ok)
+        memcpy(e->p + from - 4, &distance, 4);
 }
 
 static void e_restore_volatile(Emit* e) {
@@ -190,7 +220,7 @@ static void e_restore_volatile(Emit* e) {
 // --- the gates ---------------------------------------------------------------------------------------
 
 // The title's last error stands: these run in the middle of its code, and reading a thread slot resets it.
-static u64 patched_store_begin(u32 size, u64 address) {
+static u64 patched_store_begin(u64 address, u32 size) {
     DWORD error = GetLastError();
     u64 to = (u64)tracking_patched_store_begin(address, size);
     SetLastError(error);
@@ -216,7 +246,7 @@ static u8* arena_take(u32 size) {
 // lost (the thunk saved them in rax, which is kept like every other register). On return `s` is where
 // the store goes and [rsp+8] says whether tracking redirected it.
 static u8* make_begin_gate(u32 s) {
-    u8 code[512];
+    u8 code[640];
     Emit e = {code, 0, sizeof(code), true};
     EB(&e, 0x51, 0x52); // push rcx ; push rdx
     e_mov(&e, 1, s);
@@ -246,13 +276,23 @@ static u8* make_begin_gate(u32 s) {
     code[jae_at] = (u8)(native - (jae_at + 1));
     code[jz_at] = (u8)(native - (jz_at + 1));
     code[jc_at] = (u8)(slow - (jc_at + 1));
-    e_save_all(&e);
-    e_mov(&e, 2, s);          // rdx: the address (before rcx, which a gate never is)
-    EB(&e, 0x8B, 0x4D, 0x48); // mov ecx, [rbp+72]: the size
-    EB(&e, 0x48, 0xB8);       // mov rax, patched_store_begin
-    e8(&e, (u64)&patched_store_begin);
-    EB(&e, 0xFF, 0xD0); // call rax
-    e_restore_ymm_and_frame(&e);
+    e_save_general(&e);
+    e_mov(&e, 1, s);          // rcx: the address
+    EB(&e, 0x8B, 0x55, 0x48); // mov edx, [rbp+72]: the size
+    e_call(&e, (const void*)&tracking_patched_store_begin_quick);
+    EB(&e, 0x48, 0x85, 0xC0); // test rax, rax
+    u32 done = e_jnz(&e);
+    e_save_ymm(&e);
+    // rcx: the address again, from where a volatile S was saved.
+    if (s >= 8 && s <= 11)
+        EB(&e, 0x48, 0x8B, 0x4D, (u8)(8 + (11 - s) * 8)); // mov rcx, [rbp + saved]
+    else
+        e_mov(&e, 1, s);
+    EB(&e, 0x8B, 0x55, 0x48); // mov edx, [rbp+72]
+    e_call(&e, (const void*)&patched_store_begin);
+    e_restore_ymm(&e);
+    e_jnz_here(&e, done);
+    e_leave_frame(&e);
     // rax: where the store goes. Stack: r11, r10, r9, r8, rax, rdx, rcx, return address, the size slot.
     bool is_volatile = s >= 8 && s <= 11;
     u8 saved = (u8)((11 - s) * 8); // where a volatile S was saved
@@ -276,14 +316,18 @@ static u8* make_begin_gate(u32 s) {
 }
 
 static u8* make_end_gate() {
-    u8 code[512];
+    u8 code[640];
     Emit e = {code, 0, sizeof(code), true};
     EB(&e, 0x51, 0x52); // push rcx ; push rdx
-    e_save_all(&e);
-    EB(&e, 0x48, 0xB8); // mov rax, patched_store_end
-    e8(&e, (u64)&patched_store_end);
-    EB(&e, 0xFF, 0xD0); // call rax
-    e_restore_ymm_and_frame(&e);
+    e_save_general(&e);
+    e_call(&e, (const void*)&tracking_patched_store_end_quick);
+    EB(&e, 0x84, 0xC0); // test al, al
+    u32 done = e_jnz(&e);
+    e_save_ymm(&e);
+    e_call(&e, (const void*)&patched_store_end);
+    e_restore_ymm(&e);
+    e_jnz_here(&e, done);
+    e_leave_frame(&e);
     e_restore_volatile(&e);
     EB(&e, 0x5A, 0x59, 0xC3);
     u8* at = e.ok ? arena_take(e.n) : nullptr;

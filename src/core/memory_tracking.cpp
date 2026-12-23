@@ -248,6 +248,7 @@ struct ServeThread {
 static struct {
     alignas(64) u32 client; // whose watches are passed this way; 0: nobody's
     ThreadSlot thread;
+    u32 thread_index; // the slot's, for the quick pair below
     // Stores in flight: the page's canonical address | 1.
     alignas(64) volatile LONG64 flights[SERVE_THREADS * FLIGHT_STRIDE];
     alignas(64) ServeThread* volatile threads[SERVE_THREADS];
@@ -313,6 +314,7 @@ void tracking_init() {
     }
     g_step_ip.init();
     g_serve.thread.init();
+    g_serve.thread_index = g_serve.thread.index();
     g_last_fast_race_page.init();
     g_last_fast_race_rip.init();
 }
@@ -2532,6 +2534,66 @@ void tracking_patched_store_end() {
     // A plain store: nothing this thread reads next depends on a taker having seen the flight end, and a
     // taker that still sees it only waits until the store leaves this thread's store buffer.
     g_serve.flights[t->flight] = 0;
+}
+
+// The two above for the common case, a page the thread remembers: they use no vector register and call
+// nothing, so that a patched store's gate has only a few general registers to save for them. (Hence the
+// thread's slot is read where Windows keeps it, and nothing here is shared with the functions above:
+// inlining doesn't cross the attribute.)
+#define GENERAL_REGISTERS_ONLY __declspec(noinline) __attribute__((target("general-regs-only")))
+#define TEB_TLS_SLOTS          0x1480u
+#define TEB_TLS_MORE_SLOTS     0x1780u // points to the slots past the first TLS_MINIMUM_AVAILABLE
+
+// Where the store goes, 0 if tracking_patched_store_begin has to say.
+GENERAL_REGISTERS_ONLY u64 tracking_patched_store_begin_quick(u64 addr, u32 size) {
+    u32 index = g_serve.thread_index;
+    ServeThread* t;
+    if (index < TLS_MINIMUM_AVAILABLE) {
+        t = (ServeThread*)__readgsqword(TEB_TLS_SLOTS + index * 8);
+    } else {
+        ServeThread** more = (ServeThread**)__readgsqword(TEB_TLS_MORE_SLOTS);
+        t = more ? more[index - TLS_MINIMUM_AVAILABLE] : nullptr;
+    }
+    if (!g_serve.client || (addr & (HOST_PAGE - 1)) + size > HOST_PAGE || !t || t->active || t->flight == ~0u)
+        return 0;
+    u64 page = addr & ~(u64)(HOST_PAGE - 1);
+    ServeCacheEntry* e = &t->cache[(page >> 12) % SERVE_CACHE];
+    if (!e->view || e->page != page)
+        return 0;
+    volatile LONG64* flight = &g_serve.flights[t->flight];
+    InterlockedExchange64(flight, (LONG64)(e->key | 1));
+    if (e->generation != g_serve.generation) {
+        *flight = 0;
+        return 0;
+    }
+    t->active = true;
+    t->current = e;
+    return (u64)e->view + (addr & (HOST_PAGE - 1));
+}
+
+// False if tracking_patched_store_end has to do it: there is something to report.
+GENERAL_REGISTERS_ONLY bool tracking_patched_store_end_quick() {
+    u32 index = g_serve.thread_index;
+    ServeThread* t;
+    if (index < TLS_MINIMUM_AVAILABLE) {
+        t = (ServeThread*)__readgsqword(TEB_TLS_SLOTS + index * 8);
+    } else {
+        ServeThread** more = (ServeThread**)__readgsqword(TEB_TLS_MORE_SLOTS);
+        t = more ? more[index - TLS_MINIMUM_AVAILABLE] : nullptr;
+    }
+    if (!t || !t->active)
+        return true;
+    ServeCacheEntry* e = t->current;
+    if (!e)
+        return false;
+    volatile LONG barrier = 0; // as in tracking_patched_store_end
+    InterlockedOr(&barrier, 0);
+    if (e->reported != g_serve.epoch)
+        return false;
+    t->active = false;
+    t->served++;
+    g_serve.flights[t->flight] = 0;
+    return true;
 }
 
 static bool page_protected_hint(u64 va) {

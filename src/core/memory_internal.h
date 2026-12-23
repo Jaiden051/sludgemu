@@ -307,6 +307,10 @@ bool tracking_single_step(EXCEPTION_POINTERS* ep);
 // tracking_patched_store_end on the same thread.
 u8* tracking_patched_store_begin(u64 addr, u32 size);
 void tracking_patched_store_end();
+// The same for pages the thread remembers, without touching a vector register: 0 and false if the ones
+// above have to do it.
+u64 tracking_patched_store_begin_quick(u64 addr, u32 size);
+bool tracking_patched_store_end_quick();
 // Mappings are about to change (range lock held exclusively): what patched stores remember is void.
 void tracking_ranges_changed();
 // Bitmaps of the pages write tracking has protected, by GiB of address space (null where none), one bit
