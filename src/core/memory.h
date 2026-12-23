@@ -642,6 +642,10 @@ void mem_set_gpu_protection_listener(MemMappingListener listener);
 // Changes the host protection used for future mappings in the range containing `addr`. A range given
 // CPU access this way is CPU-accessible from then on (MEM_RANGE_CPU_ACCESS).
 void mem_set_range_protect(const void* addr, u32 protect);
+
+// The placeholder range containing `addr` owns the pages mapped in it from now on (MEM_RANGE_OWNS_PAGES).
+// Nothing may be mapped there yet.
+void mem_set_range_owns_pages(const void* addr);
 bool mem_is_tracked(const void* addr);
 
 // Graphics address window reported to the title (D3D12 virtual memory configuration).

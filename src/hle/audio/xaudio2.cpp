@@ -384,6 +384,7 @@ static const HleExport k_exports[] = {
     HLE_EXPORT_ORDINAL(create_engine, "XAudio2CreateV2_9", 8),
     HLE_EXPORT_ORDINAL(create_engine, "XAudio2CreateWithVersionInfo", 9),
     HLE_EXPORT_ORDINAL(create_engine, "XAudio2CreateWithSharedContexts", 10),
+    HLE_EXPORT_AS(create_engine, "CreateXAudio2Object"), // the first Xbox One titles', by name
 };
 
 extern const HleModule g_hle_module_xaudio2 = {"xaudio2_9.dll", k_exports, ARRAY_COUNT(k_exports)};

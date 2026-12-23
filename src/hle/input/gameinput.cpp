@@ -1331,5 +1331,13 @@ static const HleExport k_gameinput_exports[] = {
 
 } // namespace
 
+GiGamepadState gameinput_gamepad_state() {
+    AcquireSRWLockExclusive(&g_gi_lock);
+    init_gameinput_locked();
+    GiGamepadState state = sample_live_gamepad_state();
+    ReleaseSRWLockExclusive(&g_gi_lock);
+    return state;
+}
+
 extern const HleModule g_hle_module_gameinput = {"GameInput.dll", k_gameinput_exports,
                                                  ARRAY_COUNT(k_gameinput_exports)};

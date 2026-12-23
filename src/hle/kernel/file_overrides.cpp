@@ -44,6 +44,13 @@ static HANDLE WINAPI hk_CreateFileW(LPCWSTR path, DWORD access, DWORD share, LPS
     return h;
 }
 
+static HANDLE WINAPI hk_CreateFileA(LPCSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa,
+                                    DWORD disposition, DWORD flags, HANDLE template_file) {
+    wchar_t wide[PATH_CAP];
+    str_to_wide(wide, PATH_CAP, path);
+    return hk_CreateFileW(wide, access, share, sa, disposition, flags, template_file);
+}
+
 static HANDLE WINAPI hk_CreateFile2(LPCWSTR path, DWORD access, DWORD share, DWORD disposition,
                                     LPCREATEFILE2_EXTENDED_PARAMETERS params) {
     wchar_t buf[PATH_CAP];
@@ -77,11 +84,32 @@ static BOOL WINAPI hk_GetFileAttributesExW(LPCWSTR path, GET_FILEEX_INFO_LEVELS 
     return ok;
 }
 
+static BOOL WINAPI hk_GetFileAttributesExA(LPCSTR path, GET_FILEEX_INFO_LEVELS level, LPVOID info) {
+    wchar_t wide[PATH_CAP];
+    str_to_wide(wide, PATH_CAP, path);
+    return hk_GetFileAttributesExW(wide, level, info);
+}
+
 static HANDLE WINAPI hk_FindFirstFileW(LPCWSTR pattern, LPWIN32_FIND_DATAW data) {
     wchar_t buf[PATH_CAP];
     const wchar_t* p = host_path(pattern, buf);
     HANDLE h = FindFirstFileW(p, data);
     log_access("FindFirstFileW", p, h != INVALID_HANDLE_VALUE);
+    return h;
+}
+
+static HANDLE WINAPI hk_FindFirstFileA(LPCSTR pattern, LPWIN32_FIND_DATAA data) {
+    wchar_t wide[PATH_CAP];
+    str_to_wide(wide, PATH_CAP, pattern);
+    WIN32_FIND_DATAW found;
+    HANDLE h = hk_FindFirstFileW(wide, &found);
+    if (h == INVALID_HANDLE_VALUE)
+        return h;
+    memcpy(data, &found, offsetof(WIN32_FIND_DATAA, cFileName)); // the same up to the names
+    WideCharToMultiByte(CP_ACP, 0, found.cFileName, -1, data->cFileName, sizeof(data->cFileName), nullptr,
+                        nullptr);
+    WideCharToMultiByte(CP_ACP, 0, found.cAlternateFileName, -1, data->cAlternateFileName,
+                        sizeof(data->cAlternateFileName), nullptr, nullptr);
     return h;
 }
 
@@ -167,6 +195,30 @@ static BOOL WINAPI hk_MoveFileExW(LPCWSTR from, LPCWSTR to, DWORD flags) {
     wchar_t from_buf[PATH_CAP];
     wchar_t to_buf[PATH_CAP];
     return MoveFileExW(host_path(from, from_buf), host_path(to, to_buf), flags);
+}
+
+static BOOL WINAPI hk_CreateDirectoryA(LPCSTR path, LPSECURITY_ATTRIBUTES sa) {
+    wchar_t wide[PATH_CAP];
+    str_to_wide(wide, PATH_CAP, path);
+    return hk_CreateDirectoryW(wide, sa);
+}
+
+static BOOL WINAPI hk_RemoveDirectoryA(LPCSTR path) {
+    wchar_t wide[PATH_CAP];
+    str_to_wide(wide, PATH_CAP, path);
+    return hk_RemoveDirectoryW(wide);
+}
+
+static BOOL WINAPI hk_DeleteFileA(LPCSTR path) {
+    wchar_t wide[PATH_CAP];
+    str_to_wide(wide, PATH_CAP, path);
+    return hk_DeleteFileW(wide);
+}
+
+static BOOL WINAPI hk_SetFileAttributesA(LPCSTR path, DWORD attributes) {
+    wchar_t wide[PATH_CAP];
+    str_to_wide(wide, PATH_CAP, path);
+    return hk_SetFileAttributesW(wide, attributes);
 }
 
 struct FileIoStatus {
@@ -332,5 +384,12 @@ const HleExport g_file_overrides[] = {
     HLE_EXPORT_AS(hk_DeleteFileW, "DeleteFileW"),
     HLE_EXPORT_AS(hk_SetFileAttributesW, "SetFileAttributesW"),
     HLE_EXPORT_AS(hk_MoveFileExW, "MoveFileExW"),
+    HLE_EXPORT_AS(hk_CreateFileA, "CreateFileA"),
+    HLE_EXPORT_AS(hk_GetFileAttributesExA, "GetFileAttributesExA"),
+    HLE_EXPORT_AS(hk_FindFirstFileA, "FindFirstFileA"),
+    HLE_EXPORT_AS(hk_CreateDirectoryA, "CreateDirectoryA"),
+    HLE_EXPORT_AS(hk_RemoveDirectoryA, "RemoveDirectoryA"),
+    HLE_EXPORT_AS(hk_DeleteFileA, "DeleteFileA"),
+    HLE_EXPORT_AS(hk_SetFileAttributesA, "SetFileAttributesA"),
 };
 const u32 g_file_override_count = ARRAY_COUNT(g_file_overrides);

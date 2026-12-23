@@ -19,6 +19,8 @@ struct HleModule {
     const char* name; // e.g. "xmem.dll"
     const HleExport* exports;
     u32 export_count;
+    // Host DLL behind a module that is mostly Win32: it has the exports the module doesn't.
+    const wchar_t* host = nullptr;
 };
 
 #define HLE_EXPORT(fn) {#fn, 0, (void*)&fn}

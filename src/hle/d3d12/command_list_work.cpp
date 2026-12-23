@@ -992,8 +992,8 @@ static void WINAPI list_atomic_copy_buffer_uint64(ConsoleCommandList* self, void
 }
 
 
-static void WINAPI list_copy_memory_to_memory_x(ConsoleCommandList* self, UINT64 dst, UINT64 src, UINT64 size,
-                                                UINT) {
+void WINAPI list_copy_memory_to_memory_x(ConsoleCommandList* self, UINT64 dst, UINT64 src, UINT64 size,
+                                         UINT) {
     ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     list_end_indirect_batch(self);
     GpuAddress d, s;
@@ -1030,9 +1030,9 @@ static void WINAPI list_copy_memory_to_memory_x(ConsoleCommandList* self, UINT64
 
 // --- clears ------------------------------------------------------------------------------------------
 
-static void WINAPI list_clear_depth_stencil_view(ConsoleCommandList* self, D3D12_CPU_DESCRIPTOR_HANDLE view,
-                                                 D3D12_CLEAR_FLAGS flags, FLOAT depth, UINT8 stencil,
-                                                 UINT count, const D3D12_RECT* rects) {
+void WINAPI list_clear_depth_stencil_view(ConsoleCommandList* self, D3D12_CPU_DESCRIPTOR_HANDLE view,
+                                          D3D12_CLEAR_FLAGS flags, FLOAT depth, UINT8 stencil, UINT count,
+                                          const D3D12_RECT* rects) {
     ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     D3D12_CLEAR_FLAGS desktop_flags = console_clear_flags((u32)flags);
     if (!desktop_flags)
@@ -1044,8 +1044,8 @@ static void WINAPI list_clear_depth_stencil_view(ConsoleCommandList* self, D3D12
     }
 }
 
-static void WINAPI list_clear_render_target_view(ConsoleCommandList* self, D3D12_CPU_DESCRIPTOR_HANDLE view,
-                                                 const FLOAT color[4], UINT count, const D3D12_RECT* rects) {
+void WINAPI list_clear_render_target_view(ConsoleCommandList* self, D3D12_CPU_DESCRIPTOR_HANDLE view,
+                                          const FLOAT color[4], UINT count, const D3D12_RECT* rects) {
     ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     D3D12_CPU_DESCRIPTOR_HANDLE d;
     if (list_cpu_descriptor(view.ptr, 1, &d)) {
@@ -1230,10 +1230,7 @@ static void write_bottom_of_pipe(ConsoleCommandList* self, u64 dst, u64 value, u
         self->segments[self->segment_count - 2].signal_only = signal_only;
 }
 
-// Flags of 64-bit value writes asking for a clock value in place of the immediate one (which titles
-// pass as 0): bottom-of-pipe writes and top-of-pipe writes have their own bits.
-#define WRITE_BOTTOM_GPU_TIMESTAMP    0x1u
-#define WRITE_BOTTOM_SYSTEM_TIMESTAMP 0x2u
+// Top-of-pipe writes have their own bits for clock values (bottom-of-pipe ones: WRITE_BOTTOM_*).
 #define WRITE_TOP_GPU_TIMESTAMP       0x4u
 #define WRITE_TOP_SYSTEM_TIMESTAMP    0x8u
 
@@ -1290,8 +1287,8 @@ static bool write_timestamp(ConsoleCommandList* self, u64 dst, bool system) {
     return true;
 }
 
-static void WINAPI list_write_32bit_bottom_of_pipe_x(ConsoleCommandList* self, UINT64 dst, UINT value, UINT,
-                                                     UINT) {
+void WINAPI list_write_32bit_bottom_of_pipe_x(ConsoleCommandList* self, UINT64 dst, UINT value, UINT,
+                                              UINT) {
     write_bottom_of_pipe(self, dst, value, 1);
 }
 
@@ -1302,8 +1299,8 @@ static void write_64bit_bottom_of_pipe(ConsoleCommandList* self, u64 dst, u64 va
     write_bottom_of_pipe(self, dst, value, 2);
 }
 
-static void WINAPI list_write_64bit_bottom_of_pipe_x(ConsoleCommandList* self, UINT64 dst, UINT64 value, UINT,
-                                                     UINT flags) {
+void WINAPI list_write_64bit_bottom_of_pipe_x(ConsoleCommandList* self, UINT64 dst, UINT64 value, UINT,
+                                              UINT flags) {
     write_64bit_bottom_of_pipe(self, dst, value, flags);
 }
 
@@ -1385,7 +1382,7 @@ static void fill(ConsoleCommandList* self, u64 dst, u64 size, const u32* pattern
         d.buffer->Release(); // lease consumed; the escaped baseline keeps the window mapped
 }
 
-static void WINAPI list_fill_32bit_x(ConsoleCommandList* self, UINT64 dst, UINT64 size, UINT value, UINT) {
+void WINAPI list_fill_32bit_x(ConsoleCommandList* self, UINT64 dst, UINT64 size, UINT value, UINT) {
     fill(self, dst, size, &value, 1);
 }
 

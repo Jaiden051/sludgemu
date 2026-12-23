@@ -21,6 +21,20 @@
 #define XMEM_TYPE_64K_PAGES     (XMEM_TYPE_2MB_PAGES | XMEM_TYPE_PHYSICAL) // MEM_64K_PAGES
 #define XMEM_PROT_GRAPHICS_MASK 0x0007F800u // all PAGE_GRAPHICS_* bits (incl. coherent / nocache)
 
+// --- GPU bits of page protections on the Xbox One's first operating system (kernelx.dll) ---
+// Memory is GPU writable unless a bit says otherwise, and the bits differ from PAGE_GRAPHICS_*.
+#define KERNELX_PROT_GPU_COHERENT  0x00010000u
+#define KERNELX_PROT_GPU_READ_ONLY 0x00020000u
+#define KERNELX_PROT_GPU_MASK      0x00070000u
+
+// The same protection in PAGE_GRAPHICS_* terms.
+static inline u32 kernelx_console_protect(u32 protect) {
+    u32 gpu = protect & KERNELX_PROT_GPU_READ_ONLY ? 0x1000u : 0x2000u; // PAGE_GRAPHICS_READONLY / READWRITE
+    if (protect & KERNELX_PROT_GPU_COHERENT)
+        gpu |= 0x20000u; // PAGE_GRAPHICS_COHERENT
+    return (protect & ~KERNELX_PROT_GPU_MASK) | gpu;
+}
+
 // --- XMemAlloc attribute word ---
 // bits  0..13 object type, 14..15 page size, 16..23 allocator id, 24..28 alignment (log2),
 // 29..32 memory type, 33 32-bit GPU address mapping.

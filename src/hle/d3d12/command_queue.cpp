@@ -974,8 +974,8 @@ static u64 submit_deferred(ConsoleCommandQueue* self, DeferredDispatch* d, Submi
 // Each console list runs its parts in order, with the fence signals and waits between them. A console
 // list can be submitted again while it still runs; desktop lists can't, so that run is held back until
 // the one before finished (the same list twice in one call is the same case).
-static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT count,
-                                               ConsoleCommandList* const* lists) {
+void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT count,
+                                        ConsoleCommandList* const* lists) {
     cpu_steer_render_thread();
     // Before anything of this call: the CPU writes and translations its work needs were made before it.
     u64 pt_epoch = gpu_page_tables_epoch();
@@ -1252,7 +1252,7 @@ static void write_fence_value(ConsoleCommandQueue* self, ConsoleFence* fence, u6
     gpu_list_pool_submitted(&self->writers, entry, submit(self, 1, lists, GPU_NO_QUEUE, 0, 0, 0, true));
 }
 
-static HRESULT WINAPI queue_signal(ConsoleCommandQueue* self, ConsoleFence* fence, UINT64 value) {
+HRESULT WINAPI queue_signal(ConsoleCommandQueue* self, ConsoleFence* fence, UINT64 value) {
     if (!fence)
         return E_INVALIDARG;
     AcquireSRWLockExclusive(&self->lock);
@@ -1334,22 +1334,6 @@ static void WINAPI queue_end_event(ConsoleCommandQueue* self) {
 
 // --- presentation ------------------------------------------------------------------------------------
 
-// One plane of a console present: the views' resources (one per view; stereo has two), the part of
-// each to show and where it goes on the display (normalized).
-struct ConsolePresentPlane {
-    FrameToken token;
-    u32 resource_count;
-    ConsoleResource** resources;
-    const D3D12_RECT* source_rects; // optional
-    const f32 (*dest_rects)[4];     // optional: left, top, right, bottom
-    DXGI_COLOR_SPACE_TYPE color_space;
-    u32 scale_filter;
-    u32 extended_count;
-    const void* extended;
-    u32 flags;
-};
-static_assert(sizeof(ConsolePresentPlane) == 72, "console present plane layout");
-
 // Present intervals are binned to floored whole milliseconds: bins 0..999 hold floor(exact ms), and
 // one overflow bin holds intervals of at least 1000 ms. Every printed value is a floor; the overflow
 // bin, and any percentile landing in it, is reported as a lower bound.
@@ -1410,8 +1394,8 @@ static void count_frame() {
     }
 }
 
-static HRESULT WINAPI queue_present_x(ConsoleCommandQueue* self, UINT plane_count,
-                                      const ConsolePresentPlane* planes, const void* parameters) {
+HRESULT WINAPI queue_present_x(ConsoleCommandQueue* self, UINT plane_count, const ConsolePresentPlane* planes,
+                               const void* parameters) {
     cpu_steer_render_thread();
     (void)parameters; // immediate flips, tearing and VRR preferences
     prof_frame_presented();

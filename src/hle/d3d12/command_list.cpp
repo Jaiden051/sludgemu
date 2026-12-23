@@ -1465,7 +1465,7 @@ static D3D12_COMMAND_LIST_TYPE WINAPI dma_list_get_type(ConsoleCommandList*) {
     return CONSOLE_COMMAND_LIST_TYPE_DMA;
 }
 
-static HRESULT WINAPI list_close(ConsoleCommandList* self) {
+HRESULT WINAPI list_close(ConsoleCommandList* self) {
     if (!self->recording)
         return E_FAIL;
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
@@ -1648,8 +1648,7 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
     return hr;
 }
 
-static HRESULT WINAPI list_reset(ConsoleCommandList* self, ConsoleCommandAllocator* allocator,
-                                 void* initial_state) {
+HRESULT WINAPI list_reset(ConsoleCommandList* self, ConsoleCommandAllocator* allocator, void* initial_state) {
     return list_reset_x(self, allocator, initial_state, 0);
 }
 

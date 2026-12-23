@@ -1,4 +1,6 @@
 #include "core/title.h"
+#include "core/vfs.h"
+#include "hle/xmem/xmem_defs.h"
 #include "runtime_test.h"
 #include "test.h"
 
@@ -38,6 +40,26 @@ static bool put(const wchar_t* path, const char* content) {
     return !fclose(f) && ok;
 }
 } // namespace
+
+// The scratch drive goes to the title's data folder, but the host's own D: keeps the package's paths.
+static void check_scratch_drive(const wchar_t* data_dir) {
+    wchar_t previous[MAX_PATH] = L"", expected[MAX_PATH], out[MAX_PATH];
+    GetEnvironmentVariableW(L"LOCALAPPDATA", previous, MAX_PATH);
+    SetEnvironmentVariableW(L"LOCALAPPDATA", data_dir);
+    wcscpy_s(g_title.dir, L"D:\\Games\\Title\\");
+    strcpy_s(g_title.title_id, "00ABCDEF");
+    swprintf_s(expected, L"%s\\sludgemu\\00ABCDEF\\scratch\\log.txt", data_dir);
+    CHECK(vfs_translate(L"d:/log.txt", out, MAX_PATH) && !_wcsicmp(out, expected));
+    const wchar_t* file = L"D:\\Games\\Title\\a.bin";
+    CHECK(vfs_translate(file, out, MAX_PATH) && !wcscmp(out, file));
+    CHECK(vfs_translate(L"G:/a.bin", out, MAX_PATH) && !wcscmp(out, file));
+    SetEnvironmentVariableW(L"LOCALAPPDATA", previous[0] ? previous : nullptr);
+    const wchar_t* levels[] = {L"\\sludgemu\\00ABCDEF\\scratch", L"\\sludgemu\\00ABCDEF", L"\\sludgemu"};
+    for (const wchar_t* level : levels) {
+        swprintf_s(out, L"%s%s", data_dir, level);
+        CHECK(RemoveDirectoryW(out));
+    }
+}
 
 void test_title() {
     using GetId = HRESULT(WINAPI*)(RuntimeSelf, u32*);
@@ -99,6 +121,11 @@ void test_title() {
     CHECK(title_resolve(second, &g_title, nullptr, 0));
     CHECK(!g_title.application_id[0] && !g_title.msa_app_id[0] && g_title.version_major == 1);
     CHECK(get_id(nullptr, &id) == HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
+    // Page protections of the Xbox One's first system layer: the GPU writes unless told otherwise.
+    CHECK(kernelx_console_protect(PAGE_READWRITE) == (PAGE_READWRITE | PAGE_GRAPHICS_READWRITE));
+    CHECK(kernelx_console_protect(PAGE_READWRITE | 0x30000) ==
+          (PAGE_READWRITE | PAGE_GRAPHICS_READONLY | PAGE_GRAPHICS_COHERENT));
+    check_scratch_drive(dir);
     g_title = previous;
     CHECK(DeleteFileW(config) && DeleteFileW(first) && DeleteFileW(second) && RemoveDirectoryW(dir));
 }

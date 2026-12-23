@@ -9,6 +9,7 @@
 #include "common/str.h"
 #include "hle/hle.h"
 #include "hle/kernel/overrides.h"
+#include "hle/winrt/winrt.h"
 #include "loader/loader.h"
 
 static const char* const k_kind_names[] = {"FAILED", "hle", "title", "host"};
@@ -249,5 +250,6 @@ const u32 g_module_override_count = ARRAY_COUNT(g_module_overrides);
 // Only overrides that forward what they don't handle belong here: the module is host code.
 const HleExport g_host_runtime_overrides[] = {
     HLE_EXPORT_AS(hk_RtlPcToFileHeader, "RtlPcToFileHeader"),
+    HLE_EXPORT_AS(hk_RoGetActivationFactory, "RoGetActivationFactory"),
 };
 const u32 g_host_runtime_override_count = ARRAY_COUNT(g_host_runtime_overrides);

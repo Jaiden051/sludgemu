@@ -2631,6 +2631,14 @@ void mem_set_range_protect(const void* addr, u32 protect) {
     ReleaseSRWLockExclusive(&g_mem.range_lock);
 }
 
+void mem_set_range_owns_pages(const void* addr) {
+    AcquireSRWLockExclusive(&g_mem.range_lock);
+    RangeSlot* s = find_range_locked(addr);
+    if (s && (s->info.flags & MEM_RANGE_PLACEHOLDER))
+        s->info.flags |= MEM_RANGE_OWNS_PAGES;
+    ReleaseSRWLockExclusive(&g_mem.range_lock);
+}
+
 // Marks host pages in [lo_va, hi_va) committed in `s->committed`. Range lock held exclusively.
 static void range_mark_committed(RangeSlot* s, u64 lo_va, u64 hi_va) {
     if (s->all_committed || (s->info.flags & MEM_RANGE_PLACEHOLDER))

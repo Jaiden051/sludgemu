@@ -71,6 +71,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/core/memory.cpp
     ${PROJECT_SOURCE_DIR}/src/core/memory_tracking.cpp
     ${PROJECT_SOURCE_DIR}/src/core/title.cpp
+    ${PROJECT_SOURCE_DIR}/src/core/vfs.cpp
     ${PROJECT_SOURCE_DIR}/src/core/store_patch.cpp
     ${PROJECT_SOURCE_DIR}/src/core/x86_length.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/console_layout.cpp
@@ -131,6 +132,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/game_save_store.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/launch.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/display_timeout.cpp
+    ${PROJECT_SOURCE_DIR}/src/loader/pe_image.cpp
     ${PROJECT_SOURCE_DIR}/src/loader/tls_donor_pool.cpp
 )
 sludge_shader(sludgemu_tests ../src/gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_cs)

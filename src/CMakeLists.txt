@@ -114,6 +114,15 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/input/pad_script.h
     hle/input/pad_script.cpp
     hle/kernel/overrides.h
+    hle/kernel/kernelx.cpp
+    hle/winrt/winrt.h
+    hle/winrt/winrt.cpp
+    hle/winrt/core_application.cpp
+    hle/winrt/user.cpp
+    hle/winrt/input.cpp
+    hle/winrt/package.cpp
+    hle/winrt/chat.cpp
+    hle/winrt/smart_glass.cpp
     hle/kernel/module_overrides.cpp
     hle/kernel/memory_overrides.cpp
     hle/kernel/cpu_overrides.cpp
@@ -279,6 +288,16 @@ set(SLUDGE_RUNTIME_SOURCES
     gpu/tile_mode_layout.h
     gpu/tile_mode_layout.cpp
     hle/xg/xg_xs.cpp
+    hle/xg/xg_xs.h
+    hle/d3d11/d3d11_context.cpp
+    hle/d3d11/d3d11_dxgi.cpp
+    hle/d3d11/d3d11_objects.cpp
+    hle/d3d11/d3d11_objects.h
+    hle/d3d11/d3d11_resource.cpp
+    hle/d3d11/d3d11_state.cpp
+    hle/d3d11/d3d11_tables.cpp
+    hle/d3d11/d3d11_tables.h
+    hle/d3d11/d3d11_x.cpp
     hle/xfrontpaneldisplay/xfrontpaneldisplay.cpp
     hle/xgameruntime/runtime_api.h
     hle/xgameruntime/xgameruntime.h

@@ -15,6 +15,7 @@
 #include "hle/d3d12/allocator_spill.h"
 #include "hle/d3d12/console_object.h"
 #include "hle/d3d12/descriptor_shadow.h"
+#include "hle/d3d12/frame_pacing.h"
 #include "hle/d3d12/queue_backlog.h"
 
 // Console D3D12 object types and their creation functions (one source file per type).
@@ -574,6 +575,33 @@ HRESULT console_create_command_list(ConsoleDevice* device, const ConsoleCommandL
                                     void** out);
 HRESULT console_create_fence(ConsoleDevice* device, UINT64 initial_value, D3D12_FENCE_FLAGS flags, REFIID iid,
                              void** out);
+
+// Entries of these objects the Direct3D 11 layer (hle/d3d11) records and submits with.
+HRESULT WINAPI allocator_reset(ConsoleCommandAllocator* self);
+HRESULT WINAPI list_close(ConsoleCommandList* self);
+HRESULT WINAPI list_reset(ConsoleCommandList* self, ConsoleCommandAllocator* allocator, void* initial_state);
+void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT count,
+                                        ConsoleCommandList* const* lists);
+HRESULT WINAPI queue_signal(ConsoleCommandQueue* self, ConsoleFence* fence, UINT64 value);
+
+struct ConsoleResource;
+// One plane of a console present: the views' resources (one per view; stereo has two), the part of
+// each to show and where it goes on the display (normalized).
+struct ConsolePresentPlane {
+    FrameToken token;
+    u32 resource_count;
+    ConsoleResource** resources;
+    const D3D12_RECT* source_rects; // optional
+    const f32 (*dest_rects)[4];     // optional: left, top, right, bottom
+    DXGI_COLOR_SPACE_TYPE color_space;
+    u32 scale_filter;
+    u32 extended_count;
+    const void* extended;
+    u32 flags;
+};
+static_assert(sizeof(ConsolePresentPlane) == 72, "console present plane layout");
+HRESULT WINAPI queue_present_x(ConsoleCommandQueue* self, UINT plane_count, const ConsolePresentPlane* planes,
+                               const void* parameters);
 
 // A resource at a title-chosen GPU address. Title memory is shared by CPU and GPU on console, so
 // the GPU address is also the CPU address of the resource's memory. Buffers are the title memory

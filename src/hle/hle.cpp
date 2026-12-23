@@ -2,6 +2,7 @@
 
 #include "common/log.h"
 #include "common/str.h"
+#include "core/title.h"
 #include "hle/kernel/overrides.h"
 #include "hle/xgameruntime/xgameruntime.h"
 
@@ -11,6 +12,7 @@ extern const HleModule g_hle_module_d3d12_xs;
 extern const HleModule g_hle_module_xg_xs;
 extern const HleModule g_hle_module_d3d12_x;
 extern const HleModule g_hle_module_xg_x;
+extern const HleModule g_hle_module_xg_x_kernelx;
 extern const HleModule g_hle_module_xfrontpaneldisplay;
 extern const HleModule g_hle_module_chad;
 extern const HleModule g_hle_module_xcrdapi;
@@ -21,6 +23,9 @@ extern const HleModule g_hle_module_ffx_loader;
 extern const HleModule g_hle_module_xgameruntime;
 extern const HleModule g_hle_module_gameinput;
 extern const HleModule g_hle_module_xaudio2;
+extern const HleModule g_hle_module_kernelx;
+extern const HleModule g_hle_module_toolhelpx;
+extern const HleModule g_hle_module_d3d11_x;
 
 struct OverrideTable {
     const HleExport* exports;
@@ -46,6 +51,8 @@ static const HleModule* const k_modules[] = {
     &g_hle_module_acphal,       &g_hle_module_xboxbvhbuilder, &g_hle_module_ffx_loader,
     &g_hle_module_xgameruntime, &g_hle_module_gameinput,      &g_hle_module_xaudio2,
     &g_hle_module_d3d12_x,      &g_hle_module_xg_x,           &g_hle_module_xfrontpaneldisplay,
+    &g_hle_module_kernelx,      &g_hle_module_toolhelpx,      &g_hle_module_d3d11_x,
+    &g_hle_module_xg_x_kernelx,
 };
 
 // Pseudo module handles: pointers into this array. Never dereferenced by the title as a PE image
@@ -70,6 +77,9 @@ void hle_init() {
 }
 
 const HleModule* hle_find_module(const char* dll_name) {
+    // Later Xbox One titles have another library of the same name.
+    if (g_title.kernelx && str_ieq(g_hle_module_xg_x_kernelx.name, dll_name))
+        return &g_hle_module_xg_x_kernelx;
     for (u32 i = 0; i < ARRAY_COUNT(k_modules); i++) {
         if (str_ieq(k_modules[i]->name, dll_name))
             return k_modules[i];

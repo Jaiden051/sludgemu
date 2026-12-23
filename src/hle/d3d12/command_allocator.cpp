@@ -627,7 +627,7 @@ void console_allocator_release_pt_pins(ConsoleCommandAllocator* allocator) {
 
 // --- entries -----------------------------------------------------------------------------------------
 
-static HRESULT WINAPI allocator_reset(ConsoleCommandAllocator* self) {
+HRESULT WINAPI allocator_reset(ConsoleCommandAllocator* self) {
     // Title contract (ID3D12CommandAllocator::Reset): reset only with no recording in progress on
     // this allocator and the GPU (and any parent bundle execution) finished with its recordings --
     // after the fence of its last submission. Nothing internal resets a title allocator: queue

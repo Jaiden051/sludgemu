@@ -13,9 +13,16 @@ void* xmem_virtual_alloc(void* base, usize size, u32 alloc_type, u64 xflags, u32
 void* xmem_alloc(usize size, u64 attributes);
 void xmem_free(void* p, u64 attributes);
 
+// The default allocator, and hooks a title sets by calling (kernelx.dll) instead of by exporting them.
+void* __stdcall xmem_alloc_default(usize size, u64 attributes);
+void __stdcall xmem_free_default(void* p, u64 attributes);
+void __stdcall xmem_set_allocation_hooks(void*(__stdcall* alloc)(usize, u64),
+                                         void(__stdcall* free)(void*, u64));
+
 // Memory types of graphics allocations (how the CPU side is cached).
-#define XMEM_TYPE_GRAPHICS_WRITECOMBINE 0x1
-#define XMEM_TYPE_GRAPHICS_CACHEABLE    0x3
+#define XMEM_TYPE_GRAPHICS_WRITECOMBINE             0x1
+#define XMEM_TYPE_GRAPHICS_CACHEABLE                0x3
+#define XMEM_TYPE_GRAPHICS_COMMAND_BUFFER_CACHEABLE 0x6
 
 // Attributes of graphics memory the console D3D12 runtime allocates for its objects (resources,
 // descriptor heaps): D3D allocator, the given alignment (at least 64 KiB), and like the console

@@ -24,7 +24,7 @@ struct ModuleRef {
 
 // Host runtime DLLs whose IATs get the interoperability shims (see k_host_runtime_dlls in
 // loader.cpp). Their count sizes the loader's record of what has already been redirected.
-inline constexpr u32 k_host_runtime_dll_count = 11;
+inline constexpr u32 k_host_runtime_dll_count = 14;
 
 // Maps the title executable and its package DLLs by hand and binds their imports.
 //

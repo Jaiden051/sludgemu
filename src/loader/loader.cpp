@@ -25,7 +25,8 @@ static const char* const k_host_runtime_dlls[] = {
     "vcruntime140.dll",         "vcruntime140_1.dll", "msvcp140.dll",
     "msvcp140_1.dll",           "msvcp140_2.dll",     "msvcp140_atomic_wait.dll",
     "msvcp140_codecvt_ids.dll", "concrt140.dll",      "vcomp140.dll",
-    "vccorlib140.dll",          "ucrtbase.dll",
+    "vccorlib140.dll",          "ucrtbase.dll",       "msvcr110.dll",
+    "msvcp110.dll",             "vccorlib110.dll",
 };
 
 static_assert(ARRAY_COUNT(k_host_runtime_dlls) == k_host_runtime_dll_count,
@@ -225,17 +226,21 @@ ModuleRef Loader::open_module(const char* dll_name) {
 void* Loader::resolve(const ModuleRef& module, const char* dll_name, const char* fn_name, u16 ordinal,
                       bool stub_missing) {
     void* fn = nullptr;
+    HMODULE host = module.host;
     switch (module.kind) {
     case MODULE_HLE:
         fn = hle_find_export(module.hle, fn_name, ordinal);
-        break;
-    case MODULE_TITLE:
-        fn = fn_name ? module.image->find_export(fn_name) : module.image->find_export_ordinal(ordinal);
-        break;
+        if (fn || !module.hle->host || !fn_name)
+            break;
+        host = GetModuleHandleW(module.hle->host);
+        [[fallthrough]];
     case MODULE_HOST:
         fn = hle_find_host_override(fn_name);
         if (!fn)
-            fn = (void*)GetProcAddress(module.host, fn_name ? fn_name : (LPCSTR)(uptr)ordinal);
+            fn = (void*)GetProcAddress(host, fn_name ? fn_name : (LPCSTR)(uptr)ordinal);
+        break;
+    case MODULE_TITLE:
+        fn = fn_name ? module.image->find_export(fn_name) : module.image->find_export_ordinal(ordinal);
         break;
     case MODULE_MISSING:
         break;

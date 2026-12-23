@@ -79,8 +79,13 @@ static MemAddressLimits limits_from_flags(u64 xflags, u32 alloc_type) {
 // Commits 64 KiB pages inside a reservation of them: each page without a frame gets a fresh one.
 static void* commit_64k_pages(void* base, usize size) {
     MemRange r;
-    if (!mem_query_range(base, &r) || !(r.flags & MEM_RANGE_OWNS_PAGES))
+    if (!mem_query_range(base, &r) || !(r.flags & MEM_RANGE_PLACEHOLDER))
         return nullptr;
+    if (!(r.flags & MEM_RANGE_OWNS_PAGES)) {
+        if (mem_any_mapped(r.base, r.size))
+            return nullptr; // the title's own pages: committing would mix them with the range's
+        mem_set_range_owns_pages(base);
+    }
     u8* lo = (u8*)ALIGN_DOWN((uptr)base, MEM_PAGE_SIZE);
     u8* hi = (u8*)ALIGN_UP((uptr)base + size, MEM_PAGE_SIZE);
     u64* pfns = (u64*)malloc(((u64)(hi - lo) >> MEM_PAGE_SHIFT) * sizeof(u64));
@@ -298,7 +303,11 @@ static void WINAPI XMemFreeDefault(PVOID p, ULONGLONG attributes) {
         LOG_W("xmem", "FreeDefault(%p): not a range we allocated", p);
 }
 
+static XMemAllocationHooks g_set_hooks;
+
 static const XMemAllocationHooks* title_hooks() {
+    if (g_set_hooks.alloc)
+        return &g_set_hooks;
     static const XMemAllocationHooks* s_hooks = nullptr;
     static bool s_looked = false;
     if (!s_looked) {
@@ -332,6 +341,18 @@ void* xmem_alloc(usize size, u64 attributes) {
 
 void xmem_free(void* p, u64 attributes) {
     XMemFree(p, attributes);
+}
+
+void* __stdcall xmem_alloc_default(usize size, u64 attributes) {
+    return XMemAllocDefault(size, attributes);
+}
+
+void __stdcall xmem_free_default(void* p, u64 attributes) {
+    XMemFreeDefault(p, attributes);
+}
+
+void __stdcall xmem_set_allocation_hooks(XMemAllocHookFn alloc, XMemFreeHookFn free) {
+    g_set_hooks = {alloc, free};
 }
 
 u64 xmem_d3d_attributes(u32 object_type, u32 memory_type, u64 size, u64 alignment, bool gpu_32bit) {

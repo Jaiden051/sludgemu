@@ -31,6 +31,9 @@ struct GiGamepadState {
     f32 right_thumbstick_y;
 };
 
+// What the player holds right now, on whichever of keyboard and pad is in use.
+GiGamepadState gameinput_gamepad_state();
+
 // Stable non-zero 32-byte APP_LOCAL_DEVICE_ID for the virtual Xbox gamepad.
 inline constexpr u8 k_virtual_gamepad_id[32] = {
     'S', 'L', 'U', 'D', 'G', 'E', 'M', 'U', '-', 'V', 'I', 'R', 'T', 'U', 'A', 'L',

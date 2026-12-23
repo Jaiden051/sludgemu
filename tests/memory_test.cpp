@@ -1099,6 +1099,18 @@ static void test_backed_release() {
     CHECK(log_error_count() == errors);
     CHECK(range_is_free(base, 8 * PAGE));
     CHECK(mem_physical_used_pages() == used);
+
+    // So does a range only reserved at first, once it is told to.
+    base = (u8*)mem_reserve_placeholder(8 * PAGE, limits, 0, PAGE_READWRITE, 0);
+    CHECK(base != nullptr);
+    if (!base)
+        return;
+    u64 pfn;
+    mem_set_range_owns_pages(base + PAGE);
+    CHECK(mem_physical_alloc(1, &pfn));
+    CHECK(mem_map_physical(base + 2 * PAGE, 1, &pfn));
+    CHECK(mem_release(base));
+    CHECK(mem_physical_used_pages() == used);
 }
 
 // Recycled frames come back zeroed and with a new lifetime generation. With every other frame taken,

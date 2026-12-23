@@ -1,0 +1,229 @@
+#pragma once
+
+#include <windows.h>
+#include <EventToken.h>
+#include <windows.foundation.h>
+#include <wrl/client.h>
+#include <wrl/event.h>
+
+#include "common/log.h"
+#include "common/types.h"
+
+// Windows Runtime classes of the first Xbox One system: the app model (CoreApplication, CoreWindow) and
+// Windows.Xbox.*. The host has no such classes, or only gives them to apps installed as packages.
+//
+// Interfaces the console changed or added are declared by their slots; the rest are the Windows SDK's.
+
+// Every event handler's shape: Invoke(sender, args).
+MIDL_INTERFACE("9de1c534-6ae1-11e0-84e1-18a905bcc53f")
+WinRtHandler : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE Invoke(IInspectable * sender, IInspectable * args) = 0;
+};
+
+typedef Microsoft::WRL::EventSource<WinRtHandler> WinRtEvent;
+
+// An event in an interface, and in the class that implements it.
+#define WINRT_EVENT_SLOTS(name)                                                                              \
+    virtual HRESULT STDMETHODCALLTYPE add_##name(WinRtHandler* handler, EventRegistrationToken* token) = 0;  \
+    virtual HRESULT STDMETHODCALLTYPE remove_##name(EventRegistrationToken token) = 0
+#define WINRT_EVENT(name)                                                                                    \
+    WinRtEvent name;                                                                                         \
+    HRESULT STDMETHODCALLTYPE add_##name(WinRtHandler* handler, EventRegistrationToken* token) override {    \
+        return name.Add(handler, token);                                                                     \
+    }                                                                                                        \
+    HRESULT STDMETHODCALLTYPE remove_##name(EventRegistrationToken token) override {                         \
+        return name.Remove(token);                                                                           \
+    }
+
+// A console object with one interface of its own. `iid`: that interface's ID, if anything asks for it.
+template <typename Interface> struct WinRtObject : Interface {
+    volatile LONG m_refs = 1;
+    const wchar_t* m_name;
+    IID m_iid;
+
+    WinRtObject(const wchar_t* name, REFIID iid = __uuidof(IInspectable)) : m_name(name), m_iid(iid) {}
+    virtual ~WinRtObject() {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (iid == m_iid || iid == __uuidof(IUnknown) || iid == __uuidof(IInspectable) ||
+            iid == __uuidof(IAgileObject)) {
+            this->AddRef();
+            *out = static_cast<Interface*>(this);
+            return S_OK;
+        }
+        *out = nullptr;
+        LOG_D("winrt", "%ls has no interface %08lx", m_name, iid.Data1);
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&m_refs); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG refs = (ULONG)InterlockedDecrement(&m_refs);
+        if (!refs)
+            delete this;
+        return refs;
+    }
+    HRESULT STDMETHODCALLTYPE GetIids(ULONG* count, IID** iids) override {
+        *count = 0;
+        *iids = nullptr;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetRuntimeClassName(HSTRING* name) override {
+        return WindowsCreateString(m_name, (UINT32)wcslen(m_name), name);
+    }
+    HRESULT STDMETHODCALLTYPE GetTrustLevel(TrustLevel* level) override {
+        *level = BaseTrust;
+        return S_OK;
+    }
+};
+
+// Event arguments with one value to read.
+template <typename T> struct WinRtValueInterface : public IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE get_Value(T* value) = 0;
+};
+template <typename T> struct WinRtValue : WinRtObject<WinRtValueInterface<T>> {
+    T m_value;
+    WinRtValue(const wchar_t* name, T value) : WinRtObject<WinRtValueInterface<T>>(name), m_value(value) {}
+    HRESULT STDMETHODCALLTYPE get_Value(T* value) override {
+        *value = m_value;
+        return S_OK;
+    }
+};
+
+#define WINRT_NOT_IMPLEMENTED() (LOG_E("winrt", "%ls: %s isn't implemented", m_name, __FUNCTION__), E_NOTIMPL)
+
+// A read-only list (IVectorView). `iid`: its interface ID, which goes by the element type.
+struct WinRtListInterface : public IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE GetAt(u32 index, IInspectable** item) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Size(u32* size) = 0;
+    virtual HRESULT STDMETHODCALLTYPE IndexOf(IInspectable* item, u32* index, boolean* found) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetMany(u32 start, u32 capacity, IInspectable** items, u32* count) = 0;
+};
+struct WinRtList : WinRtObject<WinRtListInterface> {
+    IInspectable* m_item; // nullptr: the list is empty
+    WinRtList(IInspectable* item, REFIID iid)
+        : WinRtObject(L"Windows.Foundation.Collections.IVectorView", iid), m_item(item) {
+        if (item)
+            item->AddRef();
+    }
+    ~WinRtList() override {
+        if (m_item)
+            m_item->Release();
+    }
+    HRESULT STDMETHODCALLTYPE GetAt(u32 index, IInspectable** item) override {
+        u32 count;
+        GetMany(index, 1, item, &count);
+        return count ? S_OK : E_BOUNDS;
+    }
+    HRESULT STDMETHODCALLTYPE get_Size(u32* size) override {
+        *size = m_item ? 1 : 0;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE IndexOf(IInspectable* item, u32* index, boolean* found) override {
+        *index = 0;
+        *found = item && item == m_item;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetMany(u32 start, u32 capacity, IInspectable** items, u32* count) override {
+        *count = m_item && start == 0 && capacity ? 1 : 0;
+        if (*count) {
+            m_item->AddRef();
+            items[0] = m_item;
+        }
+        return S_OK;
+    }
+};
+
+// An asynchronous operation (IAsyncOperation) that ended before it was returned: its handler runs as soon as
+// it's set.
+struct WinRtAsyncInterface : public IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE set_Completed(WinRtHandler* handler) = 0;
+    virtual HRESULT STDMETHODCALLTYPE get_Completed(WinRtHandler** handler) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetResults(IInspectable** result) = 0;
+};
+struct WinRtAsync : WinRtObject<WinRtAsyncInterface> {
+    struct Info : IAsyncInfo {
+        WinRtAsync* m_operation;
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+            return m_operation->QueryInterface(iid, out);
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override { return m_operation->AddRef(); }
+        ULONG STDMETHODCALLTYPE Release() override { return m_operation->Release(); }
+        HRESULT STDMETHODCALLTYPE GetIids(ULONG* count, IID** iids) override {
+            return m_operation->GetIids(count, iids);
+        }
+        HRESULT STDMETHODCALLTYPE GetRuntimeClassName(HSTRING* name) override {
+            return m_operation->GetRuntimeClassName(name);
+        }
+        HRESULT STDMETHODCALLTYPE GetTrustLevel(TrustLevel* level) override {
+            return m_operation->GetTrustLevel(level);
+        }
+        HRESULT STDMETHODCALLTYPE get_Id(u32* value) override {
+            *value = 1;
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE get_Status(AsyncStatus* value) override {
+            *value = AsyncStatus::Completed;
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE get_ErrorCode(HRESULT* value) override {
+            *value = S_OK;
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE Cancel() override { return S_OK; }
+        HRESULT STDMETHODCALLTYPE Close() override { return S_OK; }
+    };
+    Info m_info;
+    Microsoft::WRL::ComPtr<IInspectable> m_result;
+    Microsoft::WRL::ComPtr<WinRtHandler> m_handler;
+
+    WinRtAsync(IInspectable* result) : WinRtObject(L"Windows.Foundation.IAsyncOperation") {
+        m_info.m_operation = this;
+        m_result.Attach(result); // takes over the reference
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (iid != __uuidof(IAsyncInfo))
+            return WinRtObject::QueryInterface(iid, out);
+        AddRef();
+        *out = &m_info;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE set_Completed(WinRtHandler* handler) override {
+        m_handler = handler;
+        // The second argument is the status, not an object.
+        return handler ? handler->Invoke(this, (IInspectable*)(uintptr_t)AsyncStatus::Completed) : S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_Completed(WinRtHandler** handler) override {
+        return m_handler.CopyTo(handler);
+    }
+    HRESULT STDMETHODCALLTYPE GetResults(IInspectable** result) override { return m_result.CopyTo(result); }
+};
+
+// Creates a string from UTF-8 text.
+HRESULT winrt_string(const char* text, HSTRING* out);
+
+struct WinRtClass {
+    const wchar_t* name;
+    // Its statics; they live as long as the process. nullptr if `iid` isn't one of them.
+    IInspectable* (*statics)(REFIID iid);
+    HRESULT (*activate)(IInspectable** instance); // nullptr if the class has no default constructor
+};
+
+extern const WinRtClass g_core_classes[];
+extern const u32 g_core_class_count;
+extern const WinRtClass g_user_classes[];
+extern const u32 g_user_class_count;
+extern const WinRtClass g_input_classes[];
+extern const u32 g_input_class_count;
+extern const WinRtClass g_package_classes[];
+extern const u32 g_package_class_count;
+extern const WinRtClass g_chat_classes[];
+extern const u32 g_chat_class_count;
+extern const WinRtClass g_smart_glass_classes[];
+extern const u32 g_smart_glass_class_count;
+
+// The one user and the one controller; borrowed references.
+IInspectable* winrt_user();
+IInspectable* winrt_controller();
+
+// RoGetActivationFactory, as the title and its C++/CX runtime reach it.
+HRESULT WINAPI hk_RoGetActivationFactory(HSTRING name, REFIID iid, void** out);

@@ -8,13 +8,29 @@ static bool is_separator(wchar_t c) {
     return c == L'\\' || c == L'/';
 }
 
-static wchar_t g_temp_dir[MAX_PATH];
-static INIT_ONCE g_temp_once = INIT_ONCE_STATIC_INIT;
+// A console drive kept in the title's data folder.
+struct DataDrive {
+    const wchar_t* name;
+    INIT_ONCE once;
+    wchar_t dir[MAX_PATH];
+};
+static DataDrive g_temp = {L"temp", INIT_ONCE_STATIC_INIT, {}};
+static DataDrive g_scratch = {L"scratch", INIT_ONCE_STATIC_INIT, {}};
 
-static BOOL CALLBACK init_temp_dir(INIT_ONCE*, void*, void**) {
-    if (!title_data_dir(L"temp", g_temp_dir, MAX_PATH))
-        g_temp_dir[0] = 0;
+static BOOL CALLBACK init_data_drive(INIT_ONCE*, void* param, void**) {
+    DataDrive* drive = (DataDrive*)param;
+    if (!title_data_dir(drive->name, drive->dir, MAX_PATH))
+        drive->dir[0] = 0;
     return TRUE;
+}
+
+static const wchar_t* data_drive_root(DataDrive* drive) {
+    InitOnceExecuteOnce(&drive->once, init_data_drive, drive, nullptr);
+    return drive->dir[0] ? drive->dir : nullptr;
+}
+
+static bool starts_with(const wchar_t* path, const wchar_t* prefix, usize length) {
+    return length && _wcsnicmp(path, prefix, length) == 0;
 }
 
 // The host folder behind the console drive `path` starts with, or null where it names none.
@@ -25,8 +41,15 @@ static const wchar_t* drive_root(const wchar_t* path) {
     case L'g':
         return g_title.dir;
     case L't':
-        InitOnceExecuteOnce(&g_temp_once, init_temp_dir, nullptr, nullptr);
-        return g_temp_dir[0] ? g_temp_dir : nullptr;
+        return data_drive_root(&g_temp);
+    case L'd': {
+        const wchar_t* root = data_drive_root(&g_scratch);
+        // The host has drives of this name too: paths in the package and the title's data are the host's.
+        if (!root || starts_with(path, g_title.dir, wcslen(g_title.dir)) ||
+            starts_with(path, root, wcslen(root) - wcslen(L"scratch\\")))
+            return nullptr;
+        return root;
+    }
     }
     return nullptr;
 }

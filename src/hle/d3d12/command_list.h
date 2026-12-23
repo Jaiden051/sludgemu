@@ -93,6 +93,24 @@ void console_command_list_x_init();
 // to `list->desktop`.
 void list_restore_state(ConsoleCommandList* list);
 
+// Entries the Direct3D 11 layer (hle/d3d11) records with. Views are console descriptor handles.
+void WINAPI list_clear_depth_stencil_view(ConsoleCommandList* self, D3D12_CPU_DESCRIPTOR_HANDLE view,
+                                          D3D12_CLEAR_FLAGS flags, FLOAT depth, UINT8 stencil, UINT count,
+                                          const D3D12_RECT* rects);
+void WINAPI list_clear_render_target_view(ConsoleCommandList* self, D3D12_CPU_DESCRIPTOR_HANDLE view,
+                                          const FLOAT color[4], UINT count, const D3D12_RECT* rects);
+void WINAPI list_write_32bit_bottom_of_pipe_x(ConsoleCommandList* self, UINT64 dst, UINT value, UINT sync,
+                                              UINT flags);
+// Flags of 64-bit bottom-of-pipe writes asking for a clock value in place of the immediate one (which titles
+// pass as 0).
+#define WRITE_BOTTOM_GPU_TIMESTAMP    0x1u
+#define WRITE_BOTTOM_SYSTEM_TIMESTAMP 0x2u
+void WINAPI list_write_64bit_bottom_of_pipe_x(ConsoleCommandList* self, UINT64 dst, UINT64 value, UINT sync,
+                                              UINT flags);
+void WINAPI list_copy_memory_to_memory_x(ConsoleCommandList* self, UINT64 dst, UINT64 src, UINT64 size,
+                                         UINT flags);
+void WINAPI list_fill_32bit_x(ConsoleCommandList* self, UINT64 dst, UINT64 size, UINT value, UINT flags);
+
 extern const ConsoleEntry k_list_work_entries[];
 extern const u32 k_list_work_entry_count;
 extern const ConsoleEntry k_list_x_entries[];

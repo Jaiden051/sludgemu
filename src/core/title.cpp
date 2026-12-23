@@ -5,6 +5,7 @@
 
 #include "common/log.h"
 #include "common/str.h"
+#include "loader/pe_image.h"
 
 #include <shlwapi.h>
 #include <wrl/client.h>
@@ -255,6 +256,14 @@ bool title_resolve(const wchar_t* path, TitleInfo* out, wchar_t* error, usize er
         set_error(error, error_cap, L"Title executable not found:\n%s", out->exe_path);
         return false;
     }
+
+    // Titles from before MicrosoftGame.Config: only the Xbox One's first system layer has kernelx.dll.
+    char imports[128][64];
+    u32 import_count = 0;
+    if (FAILED(hr) && pe_file_import_names(out->exe_path, imports, ARRAY_COUNT(imports), &import_count))
+        for (u32 i = 0; i < import_count; i++)
+            out->kernelx |= str_ieq(imports[i], "kernelx.dll");
+    out->xbox_one |= out->kernelx;
 
     if (!out->display_name[0])
         str_copy_w(out->display_name, ARRAY_COUNT(out->display_name), path_file_name_w(out->exe_path));
