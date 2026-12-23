@@ -890,7 +890,8 @@ static bool collect_stripes_sorted(u64 start, u64 end, u16* stripes, u32* count,
 
 // Releases the range lock for whatever waits for it exclusively and takes it again. Runs whose range was
 // released or remapped meanwhile are dropped (emptied): the mapping change set their pages' protection
-// from the counts, as it does for any new view.
+// from the counts, as it does for any new view. A range that only moved in the sorted table (one before it
+// was added or released) is found again: nobody else would protect its pages.
 static void yield_range_lock(VaRun* runs, u32 count) {
     SmallList<u64, 64> generations;
     for (u32 k = 0; k < count; k++)
@@ -899,9 +900,16 @@ static void yield_range_lock(VaRun* runs, u32 count) {
     AcquireSRWLockShared(&g_mem.range_lock);
     for (u32 k = 0; k < count; k++) {
         VaRun& r = runs[k];
-        bool same = r.range->va_generation == generations.items[k] &&
-                    (!(r.canon_start & CANON_FRAME) || canonical(r.range, r.start, true) == r.canon_start);
-        if (!same)
+        if (!r.end) // dropped before: `range` is whatever is there now
+            continue;
+        const RangeSlot* range = r.range;
+        if (range->va_generation != generations.items[k])
+            range = find_range_locked((const void*)r.start);
+        bool same = range && range->va_generation == generations.items[k] &&
+                    (!(r.canon_start & CANON_FRAME) || canonical(range, r.start, true) == r.canon_start);
+        if (same)
+            r.range = range;
+        else
             r.end = 0;
     }
 }

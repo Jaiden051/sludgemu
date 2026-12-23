@@ -4082,6 +4082,70 @@ static DWORD WINAPI coalesce_race_thread(void* ctx) {
     return 0;
 }
 
+struct RangeChurnArg {
+    MemAddressLimits below;
+    const void* read;
+    volatile long stop;
+};
+
+// Holds the range lock shared now and then: the batch then queues behind a change waiting for the lock.
+static DWORD WINAPI range_read_thread(void* ctx) {
+    RangeChurnArg* a = (RangeChurnArg*)ctx;
+    MemRange range;
+    while (!a->stop)
+        mem_query_range(a->read, &range);
+    return 0;
+}
+
+static DWORD WINAPI range_churn_thread(void* ctx) {
+    RangeChurnArg* a = (RangeChurnArg*)ctx;
+    while (!a->stop) {
+        void* p = mem_alloc_virtual(nullptr, PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, a->below,
+                                    MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+        if (p)
+            mem_release(p);
+    }
+    return 0;
+}
+
+// Ranges added and released before a watched one move it in the range table while a long batch has let go
+// of the range lock: its pages are protected all the same.
+static void test_batch_while_ranges_move() {
+    const u32 kClient = 0x4D4F5645u;
+    const u32 host_page = 4096, count = 2048;
+    MemAddressLimits limits = {};
+    u8* buf = (u8*)mem_alloc_virtual(nullptr, (u64)count * 2 * host_page, MEM_RESERVE | MEM_COMMIT,
+                                     PAGE_READWRITE, limits, MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+    MemWatchTakeOp* ops = (MemWatchTakeOp*)calloc(count, sizeof(MemWatchTakeOp));
+    CHECK(buf && ops);
+    if (!buf || !ops)
+        return;
+    memset(buf, 0, (u64)count * 2 * host_page);
+    for (u32 i = 0; i < count; i++) // every other page: a protection call each
+        ops[i] = {buf + (u64)i * 2 * host_page, host_page, true, false};
+    RangeChurnArg arg = {};
+    arg.below.highest = (u64)buf - 1;
+    arg.read = buf;
+    HANDLE threads[] = {CreateThread(nullptr, 0, range_churn_thread, &arg, 0, nullptr),
+                        CreateThread(nullptr, 0, range_read_thread, &arg, 0, nullptr),
+                        CreateThread(nullptr, 0, range_read_thread, &arg, 0, nullptr)};
+    u32 unprotected = 0;
+    for (u32 round = 0; round < 40; round++) {
+        mem_watch_and_take_batch(ops, count, kClient, nullptr);
+        for (u32 i = 0; i < count; i++)
+            unprotected += page_writable((u8*)ops[i].base);
+        mem_end_write_watches(buf, (u64)count * 2 * host_page);
+    }
+    CHECK(unprotected == 0);
+    InterlockedExchange(&arg.stop, 1);
+    for (HANDLE thread : threads) {
+        CHECK(thread && WaitForSingleObject(thread, INFINITE) == WAIT_OBJECT_0);
+        CloseHandle(thread);
+    }
+    free(ops);
+    CHECK(mem_release(buf));
+}
+
 // Verifies cross-stripe VirtualProtect coalescing (ascending lock hierarchy), O(1) doubly-linked
 // watch index removal across hash rehashes, sharded fault-audit counts, and 64 KiB word-batch
 // count/sync fast paths including mixed taken/watched sub-pages.
@@ -4859,6 +4923,7 @@ int main(int argc, char** argv) {
     test_concurrent_write_watches();
     test_directional_in_flight_stripes();
     test_tracking_coalesce_and_index();
+    test_batch_while_ranges_move();
     test_tracking_race_fastpath();
     test_served_stores();
     test_served_stores_race();
