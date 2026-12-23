@@ -69,7 +69,8 @@ separate request. Graph consent does not grant Xbox service access.
   manage action leads to technical information and removal. Titles are
   executable or package-folder based, resolved from
   `MicrosoftGame.Config`, or from `AppxManifest.xml` for first-generation
-  Xbox One packages, which have no config. Title folders are read-only for the launcher:
+  Xbox One packages, which have no config. An unpacked package that keeps
+  the title in a subfolder is found from its outer folder. Title folders are read-only for the launcher:
   metadata is parsed in memory, artwork is copied to the app cache, and
   nothing is written into the package. Empty and search-empty states
   offer the same single **Add game** picker (executable or folder).

@@ -93,12 +93,13 @@ fn read_xml(dir: &Path, name: &str) -> Option<String> {
 
 /// The manifest of a first-generation Xbox One package: only without a
 /// MicrosoftGame.Config, which later packages carry beside their manifest,
-/// and only for that system ("era"), not for Windows apps.
+/// and only with an OSName, which Windows apps don't have. Its value isn't
+/// fixed: early packages name a system version there instead of "era".
 fn read_manifest(dir: &Path) -> Option<String> {
     if dir.join(CONFIG_NAME).exists() {
         return None;
     }
-    read_xml(dir, MANIFEST_NAME).filter(|xml| xml_text(xml, "mx:OSName") == Some("era"))
+    read_xml(dir, MANIFEST_NAME).filter(|xml| find_tag(xml, "mx:OSName").is_some())
 }
 
 /// Whether the native side can find the executable from the folder alone.
@@ -279,6 +280,18 @@ fn package_relative(name: &str) -> Result<String, String> {
     Ok(name.to_string())
 }
 
+/// The title's folder inside an unpacked package, which holds one folder per
+/// volume: the title's and the system's. None unless exactly one lists an
+/// executable.
+fn title_volume(dir: &Path) -> Option<PathBuf> {
+    let mut volumes = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| config_exe_name(p).is_some());
+    volumes.next().filter(|_| volumes.next().is_none())
+}
+
 /// Validates a user-picked path for addition. Returns the canonical,
 /// verbatim-stripped stored form plus metadata. Symlinks are resolved by
 /// canonicalization, so the stored path and every later containment check
@@ -294,12 +307,15 @@ pub fn resolve_for_add(input: &Path) -> Result<ResolvedTitle, String> {
 
     if metadata.is_dir() {
         let dir = canonical;
-        let exe_name = config_exe_name(&dir).ok_or_else(|| {
-            format!(
+        let Some(exe_name) = config_exe_name(&dir) else {
+            if let Some(volume) = title_volume(&dir) {
+                return resolve_for_add(&volume);
+            }
+            return Err(format!(
                 "No MicrosoftGame.Config or Xbox One AppxManifest.xml that lists an executable in: {}",
                 dir.display()
-            )
-        })?;
+            ));
+        };
         let exe_name = package_relative(&exe_name)?;
         let exe_path = dir.join(&exe_name);
         check_max_path(&exe_path, "Title executable")?;
@@ -452,8 +468,33 @@ mod tests {
         );
         assert!(!has_config(&dir));
         assert_eq!(shell_artwork_names(&dir), ["Splash.png"]);
+        // Early packages name a system version.
+        std::fs::write(dir.join(MANIFEST_NAME), xml.replace(">era<", ">os-nov-2012<")).unwrap();
+        assert_eq!(resolve_for_add(&dir).unwrap().meta.title_id, "ABCD1234");
         // A Windows app's manifest isn't a console package.
-        std::fs::write(dir.join(MANIFEST_NAME), xml.replace(">era<", ">windows<")).unwrap();
+        std::fs::write(
+            dir.join(MANIFEST_NAME),
+            xml.replace("<mx:OSName>era</mx:OSName>", ""),
+        )
+        .unwrap();
+        assert!(resolve_for_add(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_the_title_volume_of_an_unpacked_package() {
+        let xml = "<Game><Executable Name=\"game.exe\"/></Game>";
+        let dir = fixture("<Game/>", "unused.exe");
+        std::fs::remove_file(dir.join(CONFIG_NAME)).unwrap();
+        for volume in ["Mount", "Other"] {
+            std::fs::create_dir_all(dir.join(volume)).unwrap();
+            std::fs::write(dir.join(volume).join("game.exe"), b"MZ").unwrap();
+        }
+        std::fs::write(dir.join("Mount").join(CONFIG_NAME), xml).unwrap();
+        let resolved = resolve_for_add(&dir).unwrap();
+        assert_eq!(resolved.dir, canonical_stripped(&dir.join("Mount")).unwrap());
+        // With two titles there is no telling which one was meant.
+        std::fs::write(dir.join("Other").join(CONFIG_NAME), xml).unwrap();
         assert!(resolve_for_add(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
