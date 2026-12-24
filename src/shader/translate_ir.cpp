@@ -840,12 +840,14 @@ IrVal ti_root_handle(IrTranslator& x, u32 parameter) {
     return binding_handle(x, root_resource(x.t, parameter, x.coherent_views));
 }
 
-IrVal ti_heap_handle(IrTranslator& x, IrVal index, const DxilResource& shape, bool nonuniform) {
+IrVal ti_heap_handle(IrTranslator& x, IrVal index, const DxilResource& shape, bool nonuniform, u32 offset) {
     // A predicated block (emit_flat) reads its views on paths it isn't on too, from registers that may hold
     // anything there: those read the null view, as heap addresses past the heap do (ti_heap_slot).
     IrVal pred = ir_write_predicate(x.m);
     if (pred != IR_NONE)
         index = x.sel(pred, index, x.k(SHADER_HEAP_NULL_SLOT));
+    if (offset)
+        index = x.add(index, x.k(offset));
     IrVal handle = x.dx(DXOP_CreateHandleFromHeap, IR_VOID, index, x.kbool(false), x.kbool(nonuniform));
     DxilResource r = shape;
     r.globally_coherent = x.coherent_views && r.resource_class == DXIL_CLASS_UAV;

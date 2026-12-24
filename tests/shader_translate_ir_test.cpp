@@ -709,6 +709,20 @@ static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out,
           declares(desc, DXIL_CLASS_UAV, 100));
     CHECK(out.table_reach[1] == 1);
     CHECK(count(dump, "i32 0xF3240") >= 1); // the slot bounded to the null slot (995904)
+    // Where slots have read-only views, scalar loads read through those: the heap view is a raw read-only
+    // one.
+    const ShaderTarget read_views = {32, 32, false, false, true};
+    CHECK(translate_with(ir, k_scalar_run, sizeof(k_scalar_run), wave32, false, &desc, &out, &dump, false,
+                         read_views));
+    CHECK(count(dump, "createHandleFromHeap") == 1 && count(dump, ", 0xF4240") == 1); // 1000000 slots on
+    CHECK(count(dump, "ResourceProperties { i32 4107, i32 0 }") == 1);
+    CHECK(count(dump, "ResourceProperties { i32 11, i32 0 }") == 2);
+    // Not in programs that invalidate the scalar cache, to see what is stored while they run.
+    u32 invalidating[ARRAY_COUNT(k_scalar_run) + 2] = {0xf4800000, 0xfa000000}; // s_dcache_inv
+    memcpy(invalidating + 2, k_scalar_run, sizeof(k_scalar_run));
+    CHECK(translate_with(ir, invalidating, sizeof(invalidating), wave32, false, &desc, &out, &dump, false,
+                         read_views));
+    CHECK(count(dump, "createHandleFromHeap") == 1 && count(dump, ", 0xF4240") == 0);
     CHECK(translate_with(ir, k_scalar_split, sizeof(k_scalar_split), wave32, false, &desc, &out, &dump));
     CHECK(count(dump, "br i1") == 0 && count(dump, "rawBufferLoad") == 3 && count(dump, "select") == 0);
 

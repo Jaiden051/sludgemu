@@ -156,13 +156,27 @@ static IrVal descriptor_slot(IrTranslator& x, u32 reg) {
     return ti_heap_slot(x, address);
 }
 
-// The desktop view of the heap descriptor in `reg` (translated code holds its heap byte address; its slot
-// is bounded, see ti_heap_slot). Descriptors are in scalar registers: uniform indices.
-static IrVal heap_view(IrTranslator& x, u32 reg, const DxilResource& shape) {
+// The slot of the heap descriptor in `reg` to view: the null slot where the access isn't to happen.
+static IrVal viewed_slot(IrTranslator& x, u32 reg) {
     IrVal slot = descriptor_slot(x, reg);
     if (x.view_cond != IR_NONE)
         slot = x.sel(x.view_cond, slot, x.k(SHADER_HEAP_NULL_SLOT));
-    return ti_heap_handle(x, slot, shape, false);
+    return slot;
+}
+
+// The desktop view of the heap descriptor in `reg` (translated code holds its heap byte address; its slot
+// is bounded, see ti_heap_slot). Descriptors are in scalar registers: uniform indices.
+static IrVal heap_view(IrTranslator& x, u32 reg, const DxilResource& shape) {
+    return ti_heap_handle(x, viewed_slot(x, reg), shape, false);
+}
+
+// The view scalar loads read the heap buffer descriptor in `reg` through: its read-only one where slots have
+// them (SHADER_READ_VIEW_OFFSET), as the console's scalar cache only reads. Not in programs that read past
+// that cache or invalidate it, to see what is stored while they run.
+static IrVal scalar_load_view(IrTranslator& x, u32 reg) {
+    if (!x.t.target->read_views || x.coherent_views || x.t.scalar_invalidation)
+        return heap_view(x, reg, raw_shape(true));
+    return ti_heap_handle(x, viewed_slot(x, reg), raw_shape(false), false, SHADER_READ_VIEW_OFFSET);
 }
 
 // The shadow's kind dword of the slot of the loaded descriptor in `reg`: the desktop view's kind and bias. A
@@ -1392,7 +1406,7 @@ static bool emit_scalar_memory(IrTranslator& x, const RdnaInst& in) {
             size = x.mul(d.records, x.umax(d.stride, x.k(1)));
         }
         IrVal a = view_offset(x, base, o);
-        IrVal handle = heap_view(x, base, raw_shape(true));
+        IrVal handle = scalar_load_view(x, base);
         IrVal ret[4];
         for (u32 i = 0; i < dwords; i += 4)
             ret[i / 4] =

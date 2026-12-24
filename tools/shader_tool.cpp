@@ -69,7 +69,7 @@
 #include "shader/translate_ir.h"
 #include "shader/translate_rt.h"
 
-static ShaderTarget g_target = {32, 32, true, true};
+static ShaderTarget g_target = {32, 32, true, true, true};
 
 int dxil_all_command(int argc, char** argv, const ShaderTarget& target); // shader_tool_dxil.cpp
 int lane_diff_command(int argc, char** argv);                            // shader_tool_lanes.cpp

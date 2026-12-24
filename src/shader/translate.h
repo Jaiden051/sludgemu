@@ -372,10 +372,17 @@ struct InlineSampler {
 // address directory's view 0, gpu/address_directory.h: title slots stay below it) and a zero record in its
 // shadow, which therefore holds a record for it. Garbage descriptor addresses then read zeros.
 #define SHADER_HEAP_NULL_SLOT 995904u
+// Where the device's heaps have the room (ShaderTarget::read_views), each slot up to SHADER_HEAP_NULL_SLOT
+// has a read-only view of its buffer view's memory this many slots on, a null view where it holds no buffer
+// view. Scalar buffer loads read through it: driver compilers load a value the whole wave shares once per
+// wave through read-only views only, and through read-write ones into a register per lane.
+#define SHADER_READ_VIEW_OFFSET    1000000u
+#define SHADER_READ_VIEW_HEAP_SIZE (SHADER_READ_VIEW_OFFSET + SHADER_HEAP_NULL_SLOT + 1u)
 
 // Every buffer view is an unordered access view on desktop (constant buffer views too, as raw views; typed
 // views the device can't load through one are null views, see BufferViewPlan): translated programs read
-// buffers through read-write handles, and test the kind only for image reads.
+// buffers through read-write handles, scalar loads through the slot's read-only view where it has one
+// (SHADER_READ_VIEW_OFFSET), and test the kind only for image reads.
 enum ShadowViewKind : u32 {
     SHADOW_VIEW_NONE = 0, // nothing written (slots holding data get a null UAV and SHADOW_VIEW_UAV)
     SHADOW_VIEW_SRV = 1,
@@ -585,6 +592,8 @@ struct ShaderTarget {
     // Native 16-bit shader ops (D3D12_OPTIONS4::Native16BitShaderOpsSupported, SM 6.2+): enables
     // native half-precision ALU ops (fadd/fsub/fmul/FMad/FMin/FMax) on IR_F16 in RNE float mode.
     bool native_16bit;
+    // Resource heaps hold SHADER_READ_VIEW_HEAP_SIZE views, buffers' read-only ones among them.
+    bool read_views;
 };
 
 // Translates `code` (RDNA 2 instructions, `size` bytes) for `target`. Returns false with `out->error`

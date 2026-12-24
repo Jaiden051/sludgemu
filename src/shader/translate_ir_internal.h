@@ -546,8 +546,10 @@ IrVal ti_directory_misses(IrTranslator& x);
 // translate_ir_memory.cpp
 void ti_directory_load(IrTranslator& x, IrVal lo, IrVal hi, u32 dwords, IrVal record, IrVal* out);
 // A view in the resource heap at slot `index` with the shape `shape` (its class, kind and formats; the
-// binding fields are unused), or a sampler in the sampler heap.
-IrVal ti_heap_handle(IrTranslator& x, IrVal index, const DxilResource& shape, bool nonuniform);
+// binding fields are unused; `offset` slots on: SHADER_READ_VIEW_OFFSET for a buffer's read-only view), or a
+// sampler in the sampler heap.
+IrVal ti_heap_handle(IrTranslator& x, IrVal index, const DxilResource& shape, bool nonuniform,
+                     u32 offset = 0);
 IrVal ti_heap_sampler(IrTranslator& x, IrVal index, bool comparison, bool nonuniform);
 // Inline sampler `index` (s<index> space103); records the use.
 IrVal ti_inline_sampler(IrTranslator& x, u32 index, bool comparison);

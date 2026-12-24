@@ -257,7 +257,7 @@ static u32 g_view_stride, g_sampler_stride;
 static void new_descriptor_heap(bool translated) {
     u32 count = translated ? SHADER_HEAP_NULL_SLOT / DESCRIPTOR_BLOCK : DESCRIPTOR_HEAP_BLOCKS;
     D3D12_DESCRIPTOR_HEAP_DESC d = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                                    translated ? GPU_DIRECTORY_HEAP_SIZE : DESCRIPTOR_BLOCK * count,
+                                    translated ? gpu_directory_heap_size() : DESCRIPTOR_BLOCK * count,
                                     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
     ID3D12DescriptorHeap* heap;
     u8* shadow = nullptr;
@@ -1470,6 +1470,22 @@ static void bind_program(D3d11Context* c, ID3D12GraphicsCommandList8* l, const P
     b.views[compute] = true;
 }
 
+// Where the read-only view of a slot of a heap for translated programs goes (SHADER_READ_VIEW_OFFSET); null
+// where slots have none.
+static D3D12_CPU_DESCRIPTOR_HANDLE read_view(D3D12_CPU_DESCRIPTOR_HANDLE slot) {
+    if (!gpu_read_views())
+        return {};
+    return {slot.ptr + (usize)SHADER_READ_VIEW_OFFSET * g_view_stride};
+}
+
+// Copies `view`, which shows no buffer, to a slot of such a heap.
+static void copy_translated_view(D3D12_CPU_DESCRIPTOR_HANDLE slot, D3D12_CPU_DESCRIPTOR_HANDLE view) {
+    gpu_device()->CopyDescriptorsSimple(1, slot, view, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (D3D12_CPU_DESCRIPTOR_HANDLE read = read_view(slot); read.ptr)
+        gpu_device()->CopyDescriptorsSimple(1, read, null_view(false, D3D12_SRV_DIMENSION_BUFFER),
+                                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+}
+
 // Writes the view of a buffer for translated programs, and the first four dwords of the descriptor its shadow
 // record holds. Returns the record's last dword.
 static u32 write_translated_buffer(D3d11Context* c, const u64* h, const ProgramView& v,
@@ -1508,12 +1524,13 @@ static u32 write_translated_buffer(D3d11Context* c, const u64* h, const ProgramV
             if (raw) {
                 viewed = raw_view_range(a.offset, bytes, &first, &count) != RAW_VIEW_UNALIGNED;
                 if (viewed)
-                    write_raw_uav_descriptor(a.buffer, first, count, out);
+                    write_raw_uav_descriptor(a.buffer, first, count, out, read_view(out));
                 kind |= (u32)(a.offset & SHADER_RAW_VIEW_BIAS_MASK) << SHADER_SHADOW_BIAS_SHIFT;
             } else if (stride && a.offset % stride == 0) {
                 D3D12_UNORDERED_ACCESS_VIEW_DESC d = {format_desktop_uav(format), D3D12_UAV_DIMENSION_BUFFER};
                 d.Buffer = {a.offset / stride, (u32)(bytes / stride)};
                 gpu_device()->CreateUnorderedAccessView(a.buffer, nullptr, &d, out);
+                write_read_view(a.buffer, d, read_view(out));
                 if (format == DXGI_FORMAT_R32_UINT || format == DXGI_FORMAT_R32_SINT)
                     kind |= SHADER_SHADOW_BUFFER_R32;
             } else {
@@ -1528,10 +1545,9 @@ static u32 write_translated_buffer(D3d11Context* c, const u64* h, const ProgramV
     }
     record[2] = 0; // no elements
     if (raw)
-        write_raw_uav_descriptor(nullptr, 0, 1, out);
+        write_raw_uav_descriptor(nullptr, 0, 1, out, read_view(out));
     else
-        gpu_device()->CopyDescriptorsSimple(1, out, null_view(true, D3D12_UAV_DIMENSION_BUFFER),
-                                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        copy_translated_view(out, null_view(true, D3D12_UAV_DIMENSION_BUFFER));
     return kind;
 }
 
@@ -1545,7 +1561,7 @@ static void write_translated_tables(D3d11Context* c, const Program* p, const Des
             // The program makes a descriptor of its own from it, for less memory than a page has.
             gpu_page_tables_route((h[0] & IMAGE_ADDRESS_MASK) << 8);
             memcpy(record[0], h, sizeof(h[0]));
-            write_raw_uav_descriptor(nullptr, 0, 1, out);
+            write_raw_uav_descriptor(nullptr, 0, 1, out, read_view(out));
         } else if (!v.image) {
             record[0][SHADER_SHADOW_KIND_OFFSET / 4] = write_translated_buffer(c, h, v, out, record[0]);
         } else {
@@ -1558,8 +1574,7 @@ static void write_translated_tables(D3d11Context* c, const Program* p, const Des
                 view.desktop[0] = view.desktop[1] = null_view(v.unordered, v.dimension);
             }
             for (u32 k = 0; k < 2; k++)
-                gpu_device()->CopyDescriptorsSimple(1, {out.ptr + (usize)k * g_view_stride}, view.desktop[k],
-                                                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                copy_translated_view({out.ptr + (usize)k * g_view_stride}, view.desktop[k]);
         }
         memcpy(table.shadow + v.place * SHADER_SHADOW_RECORD_BYTES, record,
                (v.image ? 2 : 1) * SHADER_SHADOW_RECORD_BYTES);

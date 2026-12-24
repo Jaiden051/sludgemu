@@ -356,9 +356,11 @@ struct Translator {
     bool uses_lds;
     // How the program orders memory between the waves of its dispatch (find_memory_ordering): whether it
     // writes memory other waves read (stores and atomics through descriptors), invalidates L1 (gl1_inv:
-    // it wants stores of other groups, device scope), and loads past the near caches (glc/dlc).
+    // it wants stores of other groups, device scope) or the scalar cache (dcache_inv: its scalar loads
+    // want new stores), and loads past the near caches (glc/dlc).
     bool writes_memory;
     bool device_scope;
+    bool scalar_invalidation;
     bool coherent_loads;
     bool wave32; // the console wave size
     // Console lanes map exactly onto desktop lanes (compute, see translate.h): masks are tracked as
@@ -909,7 +911,8 @@ bool stores_data(const RdnaInst& in);
 // the wave reads after one may be what other waves wrote: DXIL orders that only at a fence on unordered
 // access memory, which the front ends emit for them in programs that write such memory.
 bool is_cache_invalidation(RdnaOp op);
-// Sets t.writes_memory, t.device_scope and t.coherent_loads from the reached blocks (translate_prepare).
+// Sets t.writes_memory, t.device_scope, t.scalar_invalidation and t.coherent_loads from the reached blocks
+// (translate_prepare).
 void find_memory_ordering(Translator& t);
 // Whether a fence on unordered access memory comes right before program instruction `i` (only waits
 // between): an invalidation's, or the one an s_barrier carries in stages with groups (`group_barrier`).

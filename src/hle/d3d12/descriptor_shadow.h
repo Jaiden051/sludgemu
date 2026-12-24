@@ -87,7 +87,8 @@ inline u32 native_buffer_kind(u64 q0, u64 q1) {
 // Desktop views of title buffer views. A console buffer descriptor is the same whatever kind of view the
 // title made (shader resource, constant buffer or unordered access): programs may read through any of them.
 // So every buffer view is an unordered access view of the same memory on desktop, and translated programs
-// read buffers through read-write handles without testing what a slot holds: a test would put every
+// read buffers through read-write handles (their scalar loads through a read-only view of the same memory
+// beside it, see SHADER_READ_VIEW_OFFSET) without testing what a slot holds: a test would put every
 // formatted load under a branch, which costs the driver's compiler far more than the load. A typed view
 // the title made to read, of a format the device can't load through unordered access views (`unreadable`),
 // is a null view, logged: devices that run translated programs load the common formats that way. The kind

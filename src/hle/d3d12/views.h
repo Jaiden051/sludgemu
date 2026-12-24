@@ -20,11 +20,18 @@ void view_target_touch(u64 console_handle);
 
 struct GpuAddress;
 
+// The functions below that write a buffer view at `dest` also write the read-only view of the same memory at
+// `read` (SHADER_READ_VIEW_OFFSET; none if null).
+
+// Writes the read-only view at `read` (if any) of what the buffer view `uav` of `buffer` shows.
+void write_read_view(ID3D12Resource* buffer, const D3D12_UNORDERED_ACCESS_VIEW_DESC& uav,
+                     D3D12_CPU_DESCRIPTOR_HANDLE read);
 // Writes the desktop view of a console constant buffer at a desktop CPU handle (a raw unordered access view,
 // see BufferViewPlan). When `pin_view` is true, pins the page-table range if backed by page tables; if
 // `out_is_pt` is non-null, reports whether a live page-table view was written.
 void write_constant_buffer_view(u64 address, u64 size, D3D12_CPU_DESCRIPTOR_HANDLE dest,
-                                bool pin_view = false, bool* out_is_pt = nullptr);
+                                D3D12_CPU_DESCRIPTOR_HANDLE read, bool pin_view = false,
+                                bool* out_is_pt = nullptr);
 // Computes the desktop raw-UAV (FirstElement, NumElements) for [address, address + bytes) inside a live
 // translated GpuAddress; returns false if unaligned or out of bounds. When `cbv` is true, enforces the
 // 32-bit dword count limit and logs out-of-range CBVs once.
@@ -32,22 +39,23 @@ bool raw_buffer_view_range(u64 address, u64 bytes, const GpuAddress& translated,
                            u32* element_count, bool cbv = false);
 // Writes a raw R32_TYPELESS buffer UAV descriptor for `(buffer, first_element, element_count)` at `dest`.
 void write_raw_uav_descriptor(ID3D12Resource* buffer, u64 first_element, u32 element_count,
-                              D3D12_CPU_DESCRIPTOR_HANDLE dest);
+                              D3D12_CPU_DESCRIPTOR_HANDLE dest, D3D12_CPU_DESCRIPTOR_HANDLE read);
 // Same as write_constant_buffer_view, using a live translated GpuAddress covering [address, address + size);
 // returns true if a live (non-null) view was written.
 bool write_constant_buffer_view_translated(u64 address, u64 size, const GpuAddress& translated,
-                                           D3D12_CPU_DESCRIPTOR_HANDLE dest);
+                                           D3D12_CPU_DESCRIPTOR_HANDLE dest,
+                                           D3D12_CPU_DESCRIPTOR_HANDLE read);
 // Writes a raw unordered access view of [address, address + bytes) at `dest` using a live translated
 // GpuAddress; returns true if a live (non-null) view was written.
 bool write_raw_buffer_view_translated(u64 address, u64 bytes, const GpuAddress& translated,
-                                      D3D12_CPU_DESCRIPTOR_HANDLE dest);
+                                      D3D12_CPU_DESCRIPTOR_HANDLE dest, D3D12_CPU_DESCRIPTOR_HANDLE read);
 // Translates [address, address + bytes) for `access` (preferring windows if `reads_window`) and writes a
 // raw unordered access view at `dest`; returns true if a live (non-null) view was written.
 // When `pin_view` is true, pins the page-table range if backed by page tables; if `out_is_pt` is non-null,
 // reports whether a live page-table view was written.
 bool write_raw_buffer_view(u64 address, u64 bytes, GpuAccess access, bool reads_window,
-                           D3D12_CPU_DESCRIPTOR_HANDLE dest, bool pin_view = false,
-                           bool* out_is_pt = nullptr);
+                           D3D12_CPU_DESCRIPTOR_HANDLE dest, D3D12_CPU_DESCRIPTOR_HANDLE read,
+                           bool pin_view = false, bool* out_is_pt = nullptr);
 // Builds a ViewKey for a native 16-byte buffer descriptor (q0, q1) so console_descriptor_cpu_handle can
 // materialize a CPU-only ViewRecord on demand (e.g. for ClearUnorderedAccessView*). If `*leased_out` is
 // non-null, the caller must Release() it after the ViewRecord takes its own reference. If `pt_base_out`
@@ -56,7 +64,10 @@ bool write_raw_buffer_view(u64 address, u64 bytes, GpuAccess access, bool reads_
 void native_buffer_view_key(u64 q0, u64 q1, ViewKey* key, ID3D12Resource** leased_out,
                             u64* pt_base_out = nullptr, u64* pt_bytes_out = nullptr);
 // Writes the desktop view a view key describes (see view_records.h) at a desktop CPU handle.
-void write_record_view(const ViewKey& key, D3D12_CPU_DESCRIPTOR_HANDLE dest);
+void write_record_view(const ViewKey& key, D3D12_CPU_DESCRIPTOR_HANDLE dest,
+                       D3D12_CPU_DESCRIPTOR_HANDLE read);
+// Whether the view a key describes is a buffer view, which has a read-only one.
+bool view_key_is_buffer(const ViewKey& key);
 // Writes a null view for a desktop heap of `type` at a desktop CPU handle: in resource heaps of `kind` (a
 // ShadowViewKind: unordered access views, else shader resource views) and `dimension` (that kind's view
 // dimension; one devices can't make null views of reads as a 2D texture's), in sampler heaps a default

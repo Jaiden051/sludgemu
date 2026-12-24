@@ -77,7 +77,31 @@ static void texture_view_key(const DescriptorSlot& slot, ShadowViewKind kind, u3
     memcpy(key->bits, bits, sizeof(key->bits));
 }
 
-void write_record_view(const ViewKey& key, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+bool view_key_is_buffer(const ViewKey& key) {
+    if ((key.view & ~VIEW_KEY_FLAG_MASK) != VIEW_KEY_UAV)
+        return false;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC d;
+    memcpy(&d, key.desc, sizeof(d));
+    return d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER;
+}
+
+void write_read_view(ID3D12Resource* buffer, const D3D12_UNORDERED_ACCESS_VIEW_DESC& uav,
+                     D3D12_CPU_DESCRIPTOR_HANDLE read) {
+    if (!read.ptr)
+        return;
+    D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
+    d.Format = uav.Format;
+    d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    d.Buffer.FirstElement = uav.Buffer.FirstElement;
+    d.Buffer.NumElements = uav.Buffer.NumElements;
+    d.Buffer.Flags =
+        uav.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE;
+    gpu_device()->CreateShaderResourceView(buffer, &d, read);
+}
+
+void write_record_view(const ViewKey& key, D3D12_CPU_DESCRIPTOR_HANDLE dest,
+                       D3D12_CPU_DESCRIPTOR_HANDLE read) {
     ID3D12Device13* device = gpu_device();
     ID3D12Resource* resource = (ID3D12Resource*)key.resource;
     switch (key.view & ~VIEW_KEY_FLAG_MASK) {
@@ -91,6 +115,8 @@ void write_record_view(const ViewKey& key, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
         D3D12_UNORDERED_ACCESS_VIEW_DESC d;
         memcpy(&d, key.desc, sizeof(d));
         device->CreateUnorderedAccessView(resource, nullptr, &d, dest);
+        if (d.ViewDimension == D3D12_UAV_DIMENSION_BUFFER)
+            write_read_view(resource, d, read);
         break;
     }
     case VIEW_KEY_SAMPLER: {
@@ -425,7 +451,7 @@ static ID3D12Resource* buffer_view_key(const BufferView& v, ShadowViewKind kind,
 // Callers passing a pre-validated GpuAddress raw buffer (page-table segment or GPU window, guaranteed
 // BUFFER + ALLOW_UNORDERED_ACCESS) set `skip_desc_check = true` to avoid a per-CBV ID3D12Resource::GetDesc().
 static void write_buffer_view(const BufferView& v, ShadowViewKind kind, D3D12_CPU_DESCRIPTOR_HANDLE dest,
-                              bool skip_desc_check = false) {
+                              D3D12_CPU_DESCRIPTOR_HANDLE read, bool skip_desc_check = false) {
     ID3D12Resource* lease = v.buffer_leased ? v.buffer : nullptr; // released on every exit below
     ID3D12Resource* res = v.buffer;
     DXGI_FORMAT format = res ? v.format : v.raw ? DXGI_FORMAT_R32_TYPELESS : NULL_VIEW_FORMAT;
@@ -481,6 +507,7 @@ static void write_buffer_view(const BufferView& v, ShadowViewKind kind, D3D12_CP
     d.Buffer.NumElements = count;
     d.Buffer.Flags = v.raw ? D3D12_BUFFER_UAV_FLAG_RAW : D3D12_BUFFER_UAV_FLAG_NONE;
     gpu_device()->CreateUnorderedAccessView(res, nullptr, &d, dest);
+    write_read_view(res, d, read);
     if (lease)
         lease->Release();
 }
@@ -956,7 +983,7 @@ static bool is_buffer(void* resource) {
 // translated shaders read them as such, which also spares them desktop's 256-byte alignment for constant
 // buffer views. No buffer (address 0) reads as zeros.
 void write_constant_buffer_view(u64 address, u64 size, D3D12_CPU_DESCRIPTOR_HANDLE dest,
-                                bool pin_view, bool* out_is_pt) {
+                                D3D12_CPU_DESCRIPTOR_HANDLE read, bool pin_view, bool* out_is_pt) {
     if (out_is_pt)
         *out_is_pt = false;
     BufferView v = {};
@@ -994,7 +1021,7 @@ void write_constant_buffer_view(u64 address, u64 size, D3D12_CPU_DESCRIPTOR_HAND
         gpu_page_tables_view_unpin(address, translate_bytes);
         pt_pinned = false;
     }
-    write_buffer_view(v, buffer_view_plan(SHADOW_VIEW_SRV, false, false).kind, dest, true);
+    write_buffer_view(v, buffer_view_plan(SHADOW_VIEW_SRV, false, false).kind, dest, read, true);
     if (out_is_pt)
         *out_is_pt = viewed && is_pt;
 }
@@ -1029,7 +1056,7 @@ bool raw_buffer_view_range(u64 address, u64 bytes, const GpuAddress& translated,
 }
 
 void write_raw_uav_descriptor(ID3D12Resource* buffer, u64 first_element, u32 element_count,
-                              D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+                              D3D12_CPU_DESCRIPTOR_HANDLE dest, D3D12_CPU_DESCRIPTOR_HANDLE read) {
     D3D12_UNORDERED_ACCESS_VIEW_DESC d = {};
     d.Format = DXGI_FORMAT_R32_TYPELESS;
     d.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
@@ -1037,38 +1064,41 @@ void write_raw_uav_descriptor(ID3D12Resource* buffer, u64 first_element, u32 ele
     d.Buffer.NumElements = element_count;
     d.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
     gpu_device()->CreateUnorderedAccessView(buffer, nullptr, &d, dest);
+    write_read_view(buffer, d, read);
 }
 
 bool write_constant_buffer_view_translated(u64 address, u64 size, const GpuAddress& translated,
-                                           D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+                                           D3D12_CPU_DESCRIPTOR_HANDLE dest,
+                                           D3D12_CPU_DESCRIPTOR_HANDLE read) {
     u64 first_el = 0;
     u32 num_el = 0;
     if (raw_buffer_view_range(address, size, translated, &first_el, &num_el, true)) {
-        write_raw_uav_descriptor(translated.buffer, first_el, num_el, dest);
+        write_raw_uav_descriptor(translated.buffer, first_el, num_el, dest, read);
         return true;
     }
     BufferView v = {};
     v.raw = true;
-    write_buffer_view(v, buffer_view_plan(SHADOW_VIEW_SRV, false, false).kind, dest, true);
+    write_buffer_view(v, buffer_view_plan(SHADOW_VIEW_SRV, false, false).kind, dest, read, true);
     return false;
 }
 
 bool write_raw_buffer_view_translated(u64 address, u64 bytes, const GpuAddress& translated,
-                                      D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+                                      D3D12_CPU_DESCRIPTOR_HANDLE dest, D3D12_CPU_DESCRIPTOR_HANDLE read) {
     u64 first_el = 0;
     u32 num_el = 0;
     if (raw_buffer_view_range(address, bytes, translated, &first_el, &num_el, false)) {
-        write_raw_uav_descriptor(translated.buffer, first_el, num_el, dest);
+        write_raw_uav_descriptor(translated.buffer, first_el, num_el, dest, read);
         return true;
     }
     BufferView v = {};
     v.raw = true;
-    write_buffer_view(v, SHADOW_VIEW_UAV, dest, true);
+    write_buffer_view(v, SHADOW_VIEW_UAV, dest, read, true);
     return false;
 }
 
 bool write_raw_buffer_view(u64 address, u64 bytes, GpuAccess access, bool reads_window,
-                           D3D12_CPU_DESCRIPTOR_HANDLE dest, bool pin_view, bool* out_is_pt) {
+                           D3D12_CPU_DESCRIPTOR_HANDLE dest, D3D12_CPU_DESCRIPTOR_HANDLE read, bool pin_view,
+                           bool* out_is_pt) {
     if (out_is_pt)
         *out_is_pt = false;
     BufferView v = {};
@@ -1105,7 +1135,7 @@ bool write_raw_buffer_view(u64 address, u64 bytes, GpuAccess access, bool reads_
         gpu_page_tables_view_unpin(address, translate_bytes);
         pt_pinned = false;
     }
-    write_buffer_view(v, SHADOW_VIEW_UAV, dest, true);
+    write_buffer_view(v, SHADOW_VIEW_UAV, dest, read, true);
     if (out_is_pt)
         *out_is_pt = viewed && is_pt;
     return viewed;

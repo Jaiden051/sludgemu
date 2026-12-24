@@ -3232,6 +3232,7 @@ void find_memory_ordering(Translator& t) {
             const RdnaInst& in = p.insts[i];
             t.writes_memory = t.writes_memory || stores_data(in);
             t.device_scope = t.device_scope || in.op == OP_BUFFER_GL1_INV || in.op == OP_S_GL1_INV;
+            t.scalar_invalidation = t.scalar_invalidation || in.op == OP_S_DCACHE_INV;
             t.coherent_loads = t.coherent_loads || coherent_load(in);
         }
     }

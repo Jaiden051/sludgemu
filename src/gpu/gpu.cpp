@@ -30,6 +30,7 @@ static bool g_texture_view[256];   // by DXGI format
 static bool g_relaxed_format_casting = false;
 static bool g_aniso_point_mip = false;
 static bool g_gpu_upload_heap = false;
+static bool g_read_views = false;
 
 void gpu_set_options(const GpuOptions& options) {
     g_options = options;
@@ -102,6 +103,8 @@ static bool check_features(ID3D12Device* device) {
         SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &o16, sizeof(o16))) &&
         o16.GPUUploadHeapSupported != FALSE;
     LOG_I("gpu", "GPU upload heap (ReBAR): %s", g_gpu_upload_heap ? "yes" : "no");
+    g_read_views = o19.MaxViewDescriptorHeapSize >= SHADER_READ_VIEW_HEAP_SIZE; // 0 without OPTIONS19
+    LOG_I("gpu", "read-only views of buffers in resource heaps: %s", g_read_views ? "yes" : "no");
     return true;
 }
 
@@ -129,6 +132,10 @@ bool gpu_upload_heap() {
     return g_gpu_upload_heap;
 }
 
+bool gpu_read_views() {
+    return g_read_views;
+}
+
 // The wave sizes the device runs, for shader translation: compute programs run console waves lane for
 // lane on desktop waves of 32 lanes (see shader/translate.h), so the device must be able to run those.
 static ShaderTarget shader_target(ID3D12Device* device) {
@@ -147,6 +154,7 @@ static ShaderTarget shader_target(ID3D12Device* device) {
     target.native_16bit =
         SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &o4, sizeof(o4))) &&
         o4.Native16BitShaderOpsSupported != FALSE;
+    target.read_views = g_read_views;
     if (!target.helper_lane_waves)
         LOG_W("gpu", "adapter lacks shader model 6.7: helper lanes stay out of pixel shaders' wave operations, "
                      "which console helper lanes take part in");

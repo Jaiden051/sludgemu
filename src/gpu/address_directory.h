@@ -24,7 +24,7 @@
 // reach are served from their second use on), and logs pages nothing is mapped at.
 
 // The directory's views: the last slots below the desktop limit of a shader-visible resource heap (one
-// million slots: tier 3's minimum and every tier's maximum). View 0 is a null view.
+// million slots: tier 3's minimum). View 0 is a null view.
 #define GPU_DIRECTORY_VIEWS     4096u
 #define GPU_DIRECTORY_HEAP_SIZE 1000000u
 #define GPU_DIRECTORY_VIEW_BASE (GPU_DIRECTORY_HEAP_SIZE - GPU_DIRECTORY_VIEWS)
@@ -45,7 +45,10 @@ u64 gpu_directory_misses_address();
 // The miss record's buffer (it holds the eager units' part too, see gpu/eager_units.h), null without it.
 ID3D12Resource* gpu_directory_misses_buffer();
 
-// A shader-visible resource heap of at least GPU_DIRECTORY_HEAP_SIZE slots joins (gets every view written)
+// The slots a resource heap that joins has: the directory's views end at GPU_DIRECTORY_HEAP_SIZE, and
+// buffers' read-only views come after them where the device has the room (SHADER_READ_VIEW_OFFSET).
+u32 gpu_directory_heap_size();
+// A shader-visible resource heap of gpu_directory_heap_size() slots joins (gets every view written)
 // or leaves.
 void gpu_directory_add_heap(ID3D12DescriptorHeap* heap);
 void gpu_directory_remove_heap(ID3D12DescriptorHeap* heap);

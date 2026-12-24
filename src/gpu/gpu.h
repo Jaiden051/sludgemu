@@ -52,6 +52,9 @@ bool gpu_aniso_point_mip();
 // Whether the device supports CPU-writable video memory (D3D12_HEAP_TYPE_GPU_UPLOAD / ReBAR,
 // D3D12 OPTIONS16; after gpu_device()).
 bool gpu_upload_heap();
+// Whether shader-visible resource heaps have room for the read-only views of buffers scalar loads read
+// (SHADER_READ_VIEW_OFFSET).
+bool gpu_read_views();
 
 // The device's driver: a hash of the adapter's model (vendor, device, subsystem, revision) and the user
 // mode driver's version, which changes with every driver update (after gpu_device(); 0 without one).

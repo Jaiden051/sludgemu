@@ -227,22 +227,29 @@ static void copy_view(ID3D12DescriptorHeap* heap, u32 slot) {
                                         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 }
 
-// The null view at SHADER_HEAP_NULL_SLOT of a heap the directory doesn't serve (it failed to start): view 0
-// is where translated programs send heap slots past the title's, so it must hold a view even then.
-static void write_null_slot(ID3D12DescriptorHeap* heap) {
+// A null raw view at `slot` of `heap`.
+static void write_null_view(ID3D12DescriptorHeap* heap, u32 slot) {
     u32 stride = gpu_device()->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
     d.Format = DXGI_FORMAT_R32_TYPELESS;
     d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
     d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     d.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-    u64 at = heap->GetCPUDescriptorHandleForHeapStart().ptr + (u64)SHADER_HEAP_NULL_SLOT * stride;
+    u64 at = heap->GetCPUDescriptorHandleForHeapStart().ptr + (u64)slot * stride;
     gpu_device()->CreateShaderResourceView(nullptr, &d, {at});
 }
 
+u32 gpu_directory_heap_size() {
+    return gpu_read_views() ? SHADER_READ_VIEW_HEAP_SIZE : GPU_DIRECTORY_HEAP_SIZE;
+}
+
 void gpu_directory_add_heap(ID3D12DescriptorHeap* heap) {
+    if (gpu_read_views())
+        write_null_view(heap, SHADER_READ_VIEW_OFFSET + SHADER_HEAP_NULL_SLOT);
     if (!g_dir.directory) {
-        write_null_slot(heap);
+        // View 0 is where translated programs send heap slots past the title's: it must hold a view even
+        // when the directory failed to start.
+        write_null_view(heap, SHADER_HEAP_NULL_SLOT);
         return;
     }
     AcquireSRWLockExclusive(&g_dir.lock);
