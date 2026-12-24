@@ -63,6 +63,9 @@ struct PipelineDigest {
 // candidate key, whose stored digest is read back and compared exactly. A stale index entry (its file
 // dropped or replaced) doesn't count.
 bool pipeline_store_has_digest(const PipelineDigest& digest);
+// Whether the store holds the compute pipeline of `desc`, under `key` or another. A key alone doesn't say so:
+// it names the console's pipeline, whose DXIL changes with the translator and with how it is built.
+bool pipeline_store_has_compute(const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc, u64 key);
 
 // A hash of bytes, for digests.
 u64 pipeline_digest_bytes(const void* data, usize size, u64 h);

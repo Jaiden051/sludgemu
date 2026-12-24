@@ -969,14 +969,26 @@ u64 pipeline_digest_signature(ID3D12RootSignature* signature) {
     return digest;
 }
 
-HRESULT pipeline_store_make_compute(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
-                                    u64 key, ID3D12PipelineState** out, PipelineOrigin* origin) {
+static PipelineDigest compute_digest(const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc) {
     static const char* const k_names[PIPELINE_DIGEST_PARTS] = {"compute shader", "", "", "", "", "",
                                                                "root signature"};
     PipelineDigest digest = {};
     digest.parts[0] = pipeline_digest_hash(desc.CS.pShaderBytecode, desc.CS.BytecodeLength);
     digest.parts[PIPELINE_DIGEST_SIGNATURE] = pipeline_digest_signature(desc.pRootSignature);
     digest.names = k_names;
+    return digest;
+}
+
+bool pipeline_store_has_compute(const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc, u64 key) {
+    PipelineDigest digest = compute_digest(desc);
+    u64 kept[PIPELINE_DIGEST_PARTS];
+    return (pipeline_store_read_digest(key, kept) && memcmp(kept, digest.parts, sizeof(kept)) == 0) ||
+           pipeline_store_has_digest(digest);
+}
+
+HRESULT pipeline_store_make_compute(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
+                                    u64 key, ID3D12PipelineState** out, PipelineOrigin* origin) {
+    PipelineDigest digest = compute_digest(desc);
     ComputeMake m = {device, desc};
     return pipeline_store_make(key, digest, create_compute, &m, out, origin);
 }

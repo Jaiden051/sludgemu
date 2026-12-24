@@ -1496,6 +1496,8 @@ static bool store_loads_fast() {
     return g_store_slow_streak < 3;
 }
 
+// Compiling a compute program this large can commit gigabytes inside the driver's compiler.
+#define LARGE_COMPUTE_DXIL_MIN          (128u * 1024u)
 #define ISOLATED_COMPUTE_DXIL_MIN       (640u * 1024u)
 #define ISOLATED_COMPUTE_HARD_MAX       (1024u * 1024u)
 #define ISOLATED_COMPUTE_COMMIT_LIMIT   GiB(3)
@@ -1615,6 +1617,22 @@ static bool compile_compute_isolated(ConsolePipelineState* pso, u64 key, ID3DBlo
     return true;
 }
 
+// Whether the pipeline store holds the variant `key` names, so that making it compiles nothing. Large
+// compute programs are looked up by what they are made from: one kept from other DXIL (an earlier
+// translator's, or the program built flat) is compiled again, and must be admitted and isolated for it.
+static bool pipeline_kept(const ConsolePipelineState* pso, ID3D12RootSignature* signature, u64 key) {
+    if (!pso->compute || !pso->programs[0] || pso->programs[0]->binary.dxil_size < LARGE_COMPUTE_DXIL_MIN)
+        return pipeline_store_has(key);
+    const ShaderBinary* cs = shader_program_binary_lock(pso->programs[0]);
+    D3D12_COMPUTE_PIPELINE_STATE_DESC d = {};
+    d.pRootSignature = signature;
+    if (cs)
+        d.CS = {cs->dxil, cs->dxil_size};
+    bool kept = cs && pipeline_store_has_compute(d, key);
+    shader_program_binary_unlock(pso->programs[0]);
+    return kept;
+}
+
 // Makes the desktop pipeline of an added variant with `signature`, admitted by memory
 // (gpu/pipeline_admission.h). The driver's refusals for want of memory are tried again a few times, the
 // variant still building meanwhile; a lost device is final.
@@ -1635,6 +1653,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
     CompileWant want = {v, urgent};
     u64 key = store_key(pso, v->outputs, serialized);
     u64 reserve = pipeline_compile_reserve(pso->compute, programs_dxil_bytes(pso, v));
+    bool kept = pipeline_kept(pso, signature, key);
     for (u32 attempt = 0;; attempt++) {
         // A pipeline the store keeps is made from its blob in milliseconds, without the compiler's memory:
         // it doesn't queue behind compiles for admission. Small actively-drawn graphics pipelines (e.g.
@@ -1642,10 +1661,9 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
         // compute compiles on low free RAM; if the driver still refuses with E_OUTOFMEMORY, retries go
         // through normal admission.
         bool small_urgent_graphics = attempt == 0 && urgent && is_small_urgent_graphics(pso, v);
-        bool admitted =
-            attempt > 0 || ((!pipeline_store_has(key) || !store_loads_fast() ||
-                             (pso->mesh && !graphics_pipeline_mesh_cached())) &&
-                            !small_urgent_graphics);
+        bool admitted = attempt > 0 ||
+                        ((!kept || !store_loads_fast() || (pso->mesh && !graphics_pipeline_mesh_cached())) &&
+                         !small_urgent_graphics);
         if (admitted) {
             u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
             ProfActivityGuard act("PipelineAdmission", key);
@@ -1658,9 +1676,9 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
             variant_arm_stall(v);
 
         u32 isolated_made_ms = 0;
-        if (attempt == 0 && pso->compute && key && serialized && !pipeline_store_has(key) &&
-            pso->programs[0] && pso->programs[0]->binary.dxil_size >= ISOLATED_COMPUTE_DXIL_MIN &&
-            !gpu_options().warp && shader_cache_root()[0] && shader_cache_folder()[0]) {
+        if (attempt == 0 && pso->compute && key && serialized && !kept && pso->programs[0] &&
+            pso->programs[0]->binary.dxil_size >= ISOLATED_COMPUTE_DXIL_MIN && !gpu_options().warp &&
+            shader_cache_root()[0] && shader_cache_folder()[0]) {
             WarmStatus iso_status = WARM_NO_PROGRAM;
             u32 iso_ms = 0;
             bool ran = false;
@@ -2211,7 +2229,7 @@ static void build_variant(ConsolePipelineState* pso, PipelineVariant* v, bool ur
     urgent = urgent || v->wanted; // a draw may have asked for it since it was queued to be built ahead
     bool fast = urgent && (is_small_urgent_graphics(pso, v) ||
                            (key && store_loads_fast() && (!pso->mesh || graphics_pipeline_mesh_cached()) &&
-                            pipeline_store_has(key)));
+                            pipeline_kept(pso, signature, key)));
     if (allow_defer && !fast && g_cold.started) {
         ColdCompileJob* cjob = (ColdCompileJob*)malloc(sizeof(ColdCompileJob));
         if (cjob && console_try_add_ref(pso)) {
@@ -3061,7 +3079,6 @@ static void compute_ahead_done(const ConsolePipelineState* pso) {
     }
 }
 
-#define SPECULATIVE_COMPUTE_DXIL_MAX (128u << 10)
 static volatile long g_deferred_large_compute;
 
 static void prepare_job(void* context) {
@@ -3083,7 +3100,8 @@ static void prepare_job(void* context) {
         SamplerSet sets[PIPELINE_PROGRAMS];
         u32 set_count = program_samplers(pso, pixel, sets);
         ID3DBlob* serialized = nullptr;
-        console_root_signature_desktop(pso->root_signature, sets, set_count, &serialized);
+        ID3D12RootSignature* signature =
+            console_root_signature_desktop(pso->root_signature, sets, set_count, &serialized);
         u32 worker = gpu_job_worker();
         for (u32 i = 0; i < job->count; i++) {
             u64 key = store_key(pso, job->outputs[i], serialized);
@@ -3101,8 +3119,8 @@ static void prepare_job(void* context) {
             // out-of-process warm-up (with its per-helper commit cap and clean process teardown), and
             // only compile them in-process if a dispatch actually uses them.
             if (pso->compute && pso->programs[0] &&
-                pso->programs[0]->binary.dxil_size >= SPECULATIVE_COMPUTE_DXIL_MAX &&
-                (!key || !pipeline_store_has(key))) {
+                pso->programs[0]->binary.dxil_size >= LARGE_COMPUTE_DXIL_MIN &&
+                (!key || !pipeline_kept(pso, signature, key))) {
                 if (serialized)
                     note_compute_pipeline(pso, serialized, 0);
                 long deferred = InterlockedIncrement(&g_deferred_large_compute);

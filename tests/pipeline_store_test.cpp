@@ -350,7 +350,9 @@ void test_pipeline_store() {
     pipeline_store_close();
     pipeline_store_open(driver);
     CHECK(pipeline_store_has(key_a) && pipeline_store_has(key_b));
+    CHECK(pipeline_store_has_compute(da, key_b) && !pipeline_store_has_compute(db, key_b));
     CHECK(make(g.device, db, key_b, &origin) && origin == PIPELINE_REFUSED);
+    CHECK(pipeline_store_has_compute(db, key_b));
     CHECK(make(g.device, db, key_b, &origin) && origin == PIPELINE_FROM_STORE);
 
     // A damaged file (one byte of the blob flipped): deleted unread by the driver, compiled again.
