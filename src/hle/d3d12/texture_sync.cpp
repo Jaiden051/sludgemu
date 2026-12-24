@@ -1449,8 +1449,8 @@ TextureRemoveResult texture_sync_remove(ConsoleResource* r) {
     AcquireSRWLockExclusive(&g_sync.lock);
     bool refused_cpu = drain_inboxes_locked(&ref_base, &ref_size);
     // Recycle snapshot, taken here under the lock: host_written is set under this lock by
-    // texture_sync_host_written, and reserved/placed_view/cast_views/target are fixed at creation.
-    bool recycle = r->reserved && r->placed_view && !r->host_written && !r->cast_views && !r->target;
+    // texture_sync_host_written, and reserved/cast_views/target are fixed at creation.
+    bool recycle = r->reserved && !r->host_written && !r->cast_views && !r->target;
     if (SyncEntry* e = r->sync_entry) {
         if (e->dirty) {
             dirty_list_remove(r);

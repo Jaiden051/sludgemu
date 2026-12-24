@@ -1,9 +1,9 @@
 #pragma once
 
-// Bounded, GPU-idle-gated recycle pool for retired, unmapped placed-view reserved textures.
+// Bounded, GPU-idle-gated recycle pool for retired, unmapped reserved textures.
 //
 // Desktop CreateReservedResource2 allocates only GPU virtual address space (no physical memory) but
-// costs ~200 us per call in WDDM/D3D12. Placed-view streaming creates and destroys tens of thousands
+// costs ~200 us per call in WDDM/D3D12. Texture streaming creates and destroys tens of thousands
 // of reserved textures across ~100-200 unique desktop shapes. Recycling retired unmapped reserved
 // resources once all GPU work (including tile unmapping) has completed avoids repeated
 // CreateReservedResource2 calls with zero VRAM cost.

@@ -148,7 +148,7 @@ static bool reserved_texture_supported(const D3D12_RESOURCE_DESC1& desc) {
     return tiled_formats[desc.Format] == 1;
 }
 
-// --- placed-view reserved texture recycle pool -------------------------------------------------------
+// --- reserved texture recycle pool -------------------------------------------------------------------
 
 // Lock order: g_sync.lock, then drain_lock, then lock. lock is a leaf: no COM or GPU call runs
 // under it (GetDesc, point queries, Release and gpu_retire all happen outside; drain snapshots
@@ -265,7 +265,7 @@ static ID3D12Resource* create_reserved_texture(ConsoleResource* r, const D3D12_R
                                                D3D12_BARRIER_LAYOUT layout, bool whole_fallback) {
     if (!texture_sync_tiles(r->desc) || !reserved_texture_supported(desc))
         return nullptr;
-    if (r->placed_view && layout == D3D12_BARRIER_LAYOUT_COMMON) {
+    if (layout == D3D12_BARRIER_LAYOUT_COMMON) {
         if (ID3D12Resource* reused = acquire_reserved_texture(desc)) {
             r->reserved = true;
             return reused;

@@ -52,7 +52,7 @@ enum TextureTilesRetire : u8 {
 };
 struct TextureRemoveResult {
     TextureTilesRetire tiles;
-    // Recycle snapshot taken under g_sync.lock (reserved placed view never written by GPU copies,
+    // Recycle snapshot taken under g_sync.lock (reserved texture never written by GPU copies,
     // no cast views, no target twin). For TEX_TILES_NONE it already includes the pending-unmap and
     // compaction clear checks; for TEX_TILES_QUEUED submit_tile_changes re-checks them at handoff.
     bool recycle;
