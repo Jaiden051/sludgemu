@@ -532,6 +532,10 @@ bool spill_access(const Translator& t, const RdnaInst& in, u32 index, u32* slot,
 // of a whole-wave reduction as compilers emit it; `*combine` is the VALU operation it combines lanes with.
 // translate.cpp
 bool wave64_reduction_read(const Translator& t, u32 index, RdnaOp* combine);
+// Wave32 programs without exact lanes: whether the v_readlane_b32 at instruction `index` reads a value the
+// whole wave combined by `*combine`. A desktop wave of 64 lanes runs two console waves, so any one lane holds
+// one half's; the desktop wave's reduction covers both.
+bool wave32_reduction_read(const Translator& t, u32 index, RdnaOp* combine);
 // A v_readlane_b32 of an upper lane (instruction `index`) in a whole-wave section of a wave64 program
 // without exact lanes: what it reads on a 32-wide desktop wave, the identity (`identity`, `value`) or what a
 // low lane (`lane`) holds (see translate.cpp). False where the simulation can't tell.

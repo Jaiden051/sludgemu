@@ -372,6 +372,61 @@ static const u32 k_ps8[] = {
     0xbf810000,             // s_endpgm
 };
 
+// PS10 (wave32, persp center, position x/y): whole-wave reductions as compilers emit them, read from lane 0:
+// 1 where the lanes' bits ORed together hold the pixel's own, where the least x is no greater than its x, and
+// where the greatest y is no less than its y (every pixel, whichever lanes share its console wave).
+static const u32 k_ps10[] = {
+    0x7e080f02,             // v_cvt_u32_f32_e32 v4, v2
+    0x7e0a0f03,             // v_cvt_u32_f32_e32 v5, v3
+    0x36100887,             // v_and_b32_e32 v8, 7, v4
+    0x36120a87,             // v_and_b32_e32 v9, 7, v5
+    0x4a121288,             // v_add_nc_u32_e32 v9, 8, v9
+    0x7e140281,             // v_mov_b32_e32 v10, 1
+    0x34101508,             // v_lshlrev_b32_e32 v8, v8, v10
+    0x34121509,             // v_lshlrev_b32_e32 v9, v9, v10
+    0x38101308,             // v_or_b32_e32 v8, v8, v9
+    0xbe8a3dc1,             // s_or_saveexec_b32 s10, -1
+    0xd5010006, 0x002a1080, // v_cndmask_b32_e64 v6, 0, v8, s10
+    0x380c0ce9, 0xde54c106, // v_or_b32_dpp v6, v6, v6 dpp8:[1,0,3,2,5,4,7,6]
+    0x380c0ce9, 0x93601206, // v_or_b32_dpp v6, v6, v6 dpp8:[2,2,0,0,6,6,4,4]
+    0x380c0ce9, 0x00092406, // v_or_b32_dpp v6, v6, v6 dpp8:[4,4,4,4,0,0,0,0]
+    0x380c0cfa, 0xff094006, // v_or_b32_dpp v6, v6, v6 row_mirror bound_ctrl:0
+    0xd7780007, 0x02010106, // v_permlanex16_b32 v7, v6, 0, 0
+    0x380c0d07,             // v_or_b32_e32 v6, v7, v6
+    0xd760000c, 0x02010106, // v_readlane_b32 s12, v6, 0
+    0xbefe030a,             // s_mov_b32 exec_lo, s10
+    0xbe8a3dc1,             // s_or_saveexec_b32 s10, -1
+    0xd5010006, 0x002a08c1, // v_cndmask_b32_e64 v6, -1, v4, s10
+    0x260c0ce9, 0xde54c106, // v_min_u32_dpp v6, v6, v6 dpp8:[1,0,3,2,5,4,7,6]
+    0x260c0ce9, 0x93601206, // v_min_u32_dpp v6, v6, v6 dpp8:[2,2,0,0,6,6,4,4]
+    0x260c0ce9, 0x00092406, // v_min_u32_dpp v6, v6, v6 dpp8:[4,4,4,4,0,0,0,0]
+    0x260c0cfa, 0xff094006, // v_min_u32_dpp v6, v6, v6 row_mirror bound_ctrl:0
+    0xd7780007, 0x02010106, // v_permlanex16_b32 v7, v6, 0, 0
+    0x260c0d07,             // v_min_u32_e32 v6, v7, v6
+    0xd760000d, 0x02010106, // v_readlane_b32 s13, v6, 0
+    0xbefe030a,             // s_mov_b32 exec_lo, s10
+    0xbe8a3dc1,             // s_or_saveexec_b32 s10, -1
+    0xd5010006, 0x002a0a80, // v_cndmask_b32_e64 v6, 0, v5, s10
+    0x280c0ce9, 0xde54c106, // v_max_u32_dpp v6, v6, v6 dpp8:[1,0,3,2,5,4,7,6]
+    0x280c0ce9, 0x93601206, // v_max_u32_dpp v6, v6, v6 dpp8:[2,2,0,0,6,6,4,4]
+    0x280c0ce9, 0x00092406, // v_max_u32_dpp v6, v6, v6 dpp8:[4,4,4,4,0,0,0,0]
+    0x280c0cfa, 0xff094006, // v_max_u32_dpp v6, v6, v6 row_mirror bound_ctrl:0
+    0xd7780007, 0x02010106, // v_permlanex16_b32 v7, v6, 0, 0
+    0x280c0d07,             // v_max_u32_e32 v6, v7, v6
+    0xd760000e, 0x02010106, // v_readlane_b32 s14, v6, 0
+    0xbefe030a,             // s_mov_b32 exec_lo, s10
+    0x3616100c,             // v_and_b32_e32 v11, s12, v8
+    0x7e1402f2,             // v_mov_b32_e32 v10, 1.0
+    0x7d84110b,             // v_cmp_eq_u32_e32 vcc_lo, v11, v8
+    0x02181480,             // v_cndmask_b32_e32 v12, 0, v10, vcc_lo
+    0x7d86080d,             // v_cmp_le_u32_e32 vcc_lo, s13, v4
+    0x021a1480,             // v_cndmask_b32_e32 v13, 0, v10, vcc_lo
+    0x7d8c0a0e,             // v_cmp_ge_u32_e32 vcc_lo, s14, v5
+    0x021c1480,             // v_cndmask_b32_e32 v14, 0, v10, vcc_lo
+    0xf800180f, 0x0a0e0d0c, // exp mrt0, v12, v13, v14, v10 done vm
+    0xbf810000,             // s_endpgm
+};
+
 // ES1 (8-dword items): a triangle over the target from the vertex index (v5) in register 0, and (vertex
 // index, instance index (v8), user data s16, 0) in register 1.
 static const u32 k_es1[] = {
@@ -624,9 +679,9 @@ static u32 input_layout(const ShaderInfo& vs, const TranslatedShader& t, D3D12_I
 
 // Draws a VS/PS pair in every pairing of the paths and compares each with the HLSL pair's result. The
 // floats must agree to 1e-6 relative (both translations compute the same operations; DXC may reassociate
-// fast-math expressions).
+// fast-math expressions). With `every_drawn`, every value of the HLSL pair must be that or the clear value.
 static void draw_pairs(Paths& p, const char* what, const ShaderInfo& vs_info, const Built& vs,
-                       const Built& ps, DrawSetup setup) {
+                       const Built& ps, DrawSetup setup, const f32* every_drawn = nullptr) {
     D3D12_INPUT_ELEMENT_DESC elements[SHADER_MAX_VERTEX_ELEMENTS];
     setup.element_count = input_layout(vs_info, vs.hlsl_out, elements);
     setup.elements = elements;
@@ -677,6 +732,13 @@ static void draw_pairs(Paths& p, const char* what, const ShaderInfo& vs_info, co
     u32 drawn = 0;
     for (u32 i = 0; i < setup.targets * DRAW_TARGET_SIZE * DRAW_TARGET_SIZE * 4; i++)
         drawn += reference[i] != DRAW_CLEAR;
+    u32 unexpected = 0;
+    for (u32 i = 0; every_drawn && i < setup.targets * DRAW_TARGET_SIZE * DRAW_TARGET_SIZE * 4; i++)
+        unexpected += reference[i] != DRAW_CLEAR && reference[i] != *every_drawn;
+    if (unexpected) {
+        printf("FAIL shader graphics: %s: %u values aren't %g\n", what, unexpected, *every_drawn);
+        g_failures++;
+    }
     for (u32 i = 0; setup.depth && i < DRAW_TARGET_SIZE * DRAW_TARGET_SIZE; i++)
         drawn += reference_depth[i] != 1.0f;
     CHECK(drawn > 0);
@@ -916,7 +978,7 @@ static void test_pair3(Paths& p, Built& vs1) {
     ShaderInfo vs_info = vertex_info(0);
     vs_info.element_count = 1;
     vs_info.elements[0] = {0, 0, DXGI_FORMAT_R32G32_FLOAT};
-    Built vs3, ps3, ps4, ps8;
+    Built vs3, ps3, ps4, ps8, ps10;
     bool ok = build(p, "vs3", k_vs3, sizeof(k_vs3), vs_info, &vs3) &&
               build(p, "ps3", k_ps3, sizeof(k_ps3), pixel_info(PS_IN_PERSP_CENTER, 64), &ps3);
     CHECK(ok);
@@ -955,7 +1017,9 @@ static void test_pair3(Paths& p, Built& vs1) {
         draw_pairs(p, "vs1 + ps4", vs1_info, vs1, ps4, d);
     }
     ok = build(p, "ps8", k_ps8, sizeof(k_ps8), pixel_info(PS_IN_PERSP_CENTER | PS_IN_POS_X | PS_IN_POS_Y, 64),
-               &ps8);
+               &ps8) &&
+         build(p, "ps10", k_ps10, sizeof(k_ps10),
+               pixel_info(PS_IN_PERSP_CENTER | PS_IN_POS_X | PS_IN_POS_Y, 32), &ps10);
     CHECK(ok);
     if (ok) {
         CHECK(same_signatures("ps8", ps8));
@@ -977,11 +1041,14 @@ static void test_pair3(Paths& p, Built& vs1) {
         d.constant_count = 12;
         d.targets = 1;
         draw_pairs(p, "vs1 + ps8", vs1_info, vs1, ps8, d);
+        static const f32 k_one = 1.0f;
+        draw_pairs(p, "vs1 + ps10", vs1_info, vs1, ps10, d, &k_one);
     }
     built_release(vs3);
     built_release(ps3);
     built_release(ps4);
     built_release(ps8);
+    built_release(ps10);
 }
 
 struct Vertex4 {

@@ -1138,6 +1138,33 @@ static bool lane_in_desktop_wave(Translator& t, const RdnaInst& in) {
     return true;
 }
 
+// v_readlane_b32 of a whole-wave reduction's result: the desktop wave's reduction of the register.
+static void write_reduction(Translator& t, const RdnaInst& in, RdnaOp combine) {
+    const char* v = u(t, in, 0);
+    const char* value = nullptr;
+    switch (combine) {
+    case OP_V_MIN_U32:
+        value = fmt(t, "WaveActiveMin(%s)", v);
+        break;
+    case OP_V_MAX_U32:
+        value = fmt(t, "WaveActiveMax(%s)", v);
+        break;
+    case OP_V_MIN_I32:
+        value = fmt(t, "asuint(WaveActiveMin(asint(%s)))", v);
+        break;
+    case OP_V_MAX_I32:
+        value = fmt(t, "asuint(WaveActiveMax(asint(%s)))", v);
+        break;
+    case OP_V_OR_B32:
+        value = fmt(t, "WaveActiveBitOr(%s)", v);
+        break;
+    default: // OP_V_AND_B32
+        value = fmt(t, "WaveActiveBitAnd(%s)", v);
+        break;
+    }
+    write_sgpr(t, in.dst[0], 0, value);
+}
+
 // v_readlane_b32 in a wave64 program without exact lanes. A desktop wave of 64 lanes runs as the console
 // wave, lane for lane. One of 32 runs as a console wave whose pixels are all in the low half (console
 // waves fill from lane 0): the low lanes are the desktop ones, and the upper ones hold no pixel, only what
@@ -1185,29 +1212,7 @@ static bool emit_readlane_wave64(Translator& t, const RdnaInst& in) {
                        lane, v, lane, low));
         return true;
     }
-    const char* v = u(t, in, 0);
-    const char* value = nullptr;
-    switch (combine) {
-    case OP_V_MIN_U32:
-        value = fmt(t, "WaveActiveMin(%s)", v);
-        break;
-    case OP_V_MAX_U32:
-        value = fmt(t, "WaveActiveMax(%s)", v);
-        break;
-    case OP_V_MIN_I32:
-        value = fmt(t, "asuint(WaveActiveMin(asint(%s)))", v);
-        break;
-    case OP_V_MAX_I32:
-        value = fmt(t, "asuint(WaveActiveMax(asint(%s)))", v);
-        break;
-    case OP_V_OR_B32:
-        value = fmt(t, "WaveActiveBitOr(%s)", v);
-        break;
-    default: // OP_V_AND_B32
-        value = fmt(t, "WaveActiveBitAnd(%s)", v);
-        break;
-    }
-    write_sgpr(t, in.dst[0], 0, value);
+    write_reduction(t, in, combine);
     return true;
 }
 
@@ -1316,6 +1321,11 @@ static bool emit_vector(Translator& t, const RdnaInst& in) {
         }
         if (!t.exact && !t.wave32)
             return emit_readlane_wave64(t, in);
+        RdnaOp combine;
+        if (!t.exact && wave32_reduction_read(t, t.inst_index, &combine)) {
+            write_reduction(t, in, combine);
+            return true;
+        }
         t.exec_bits = t.exact;
         if (t.lanes == 2 && in.src[0].kind == OPND_VGPR) {
             // The lane is the same in every thread: so is the half it is in.

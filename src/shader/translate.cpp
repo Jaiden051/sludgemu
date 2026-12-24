@@ -2741,19 +2741,18 @@ static void section_step(const Translator& t, WaveSection& w, const RdnaInst& in
     section_forget(w, in);
 }
 
-bool wave64_upper_read(const Translator& t, u32 index, UpperLaneRead* out) {
+// Simulates the whole-wave section the v_readlane_b32 at instruction `index` ends: `w` holds what the lanes
+// hold there. False where it isn't in one.
+static bool simulate_section(const Translator& t, u32 index, WaveSection* w) {
     const Program& p = t.program;
-    const RdnaInst& read = p.insts[index];
-    u32 lane = 0;
-    if (read.src[0].kind != OPND_VGPR || !constant_lane(t, read.src[1], &lane) || lane < 32)
-        return false;
-    // The section: from s_or_saveexec_b64 sX, -1 in this block, EXEC left alone since.
+    // The section: from s_or_saveexec_b32/b64 sX, -1 in this block, EXEC left alone since.
+    RdnaOp enter = t.wave32 ? OP_S_OR_SAVEEXEC_B32 : OP_S_OR_SAVEEXEC_B64;
     u32 first = p.blocks[p.block_of[index]].first;
     s32 start = -1;
     for (u32 i = index; i > first;) {
         const RdnaInst& in = p.insts[--i];
         u32 value;
-        if (in.op == OP_S_OR_SAVEEXEC_B64 && immediate_value(in.src[0], &value) && value == 0xFFFFFFFFu) {
+        if (in.op == enter && immediate_value(in.src[0], &value) && value == 0xFFFFFFFFu) {
             start = (s32)i;
             break;
         }
@@ -2762,15 +2761,40 @@ bool wave64_upper_read(const Translator& t, u32 index, UpperLaneRead* out) {
     }
     if (start < 0)
         return false;
-    WaveSection* w = (WaveSection*)calloc(1, sizeof(WaveSection));
-    if (!w)
-        return false;
     for (u32 r = 0; r < 128; r++)
         w->sgpr[r] = sym_unknown();
     for (u32 i = (u32)start + 1; i < index && !w->overflow; i++)
         section_step(t, *w, p.insts[i], i);
+    return !w->overflow;
+}
+
+bool wave32_reduction_read(const Translator& t, u32 index, RdnaOp* combine) {
+    const RdnaInst& read = t.program.insts[index];
+    u32 lane = 0, identity;
+    if (read.src[0].kind != OPND_VGPR || !constant_lane(t, read.src[1], &lane))
+        return false;
+    WaveSection* w = (WaveSection*)calloc(1, sizeof(WaveSection));
+    if (!w)
+        return false;
+    LaneSym* v = simulate_section(t, index, w) ? section_lanes(*w, read.src[0].reg & 255, false) : nullptr;
+    bool found = v && v[lane].kind == SYM_SET && v[lane].mask == 0xFFFFFFFFull &&
+                 reduction_identity(v[lane].op, &identity);
+    if (found)
+        *combine = v[lane].op;
+    free(w);
+    return found;
+}
+
+bool wave64_upper_read(const Translator& t, u32 index, UpperLaneRead* out) {
+    const RdnaInst& read = t.program.insts[index];
+    u32 lane = 0;
+    if (read.src[0].kind != OPND_VGPR || !constant_lane(t, read.src[1], &lane) || lane < 32)
+        return false;
+    WaveSection* w = (WaveSection*)calloc(1, sizeof(WaveSection));
+    if (!w)
+        return false;
     bool found = false;
-    LaneSym* v = w->overflow ? nullptr : section_lanes(*w, read.src[0].reg & 255, false);
+    LaneSym* v = simulate_section(t, index, w) ? section_lanes(*w, read.src[0].reg & 255, false) : nullptr;
     if (v && v[lane].kind == SYM_CONST) {
         out->identity = true;
         out->value = v[lane].value;
@@ -2797,7 +2821,6 @@ bool wave64_upper_read(const Translator& t, u32 index, UpperLaneRead* out) {
     free(w);
     return found;
 }
-
 
 // A bit per vector register.
 struct VgprSet {
