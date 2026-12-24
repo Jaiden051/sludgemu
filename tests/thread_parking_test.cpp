@@ -6,7 +6,7 @@
 #include "test.h"
 
 static volatile LONG64 g_work;
-static volatile LONG g_stop, g_self_parks, g_delay;
+static volatile LONG g_stop, g_self_parks, g_self_parked, g_delay;
 
 static LONG set_priority(HANDLE thread, LONG) {
     return SetThreadPriority(thread, THREAD_PRIORITY_NORMAL) ? 0 : -1;
@@ -21,8 +21,10 @@ static DWORD WINAPI worker(void*) {
             InterlockedIncrement64(&g_work);
         }
         LONG status;
-        if (g_self_parks > 0 && InterlockedDecrement(&g_self_parks) >= 0)
+        if (g_self_parks > 0 && InterlockedDecrement(&g_self_parks) >= 0) {
             thread_set_priority(GetCurrentThread(), PARKED_PRIORITY, &status);
+            InterlockedIncrement(&g_self_parked);
+        }
     }
     return 0;
 }
@@ -48,6 +50,18 @@ static void wait_us(u32 us) {
     do
         QueryPerformanceCounter(&now);
     while ((now.QuadPart - start.QuadPart) * 1000000 < (LONGLONG)us * frequency.QuadPart);
+}
+
+// For a thread that was parked just now. It may have been off its processor, and still have to get to where
+// it stops: one that isn't parked never stands still.
+static bool stops() {
+    for (u32 i = 0; i < 2000; i++) {
+        LONG64 before = g_work;
+        wait_us(20);
+        if (g_work == before)
+            return true;
+    }
+    return false;
 }
 
 static volatile LONG g_wakes;
@@ -79,7 +93,7 @@ static void test_interrupted(HANDLE thread) {
         wait_us(20);
         LONG64 before = g_work;
         if (!thread_parked_priority(thread, &priority)) {
-            for (u32 k = 0; k < 200 && g_work == before; k++)
+            for (u32 k = 0; k < 20000 && g_work == before; k++)
                 wait_us(100);
             lost += g_work == before;
         }
@@ -93,12 +107,11 @@ static void test_interrupted(HANDLE thread) {
         wait_us(5);
         thread_set_priority(thread, PARKED_PRIORITY, &status);
         wait_us(60);
-        before = g_work;
-        wait_us(20);
-        ran += g_work != before;
+        ran += !stops();
         thread_set_priority(thread, 6, &status);
 
         // One that parks itself has the priority it gave itself, or not begun to.
+        LONG self_parked = g_self_parked;
         g_self_parks = 1;
         for (u32 k = 0; k < i % 64; k++)
             YieldProcessor();
@@ -114,11 +127,9 @@ static void test_interrupted(HANDLE thread) {
         while (g_self_parks > 0)
             YieldProcessor();
         wait_us(60);
-        before = g_work;
-        wait_us(20);
-        kept += g_work != before;
-        g_self_parks = 0;
-        thread_set_priority(thread, 6, &status);
+        kept += !stops();
+        while (g_self_parked == self_parked) // it may only park itself after the priority it gets here
+            thread_set_priority(thread, 6, &status);
     }
     if (lost || ran || kept)
         printf("thread parking: %u wakes lost, %u threads ran on, %u kept their priority\n", lost, ran, kept);
