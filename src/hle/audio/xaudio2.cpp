@@ -14,6 +14,7 @@
 #include <xaudio2fx.h>
 
 #include "common/log.h"
+#include "core/title.h"
 #include "hle/audio/apu.h"
 #include "hle/audio/xma_decoder.h"
 #include "hle/hle.h"
@@ -277,6 +278,7 @@ struct MixVoice final : HostVoice {
     u32 frame_bytes = 0;
     u8* passes = nullptr; // one more than the host has queued
     u32 next_pass = 0;
+    IXAudio2* engine = nullptr; // the host's, which its voices go with
     MixVoice* next = nullptr;
 
     SRWLOCK lock = SRWLOCK_INIT; // everything below; never held in callbacks
@@ -284,7 +286,7 @@ struct MixVoice final : HostVoice {
     u32 first = 0;
     u32 count = 0;
     u64 samples_played = 0;
-    bool playing = false;
+    volatile bool playing = false; // no callbacks for buffers before the title starts the voice
 
     Buffer& queued(u32 i) { return buffers[(first + i) % ARRAY_COUNT(buffers)]; }
 
@@ -322,6 +324,22 @@ struct MixVoice final : HostVoice {
         delete this;
     }
 
+    // The voices of an engine about to go: the host destroys theirs.
+    static void drop_all_of(IXAudio2* engine) {
+        AcquireSRWLockExclusive(&voices_lock);
+        for (MixVoice** v = &voices; *v;) {
+            MixVoice* voice = *v;
+            if (voice->engine != engine) {
+                v = &voice->next;
+                continue;
+            }
+            *v = voice->next;
+            free(voice->passes);
+            delete voice;
+        }
+        ReleaseSRWLockExclusive(&voices_lock);
+    }
+
     // --- passes ---
 
     static DWORD WINAPI run(void*) {
@@ -346,11 +364,13 @@ struct MixVoice final : HostVoice {
             u32 least = PASSES_MAX;
             for (MixVoice* v = voices; v; v = v->next) {
                 v->end_flushed();
+                if (!v->playing)
+                    continue;
                 u32 ahead = v->passes_ahead();
                 least = ahead < least ? ahead : least;
             }
             for (MixVoice* v = voices; v && least < PASSES_AHEAD; v = v->next) {
-                if (v->passes_ahead() < PASSES_MAX)
+                if (v->playing && v->passes_ahead() < PASSES_MAX)
                     v->pass();
             }
             ReleaseSRWLockExclusive(&voices_lock);
@@ -527,6 +547,7 @@ struct Engine final : IXAudio2 {
     ULONG STDMETHODCALLTYPE Release() override {
         long left = InterlockedDecrement(&refs);
         if (!left) {
+            MixVoice::drop_all_of(host);
             host->Release();
             delete this;
         }
@@ -542,7 +563,8 @@ struct Engine final : IXAudio2 {
             return XAUDIO2_E_INVALID_CALL;
         if (format->wFormatTag != FORMAT_XMA2) {
             const u32 fixed_rate = XAUDIO2_VOICE_NOPITCH | XAUDIO2_VOICE_NOSRC;
-            if (!callback || (flags & fixed_rate) != fixed_rate || format->wFormatTag == WAVE_FORMAT_ADPCM)
+            if (!g_title.kernelx || !callback || (flags & fixed_rate) != fixed_rate ||
+                format->wFormatTag == WAVE_FORMAT_ADPCM)
                 return host->CreateSourceVoice(out, format, flags, max_ratio, callback, sends, effects);
             return create_mix_voice(out, format, flags, callback, sends, effects);
         }
@@ -592,6 +614,7 @@ struct Engine final : IXAudio2 {
         *out = nullptr;
         MixVoice* voice = new MixVoice;
         voice->callback = callback;
+        voice->engine = host;
         voice->frame_bytes = format->nBlockAlign;
         HRESULT hr = host->CreateSourceVoice(&voice->host, format, flags, 1.0f, nullptr, sends, effects);
         if (SUCCEEDED(hr) && !voice->init())
