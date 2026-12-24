@@ -1075,8 +1075,9 @@ void d3d11_pause_sample_count(D3d11Context* c) {
 }
 
 void d3d11_write_sample_counts(D3d11Context* c, u64 address, u32 stride, u32 units) {
-    static bool s_made = make_sample_counting();
-    (void)s_made;
+    static INIT_ONCE s_once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(
+        &s_once, [](PINIT_ONCE, void*, void**) -> BOOL { return make_sample_counting(); }, nullptr, nullptr);
     count_samples(c); // with nothing drawn since the last count there may be no total yet
     d3d11_pause_sample_count(c);
     for (u32 i = 0; units >> i; i++) {
@@ -3065,12 +3066,7 @@ static void WINAPI context_end(D3d11Context* self, D3d11Query* query) {
         self->list->open_queries--;
     }
     query->submission = 0;
-    D3d11Query** queries = d3d11_batch_queries(self);
-    for (D3d11Query* q = *queries; q; q = q->next)
-        if (q == query)
-            return;
-    query->next = *queries;
-    *queries = query;
+    d3d11_batch_end_query(self, query);
 }
 
 static HRESULT WINAPI context_get_data(D3d11Context* self, D3d11Query* query, void* data, UINT size,

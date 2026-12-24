@@ -342,7 +342,6 @@ struct D3d11Query {
     D3D11_QUERY_DESC desc;
     u32 index;               // occlusion queries: in the query heap
     volatile u64 submission; // the one that ends it (0: not submitted yet)
-    D3d11Query* next;        // of those a batch ends
 };
 
 void d3d11_state_init();
@@ -447,9 +446,10 @@ struct D3d11DescriptorBlock {
     u8* shadow;
     u64 shadow_address;
 };
-// The blocks taken for what the context is recording, the newest first; and its queries that ended.
+// The blocks taken for what the context is recording, the newest first.
 D3d11DescriptorBlock** d3d11_batch_descriptors(D3d11Context* context);
-D3d11Query** d3d11_batch_queries(D3d11Context* context);
+// `query` ends in what the context is recording, which keeps it until that is submitted.
+void d3d11_batch_end_query(D3d11Context* context, D3d11Query* query);
 // The blocks to give back when what the context is recording is done.
 D3d11Block** d3d11_batch_blocks(D3d11Context* context);
 

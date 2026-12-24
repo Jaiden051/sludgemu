@@ -47,7 +47,9 @@ struct D3d11Batch {
     D3d11DescriptorBlock* descriptors;
     D3d11Block* blocks;
     D3d11Bundle* bundle;       // instead of `list`
-    D3d11Query* queries;       // that end in it, until it is submitted
+    D3d11Query** queries;      // that end in it, until it is submitted; a reference each
+    u32 query_count;
+    u32 query_capacity;
     ConsoleResource** retired; // textures the title let go of while it was recorded
     u32 retired_count;
     u32 retired_capacity;
@@ -264,12 +266,18 @@ static bool anything_recorded(const D3d11Context* self) {
     return self->list->desktop.used || self->list->work->segment_count > 1;
 }
 
+static void drop_queries(D3d11Batch* batch) {
+    for (u32 i = 0; i < batch->query_count; i++)
+        d3d11_release(batch->queries[i]);
+    batch->query_count = 0;
+}
+
 static void submit_batch(D3d11Context* self, D3d11Batch* batch) {
     queue_execute_command_lists(self->queue, 1, &batch->list);
     batch->submission = ++self->submitted;
-    for (D3d11Query* q = batch->queries; q; q = q->next)
-        q->submission = batch->submission;
-    batch->queries = nullptr;
+    for (u32 i = 0; i < batch->query_count; i++)
+        batch->queries[i]->submission = batch->submission;
+    drop_queries(batch);
     queue_signal(self->queue, self->fence, batch->submission);
     self->waits = false;
 }
@@ -295,8 +303,21 @@ D3d11DescriptorBlock** d3d11_batch_descriptors(D3d11Context* self) {
     return &self->batch->descriptors;
 }
 
-D3d11Query** d3d11_batch_queries(D3d11Context* self) {
-    return &self->batch->queries;
+void d3d11_batch_end_query(D3d11Context* self, D3d11Query* query) {
+    D3d11Batch* batch = self->batch;
+    for (u32 i = 0; i < batch->query_count; i++)
+        if (batch->queries[i] == query)
+            return;
+    if (batch->query_count == batch->query_capacity) {
+        u32 capacity = batch->query_capacity ? batch->query_capacity * 2 : 16;
+        D3d11Query** grown = (D3d11Query**)realloc(batch->queries, capacity * sizeof(*grown));
+        if (!grown)
+            FATAL("out of memory recording a command list");
+        batch->queries = grown;
+        batch->query_capacity = capacity;
+    }
+    d3d11_add_ref(query);
+    batch->queries[batch->query_count++] = query;
 }
 
 D3d11Block** d3d11_batch_blocks(D3d11Context* self) {
@@ -359,6 +380,7 @@ static void command_list_destroy(void* object) {
     for (u32 i = 0; i < batch->use_count; i++)
         d3d11_release(batch->uses[i].texture);
     batch->use_count = 0;
+    drop_queries(batch); // of a list that never ran
     if (batch->bundle)
         d3d11_bundle_free(batch->bundle);
     batch->bundle = nullptr;

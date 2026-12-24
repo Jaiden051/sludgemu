@@ -47,7 +47,16 @@ static ID3D12RootSignature* make_signature(bool compute) {
 }
 
 ID3D12RootSignature* d3d11_translated_signature(bool compute) {
-    static ID3D12RootSignature* s_signatures[2] = {make_signature(false), make_signature(true)};
+    static INIT_ONCE s_once = INIT_ONCE_STATIC_INIT; // several threads record their first draws at once
+    static ID3D12RootSignature* s_signatures[2];
+    InitOnceExecuteOnce(
+        &s_once,
+        [](PINIT_ONCE, void*, void**) -> BOOL {
+            s_signatures[0] = make_signature(false);
+            s_signatures[1] = make_signature(true);
+            return TRUE;
+        },
+        nullptr, nullptr);
     return s_signatures[compute];
 }
 
