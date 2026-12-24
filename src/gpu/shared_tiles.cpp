@@ -74,8 +74,11 @@ static bool make_room(SharedTileMap* m) {
     return true;
 }
 
-bool shared_tile_exists(const SharedTileMap* m, u64 key) {
-    return find(const_cast<SharedTileMap*>(m), key) != nullptr;
+bool shared_tile_exists(const SharedTileMap* m, u64 key, u32* tile) {
+    const SharedTileEntry* e = find(const_cast<SharedTileMap*>(m), key);
+    if (e && tile)
+        *tile = e->tile;
+    return e != nullptr;
 }
 
 bool shared_tile_ref(SharedTileMap* m, u64 key, u32* tile) {

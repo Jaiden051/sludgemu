@@ -1240,7 +1240,8 @@ static void promote_descriptor(TagState& s, const RdnaOperand& o) {
 void tags_prepare(TagState& s, const RdnaInst& in) {
     if (in.enc == ENC_MIMG) {
         promote_descriptor(s, in.src[1]);
-        promote_descriptor(s, in.src[2]);
+        if (in.op >= OP_IMAGE_SAMPLE) // the others name no sampler, whatever the sampler field holds
+            promote_descriptor(s, in.src[2]);
     } else if (in.enc == ENC_MUBUF || in.enc == ENC_MTBUF) {
         promote_descriptor(s, in.src[1]);
     } else if (in.enc == ENC_SMEM && in.op >= OP_S_BUFFER_LOAD_DWORD && in.op <= OP_S_BUFFER_LOAD_DWORDX16) {
@@ -3022,6 +3023,29 @@ static u32 operand_count(const RdnaOperand& o) {
     return o.count ? o.count : 1u;
 }
 
+// Registers live where each block starts, from those it reads before writing them and those it writes.
+static void solve_liveness(const Program& p, const u64 (*use)[2], const u64 (*def)[2], u64 (*live_in)[2]) {
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (u32 b = p.block_count; b-- > 0;) {
+            u64 out[2] = {};
+            for (u32 k = 0; k < 2; k++) {
+                s32 n = p.blocks[b].next[k];
+                if (n >= 0)
+                    for (u32 w = 0; w < 2; w++)
+                        out[w] |= live_in[n][w];
+            }
+            for (u32 w = 0; w < 2; w++) {
+                u64 live = use[b][w] | (out[w] & ~def[b][w]);
+                if (live != live_in[b][w]) {
+                    live_in[b][w] = live;
+                    changed = true;
+                }
+            }
+        }
+    }
+}
+
 // Scalar registers live where each block starts (read before written on some path from there): only
 // there are values worth converting at joins (masks to bits with exact lanes, loaded descriptor dwords
 // to values; see emit_join_conversions). Reads the decoder leaves implicit count: VCC by its branches
@@ -3030,25 +3054,35 @@ static u32 operand_count(const RdnaOperand& o) {
 // every instruction. Unmodelled writes just keep registers live longer, and writes that may not happen
 // (conditional moves) are reads as well. Everything is live where the program picks registers at run
 // time.
+//
+// value_live_in leaves out registers whose next read takes the loaded descriptor dword they hold (see
+// tags_prepare): those stay heap addresses, and what reads their value after that finds them loaded.
 static bool analyze_liveness(Translator& t) {
     const Program& p = t.program;
     t.live_in = (u64(*)[2])calloc(p.block_count, sizeof(u64[2]));
-    if (!t.live_in)
+    t.value_live_in = (u64(*)[2])calloc(p.block_count, sizeof(u64[2]));
+    if (!t.live_in || !t.value_live_in)
         return false;
     for (u32 i = 0; i < p.count; i++) {
         if (picks_registers_at_run_time(p.insts[i].op)) {
             memset(t.live_in, 0xFF, p.block_count * sizeof(u64[2]));
+            memset(t.value_live_in, 0xFF, p.block_count * sizeof(u64[2]));
             return true;
         }
     }
     u64(*use)[2] = (u64(*)[2])calloc(p.block_count, sizeof(u64[2]));
     u64(*def)[2] = (u64(*)[2])calloc(p.block_count, sizeof(u64[2]));
-    if (!use || !def) {
+    u64(*value_use)[2] = (u64(*)[2])calloc(p.block_count, sizeof(u64[2]));
+    u64(*value_def)[2] = (u64(*)[2])calloc(p.block_count, sizeof(u64[2]));
+    if (!use || !def || !value_use || !value_def) {
         free(use);
         free(def);
+        free(value_use);
+        free(value_def);
         return false;
     }
     for (u32 b = 0; b < p.block_count; b++) {
+        TagState s = t.block_entry[b];
         for (u32 i = p.blocks[b].first; i < p.blocks[b].end; i++) {
             const RdnaInst& in = p.insts[i];
             u64 reads[2] = {}, writes[2] = {};
@@ -3070,39 +3104,38 @@ static bool analyze_liveness(Translator& t) {
                     count = 1;
                 mark_sgprs(writes, in.dst[d], count);
             }
+            u64 loaded[2] = {};
+            if (t.block_reached[b]) {
+                tags_prepare(s, in);
+                for (u32 r = 0; r < 128; r++)
+                    loaded[r / 64] |= (u64)heap_loaded(s.sgpr[r]) << (r % 64);
+                tags_transfer(t, s, in, i);
+            }
             for (u32 w = 0; w < 2; w++) {
                 use[b][w] |= reads[w] & ~def[b][w];
                 def[b][w] |= writes[w];
+                value_use[b][w] |= reads[w] & ~loaded[w] & ~value_def[b][w];
+                value_def[b][w] |= writes[w] | (reads[w] & loaded[w]);
             }
         }
     }
-    for (bool changed = true; changed;) {
-        changed = false;
-        for (u32 b = p.block_count; b-- > 0;) {
-            u64 out[2] = {};
-            for (u32 k = 0; k < 2; k++) {
-                s32 n = p.blocks[b].next[k];
-                if (n >= 0)
-                    for (u32 w = 0; w < 2; w++)
-                        out[w] |= t.live_in[n][w];
-            }
-            for (u32 w = 0; w < 2; w++) {
-                u64 live = use[b][w] | (out[w] & ~def[b][w]);
-                if (live != t.live_in[b][w]) {
-                    t.live_in[b][w] = live;
-                    changed = true;
-                }
-            }
-        }
-    }
+    solve_liveness(p, use, def, t.live_in);
+    solve_liveness(p, value_use, value_def, t.value_live_in);
     free(use);
     free(def);
+    free(value_use);
+    free(value_def);
     return true;
 }
 
 bool sgpr_live_in(const Translator& t, u32 block, u32 reg) {
     reg &= 127;
     return (t.live_in[block][reg / 64] >> (reg % 64)) & 1ull;
+}
+
+bool sgpr_value_live_in(const Translator& t, u32 block, u32 reg) {
+    reg &= 127;
+    return (t.value_live_in[block][reg / 64] >> (reg % 64)) & 1ull;
 }
 
 // A block's entry where a path first reaches it: the state `s` that path brings, with the registers in
@@ -3505,6 +3538,7 @@ void translate_release(Translator& t) {
     free(t.block_reached);
     free(t.xor_swap_role);
     free(t.live_in);
+    free(t.value_live_in);
     free(t.lane_write);
     free(t.lane_read_value);
     exec_nesting_release(t.exec_nesting);

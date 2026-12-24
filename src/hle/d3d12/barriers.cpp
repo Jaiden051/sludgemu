@@ -961,8 +961,10 @@ void console_record_barrier_groups(ConsoleCommandList* self, u32 count, const D3
                     flush_enhanced_batch(self, &eb);
                     record_writebacks(self, &w);
                 }
-                if (r->target)
+                if (r->target) {
                     target_tiles_touch(r);
+                    target_tiles_note(self->work, r, b);
+                }
                 if (!direct)
                     check_depth_read_queue(self, b.LayoutBefore, b.LayoutAfter);
                 b.AccessBefore = texture_access(r, b.AccessBefore);

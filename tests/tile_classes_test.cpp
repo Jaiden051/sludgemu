@@ -84,15 +84,17 @@ static void test_map() {
 static void test_target_view_touches() {
     // SRV views record the target id so `target_tiles_touch_srv_id` checks whether same-class tiles
     // already exist (deferring on Tier 2+ when none do).
-    CHECK(target_tiles_view_touches(VIEW_KEY_SRV, true, false));
-    CHECK(target_tiles_view_touches(VIEW_KEY_SRV, true, true));
+    CHECK(target_tiles_view_touches(VIEW_KEY_SRV, true, false, false));
+    CHECK(target_tiles_view_touches(VIEW_KEY_SRV, true, true, false));
     // UAV writes activate immediately, except depth textures that lose UAV access (they write twins).
-    CHECK(target_tiles_view_touches(VIEW_KEY_UAV, true, false));
-    CHECK(!target_tiles_view_touches(VIEW_KEY_UAV, true, true));
+    CHECK(target_tiles_view_touches(VIEW_KEY_UAV, true, false, false));
+    CHECK(!target_tiles_view_touches(VIEW_KEY_UAV, true, true, false));
+    // Created undefined: the barrier it needs before any use touches it.
+    CHECK(!target_tiles_view_touches(VIEW_KEY_UAV, true, false, true));
     // No target texture behind the view, or another kind: nothing to touch.
-    CHECK(!target_tiles_view_touches(VIEW_KEY_SRV, false, false));
-    CHECK(!target_tiles_view_touches(VIEW_KEY_UAV, false, false));
-    CHECK(!target_tiles_view_touches(VIEW_KEY_SAMPLER, true, false));
+    CHECK(!target_tiles_view_touches(VIEW_KEY_SRV, false, false, false));
+    CHECK(!target_tiles_view_touches(VIEW_KEY_UAV, false, false, false));
+    CHECK(!target_tiles_view_touches(VIEW_KEY_SAMPLER, true, false, false));
 }
 
 void test_tile_classes() {

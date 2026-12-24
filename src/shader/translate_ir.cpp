@@ -1379,7 +1379,8 @@ static bool join_conversions(IrTranslator& x, s32 next, bool emitting) {
     for (u32 r = 0; r < 128; r++) {
         if (!sgpr_live_in(t, (u32)next, r))
             continue;
-        if (join_converts(t.tags.sgpr[r]) && !heap_loaded(entry.sgpr[r])) {
+        if (join_converts(t.tags.sgpr[r]) && !heap_loaded(entry.sgpr[r]) &&
+            sgpr_value_live_in(t, (u32)next, r)) {
             any = true;
             if (emitting)
                 write_var(x, x.sgpr_var[r], ti_shadow_dword(x, ti_sgpr(x, r)));

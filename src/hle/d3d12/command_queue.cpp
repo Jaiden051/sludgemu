@@ -1016,6 +1016,7 @@ static void execute_lists(ConsoleCommandQueue* self, UINT count, ListRecording* 
         ListRecording* list = lists[i];
         if (!list)
             continue;
+        target_tiles_follow(list);
         for (UINT k = 0; k < i; k++) {
             if (lists[k] != list)
                 continue;
