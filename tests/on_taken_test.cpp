@@ -9,7 +9,7 @@
 // done" rather than as completion. Needs a D3D12 device (the Agility runtime, exported by
 // gpu/agility.cpp); without one it returns SKIP_NO_GPU, which CTest reports as skipped.
 //
-// Two scenarios:
+// The scenarios:
 //   1. The copy back itself: alias, partial merges, a reserved number held back but never handed to the
 //      queue (it must not be waited for), and removal.
 //   2. A cut: while a fault on a taken page waits for its writers, unrelated queues must keep running,
@@ -27,6 +27,7 @@
 //   5. Partial reach: a tile kept current (and watched) only for the 4 KiB parts bounded views reach, how
 //      it widens, a GPU-written part copied back alone, and the same for an eager unit (last, with the
 //      address directory and eager units made: the cases above run without them).
+//   6. The taken pages next to one the CPU waited for come back with it.
 //
 // --tile-reclaim measures the completed-slot reclaim path: one heap of each class (1024 tiles = 64 MiB
 // each) and a 4 KiB slot are taken, then freed while a reserved number is outstanding, held pending,
@@ -2835,6 +2836,89 @@ static void run_fine_watches_taken_eager(ID3D12Device* device, ID3D12CommandQueu
     readback->Release();
 }
 
+// A CPU access that waits for the writers of a page brings the taken pages next to it back too, up to two on
+// either side, and makes all of them eager: the CPU goes on to them with no copy back of their own. A page
+// further away stays taken.
+static void run_neighbours_copied_back(ID3D12Device* device, ID3D12CommandQueue* queue, u32 slot,
+                                       ID3D12CommandAllocator* allocator, ID3D12GraphicsCommandList* list) {
+    if (!gpu_eager_available()) {
+        printf("on_taken: neighbours copied back not covered (no eager units)\n");
+        return;
+    }
+    constexpr u32 PAGES = 6, REACHED = 2; // pages 0..4 come back with page 2
+    MemAddressLimits limits = {};
+    mem_gpu_window(&limits.lowest, &limits.highest);
+    u8* base = (u8*)mem_reserve_placeholder(PAGES * PAGE_BYTES, limits, MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS,
+                                            PAGE_READWRITE, 0);
+    u64 frames[PAGES] = {};
+    bool mapped = base && mem_physical_alloc(PAGES, frames) && mem_map_physical(base, PAGES, frames);
+    CHECK(mapped);
+    if (!mapped)
+        return;
+    for (u32 i = 0; i < PAGES * PAGE_BYTES / 4; i++)
+        ((u32*)base)[i] = i;
+    GpuAddress a = {};
+    bool pt = false;
+    {
+        PtTrackedWrites tracked;
+        CHECK(gpu_translate((u64)base, PAGES * PAGE_BYTES, GPU_WRITE, &a, &pt, false, false, false, nullptr,
+                            false, true));
+    }
+    const u32 value = 0xACCE55EDu;
+    ID3D12Resource* upload = make_upload(device, sizeof(value), &value);
+    ID3D12Fence* gate = nullptr;
+    CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))));
+    CHECK(pt && upload);
+    if (!pt || !upload || !gate)
+        return;
+    EagerStats stats = {};
+    gpu_eager_stats(&stats);
+    PageTableUsage before = {}, after = {};
+    gpu_page_tables_usage(&before);
+
+    // Work that writes a dword of every page, held back until the CPU access waits for it.
+    CHECK(SUCCEEDED(queue->Wait(gate, 1)));
+    CHECK(SUCCEEDED(allocator->Reset()));
+    CHECK(SUCCEEDED(list->Reset(allocator, nullptr)));
+    for (u32 i = 0; i < PAGES; i++)
+        list->CopyBufferRegion(a.buffer, a.offset + i * PAGE_BYTES, upload, 0, sizeof(value));
+    CHECK(SUCCEEDED(list->Close()));
+    ID3D12CommandList* lists[] = {list};
+    u64 number = 0;
+    {
+        GpuPtWriter writer(queue);
+        number = gpu_queue_execute(queue, slot, 1, lists);
+    }
+    ResetEvent(g_cut_reached);
+    ResetEvent(g_cut_release);
+    InterlockedExchange(&g_cut_armed, 1);
+    Access access = {base + REACHED * PAGE_BYTES, CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    HANDLE thread = CreateThread(nullptr, 0, access_thread, &access, 0, nullptr);
+    CHECK(thread != nullptr);
+    CHECK(WaitForSingleObject(g_cut_reached, CUT_WAIT_MS) == WAIT_OBJECT_0);
+    CHECK(SUCCEEDED(gate->Signal(1)));
+    SetEvent(g_cut_release);
+    CHECK(WaitForSingleObject(thread, CUT_WAIT_MS) == WAIT_OBJECT_0);
+    CloseHandle(thread);
+    CloseHandle(access.done);
+    gpu_queue_wait(slot, number);
+
+    for (u32 i = 0; i < PAGES; i++) {
+        gpu_page_tables_usage(&after);
+        CHECK(after.downloads == before.downloads + 5); // none of the pages read so far had to wait
+        const volatile u32* page = (const volatile u32*)(base + i * PAGE_BYTES);
+        CHECK(page[0] == value);
+        CHECK(page[1] == i * (PAGE_BYTES / 4) + 1);
+        CHECK(page[PAGE_BYTES / 4 - 1] == (i + 1) * (PAGE_BYTES / 4) - 1);
+    }
+    gpu_page_tables_usage(&after);
+    CHECK(after.downloads == before.downloads + 6); // the last one was still taken
+    gpu_eager_stats(&stats);
+    CHECK(stats.added == 5);
+    gate->Release();
+    upload->Release();
+}
+
 // Coverage epochs: a full flush begun after a submission's call began publishes what that submission
 // needs (the CPU wrote it before the call), so the pending flush is all it still takes. A pending flush,
 // or a full flush begun before the call, covers nothing.
@@ -3435,6 +3519,7 @@ int main(int argc, char** argv) {
     run_bounded_list_translations(device, queue, slot, allocator, list);
     run_fine_watches(device, queue, slot, allocator, list);
     run_fine_watches_taken_eager(device, queue, slot, allocator, list);
+    run_neighbours_copied_back(device, queue, slot, allocator, list);
     run_coverage_epochs(device, queue, slot, allocator, list);
     run_device_written_pages(device, queue, slot, allocator, list);
     run_parallel_submissions(device);

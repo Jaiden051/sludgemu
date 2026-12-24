@@ -151,6 +151,10 @@ static void set_watch_splits(Unit* u, u16 splits) {
 // didn't. Only pages where all GPU writes note their dwords qualify (see untracked_page).
 #define EAGER_COPYBACKS    4
 #define EAGER_COPYBACKS_MS 10000u
+// A copy back that waited brings back the taken pages this close on either side too: the CPU mostly goes on
+// to them, and each would wait in its turn.
+#define TAKEN_NEIGHBOURS 2
+#define TAKEN_PAGES      (1 + 2 * TAKEN_NEIGHBOURS)
 
 // Snapshots: a unit GPU work may have written gets its tile copied back when the CPU reaches it, and from
 // then on keeps a copy of what the tile held (updated with what goes up since). Its next upload sends only
@@ -385,7 +389,7 @@ static struct {
     HotRegion hot_dl[HOT_BUCKETS];
 } g_pt = {SRWLOCK_INIT, SRWLOCK_INIT};
 
-static u32 s_download_before[GPU_TILE_SIZE / 4]; // under g_pt.download_lock
+static u32 s_download_before[TAKEN_PAGES][GPU_TILE_SIZE / 4]; // under g_pt.download_lock
 #ifdef SLUDGE_ON_TAKEN_TEST
 // --fail-snapshot: the test arms the next snapshot buffer allocation to fail.
 bool test_snapshot_oom = false;
@@ -653,10 +657,10 @@ static u32* unit_snapshot_private(Unit* u, bool zero_fill) {
     return s;
 }
 
-// The unit's snapshot after a copy back: a slot like any other, holding the shared zero page when the
-// tile is zeros or a private buffer holding the tile. nullptr past SNAPSHOT_MAX: uploads are whole
+// The unit's snapshot after a copy back of `contents`: a slot like any other, holding the shared zero page
+// when the tile is zeros or a private buffer holding the tile. nullptr past SNAPSHOT_MAX: uploads are whole
 // pages. Page tables lock held.
-static const u32* snapshot_copied_back(Unit* u) {
+static const u32* snapshot_copied_back(Unit* u, const u32* contents) {
     if (!u->snapshot) {
         if (g_pt.snapshots >= SNAPSHOT_MAX) {
             LOG_W_ONCE("gpu", "%u page table units hold snapshots; further ones upload whole pages",
@@ -665,7 +669,7 @@ static const u32* snapshot_copied_back(Unit* u) {
         }
         g_pt.snapshots++;
     }
-    if (!memcmp(g_pt.readback_mapped, s_zero_tile, GPU_TILE_SIZE)) {
+    if (!memcmp(contents, s_zero_tile, GPU_TILE_SIZE)) {
         if (u->snapshot != s_zero_tile) {
             free((u32*)u->snapshot); // a page cleared: the shared page stands for it from now on
             g_pt.snap_zero++;
@@ -681,7 +685,7 @@ static const u32* snapshot_copied_back(Unit* u) {
         LOG_W_ONCE("gpu", "no memory for a page table snapshot; uploads of the page are whole pages");
         return nullptr;
     }
-    memcpy(s, g_pt.readback_mapped, GPU_TILE_SIZE);
+    memcpy(s, contents, GPU_TILE_SIZE);
     return s;
 }
 
@@ -4594,19 +4598,43 @@ static void on_taken(const void* addr) {
             return;
         }
     }
-    u32 tile = u->tile;
+    struct TakenPage {
+        u64 va;
+        u64 key;
+        u32 tile;
+        u8* host;
+        ID3D12Resource* pool; // the tile, at `src` in it
+        u64 src;
+    } pages[TAKEN_PAGES];
     u->flags &= ~UNIT_HOST_CURRENT;
     // A frame freed (and maybe handed out again) during the wait holds another owner's memory now: the
     // tile's contents are not merged into it.
-    u8* host = frame_replaced ? nullptr : host_page(u, key, true);
-    u64 src = 0;
-    ID3D12Resource* pool = host ? pool_tile(tile, &src) : nullptr;
+    pages[0] = {va, key, u->tile, frame_replaced ? nullptr : host_page(u, key, true)};
+    pages[0].pool = pages[0].host ? pool_tile(u->tile, &pages[0].src) : nullptr;
+    u32 count = 1;
+    if (fault_wait_us && writers_done && pages[0].pool && gpu_eager_available()) {
+        for (s32 d = -TAKEN_NEIGHBOURS; d <= TAKEN_NEIGHBOURS; d++) {
+            TakenPage n = {va + (s64)d * MEM_PAGE_SIZE};
+            u = d ? tiled_unit_at(n.va, &n.key) : nullptr;
+            if (!u || !(u->flags & UNIT_TAKEN) ||
+                unfinished_writers(u, boundary, &writers) != GpuWaitResult::Complete)
+                continue;
+            n.tile = u->tile;
+            n.host = host_page(u, n.key, true);
+            n.pool = n.host ? pool_tile(n.tile, &n.src) : nullptr;
+            if (n.pool)
+                pages[count++] = n;
+        }
+    }
     u64 sub = 0, completed = 0;
     HRESULT hr = E_FAIL;
-    bool recorded = host && pool && begin_list(g_pt.download);
+    bool recorded = pages[0].pool && begin_list(g_pt.download);
     if (recorded) {
-        memcpy(s_download_before, host, GPU_TILE_SIZE);
-        g_pt.download.list->CopyBufferRegion(g_pt.readback, 0, pool, src, GPU_TILE_SIZE);
+        for (u32 i = 0; i < count; i++) {
+            memcpy(s_download_before[i], pages[i].host, GPU_TILE_SIZE);
+            g_pt.download.list->CopyBufferRegion(g_pt.readback, (u64)i * GPU_TILE_SIZE, pages[i].pool,
+                                                 pages[i].src, GPU_TILE_SIZE);
+        }
         hr = g_pt.download.list->Close();
         if (SUCCEEDED(hr)) {
             ID3D12CommandList* lists[] = {g_pt.download.list};
@@ -4623,77 +4651,82 @@ static void on_taken(const void* addr) {
         completed = g_pt.fence->GetCompletedValue();
     // What the copy brought is merged only when it was recorded, submitted and completed (a removed device
     // signals UINT64_MAX, which is not completion). Without it the CPU reads the page as it was.
-    const bool downloaded = host && pt_readback_ready(sub, completed);
-    if (host && !downloaded)
+    const bool downloaded = pages[0].host && pt_readback_ready(sub, completed);
+    if (pages[0].host && !downloaded)
         LOG_E("gpu", "page 0x%llx can't be copied back (recorded %d, close 0x%08lx, submitted %llu, completed "
                      "%llu, copy wait %s); the CPU reads it as it was",
               va, recorded ? 1 : 0, (unsigned long)hr, sub, completed, wait_result_name(copy_state));
-    u = unit_of(key);
-    u16 give_mask = 0xFFFFu;
-    if (u && u->tile == tile && (u->flags & UNIT_TAKEN)) {
-        // Shadow invariants at the handoff, counted and logged: the tile still belongs to this unit's key,
-        // the lock-free write mirror still says what the unit says (g_pt.lock is held exclusive here, which
-        // is the only lock that writes either mirror or Unit::write_4k), and the taken sub-pages are within
-        // the write mask they were taken under.
-        if (tile != GPU_NO_TILE) {
-            if (g_pt.tile_owner[tile] != key) {
-                g_pt.counters.owner_mismatches++;
-                LOG_W_ONCE("gpu", "taken page 0x%llx: its tile is owned by 0x%llx, not by the unit's key", va,
-                           g_pt.tile_owner[tile]);
+    // Without a copy only the page the CPU waits for goes back; the others stay taken.
+    for (u32 i = 0; i < (downloaded ? count : 1); i++) {
+        const TakenPage& page = pages[i];
+        const u32* contents = (const u32*)(g_pt.readback_mapped + (u64)i * GPU_TILE_SIZE);
+        u = unit_of(page.key);
+        u16 give_mask = 0xFFFFu;
+        if (u && u->tile == page.tile && (u->flags & UNIT_TAKEN)) {
+            // Shadow invariants at the handoff, counted and logged: the tile still belongs to this unit's
+            // key, the lock-free write mirror still says what the unit says (g_pt.lock is held exclusive
+            // here, which is the only lock that writes either mirror or Unit::write_4k), and the taken
+            // sub-pages are within the write mask they were taken under.
+            if (page.tile != GPU_NO_TILE) {
+                if (g_pt.tile_owner[page.tile] != page.key) {
+                    g_pt.counters.owner_mismatches++;
+                    LOG_W_ONCE("gpu", "taken page 0x%llx: its tile is owned by 0x%llx, not by the unit's key",
+                               page.va, g_pt.tile_owner[page.tile]);
+                }
+                u16 mirror = g_pt.tile_write_4k[page.tile];
+                if (mirror != u->write_4k) {
+                    g_pt.counters.mask_mismatches++;
+                    LOG_W_ONCE("gpu", "taken page 0x%llx: tile write mask 0x%x, unit write mask 0x%x",
+                               page.va, (unsigned)mirror, (unsigned)u->write_4k);
+                }
             }
-            u16 mirror = g_pt.tile_write_4k[tile];
-            if (mirror != u->write_4k) {
+            u16 taken_mask = u->taken_4k ? u->taken_4k : u->reach_4k; // never past the reach (see Reach)
+            u16 live_write_mask = u->write_4k ? u->write_4k : 0xFFFFu;
+            if (u->taken_4k & ~live_write_mask) {
                 g_pt.counters.mask_mismatches++;
-                LOG_W_ONCE("gpu", "taken page 0x%llx: tile write mask 0x%x, unit write mask 0x%x", va,
-                           (unsigned)mirror, (unsigned)u->write_4k);
+                LOG_W_ONCE("gpu", "taken page 0x%llx: taken mask 0x%x is not within write mask 0x%x", page.va,
+                           (unsigned)u->taken_4k, (unsigned)live_write_mask);
             }
+            give_mask = u->taken_4k ? u->taken_4k : 0xFFFFu; // every page taken goes back
+            u8* cur_host = downloaded ? host_page(u, page.key, false) : nullptr;
+            if (cur_host) {
+                merge_copied_back((volatile LONG*)cur_host, s_download_before[i], contents, taken_mask);
+                // A tile of zeros needs no buffer of its own (see Snapshots).
+                snapshot_copied_back(u, contents);
+            } else {
+                drop_snapshot(u);
+            }
+            // Safe partial handoff doesn't make the CPU's view current: only a merge covering every sub-page
+            // GPU writes, of a page whose writers are proven done, qualifies for HOST_CURRENT.
+            if (pt_copyback_complete(writers_done, cur_host ? taken_mask : 0, u->write_4k, sub, completed))
+                u->flags |= UNIT_HOST_CURRENT;
+            u->flags &= ~UNIT_TAKEN;
+            u->taken_4k = 0;
+            list_unit(u, page.key); // taken again at the next submission
+            u32 dl_route = (u->flags & UNIT_ROUTE_MASK) >> UNIT_ROUTE_SHIFT;
+            g_pt.counters.downloads++;
+            g_pt.counters.downloads_by_route[dl_route]++;
+            hot_note(g_pt.hot_dl, page.va, page.key, dl_route, (u32)(fault_wait_us / 1000));
+            // Submissions wait behind this handoff as long as it waits for the GPU, and a page reached while
+            // work that may write it runs is mostly reached again within the second: one such wait is enough.
+            // Only for a proven, complete copy back.
+            bool waited = fault_wait_us && (u->flags & UNIT_HOST_CURRENT);
+            u32 now = (u32)GetTickCount64();
+            if (now - u->copybacks_since > EAGER_COPYBACKS_MS) {
+                u->copybacks_since = now;
+                u->copybacks = 0;
+            }
+            // Work still running may write the tile after the copy: the slot syncs the page once it is done.
+            u16 writable = u->write_4k ? u->write_4k : 0xFFFFu;
+            if (u->copybacks < EAGER_COPYBACKS)
+                u->copybacks++;
+            if ((waited || u->copybacks >= EAGER_COPYBACKS) && cur_host &&
+                (taken_mask & writable) == writable)
+                make_eager(u, page.key, page.va, cur_host, contents);
         }
-        u16 taken_mask = u->taken_4k ? u->taken_4k : u->reach_4k; // never past the reach (see Reach)
-        u16 live_write_mask = u->write_4k ? u->write_4k : 0xFFFFu;
-        if (u->taken_4k & ~live_write_mask) {
-            g_pt.counters.mask_mismatches++;
-            LOG_W_ONCE("gpu", "taken page 0x%llx: taken mask 0x%x is not within write mask 0x%x", va,
-                       (unsigned)u->taken_4k, (unsigned)live_write_mask);
-        }
-        give_mask = u->taken_4k ? u->taken_4k : 0xFFFFu; // every page taken goes back
-        u8* cur_host = downloaded ? host_page(u, key, false) : nullptr;
-        if (cur_host) {
-            merge_copied_back((volatile LONG*)cur_host, s_download_before, (const u32*)g_pt.readback_mapped,
-                              taken_mask);
-            snapshot_copied_back(u); // a tile of zeros needs no buffer of its own (see Snapshots)
-        } else {
-            drop_snapshot(u);
-        }
-        // Safe partial handoff doesn't make the CPU's view current: only a merge covering every sub-page
-        // GPU writes, of a page whose writers are proven done, qualifies for HOST_CURRENT.
-        if (pt_copyback_complete(writers_done, cur_host ? taken_mask : 0, u->write_4k, sub, completed))
-            u->flags |= UNIT_HOST_CURRENT;
-        u->flags &= ~UNIT_TAKEN;
-        u->taken_4k = 0;
-        list_unit(u, key); // taken again at the next submission
-        u32 dl_route = (u->flags & UNIT_ROUTE_MASK) >> UNIT_ROUTE_SHIFT;
-        g_pt.counters.downloads++;
-        g_pt.counters.downloads_by_route[dl_route]++;
-        hot_note(g_pt.hot_dl, va, key, dl_route, (u32)(fault_wait_us / 1000));
-        // Submissions wait behind this handoff as long as it waits for the GPU, and a page reached while
-        // work that may write it runs is mostly reached again within the second: one such wait is enough.
-        // Only for a proven, complete copy back.
-        bool waited = fault_wait_us && (u->flags & UNIT_HOST_CURRENT);
-        u32 now = (u32)GetTickCount64();
-        if (now - u->copybacks_since > EAGER_COPYBACKS_MS) {
-            u->copybacks_since = now;
-            u->copybacks = 0;
-        }
-        // Work still running may write the tile after the copy: the slot syncs the page once it is done.
-        u16 writable = u->write_4k ? u->write_4k : 0xFFFFu;
-        if (u->copybacks < EAGER_COPYBACKS)
-            u->copybacks++;
-        if ((waited || u->copybacks >= EAGER_COPYBACKS) && cur_host &&
-            (taken_mask & writable) == writable)
-            make_eager(u, key, va, cur_host, g_pt.readback_mapped);
+        if (!u || !(u->flags & UNIT_TAKEN))
+            give_subpages(page.va, give_mask);
     }
-    if (!u || !(u->flags & UNIT_TAKEN))
-        give_subpages(va, give_mask);
     ReleaseSRWLockExclusive(&g_pt.lock);
     ReleaseSRWLockExclusive(&g_pt.download_lock);
 }
@@ -4793,7 +4826,8 @@ void gpu_page_tables_init() {
             gpu_set_name(g_pt.pool_views[v], "page tables: tile pool view %u", v);
     }
     g_pt.zeros = create_buffer(D3D12_HEAP_TYPE_UPLOAD, GPU_TILE_SIZE, "page tables: zeros");
-    g_pt.readback = create_buffer(D3D12_HEAP_TYPE_READBACK, GPU_TILE_SIZE, "page tables: readback");
+    g_pt.readback =
+        create_buffer(D3D12_HEAP_TYPE_READBACK, TAKEN_PAGES * GPU_TILE_SIZE, "page tables: readback");
     void* zeros = nullptr;
     if (FAILED(hr) || !g_pt.zeros || !g_pt.readback || FAILED(g_pt.zeros->Map(0, nullptr, &zeros)) ||
         FAILED(g_pt.readback->Map(0, nullptr, (void**)&g_pt.readback_mapped)) || !page_write_init(device)) {
@@ -4804,7 +4838,7 @@ void gpu_page_tables_init() {
     // Process-lifetime CPU mappings: register for fault/ownership attribution (never unregistered:
     // these buffers are never destroyed before exit, so their lifetimes stay open-ended).
     mem_audit_register_range(zeros, GPU_TILE_SIZE, MEM_AUDIT_STAGING_RING);
-    mem_audit_register_range(g_pt.readback_mapped, GPU_TILE_SIZE, MEM_AUDIT_STAGING_RING);
+    mem_audit_register_range(g_pt.readback_mapped, TAKEN_PAGES * GPU_TILE_SIZE, MEM_AUDIT_STAGING_RING);
     // Without it, tiles the GPU may have written stay with their frames once nothing maps them.
     g_pt.return_buffer =
         create_buffer(D3D12_HEAP_TYPE_READBACK, (u64)RETURN_TILES * GPU_TILE_SIZE, "page tables: returns");
