@@ -110,9 +110,9 @@ static IrVal swap_bytes(IrTranslator& x, u32 rsrc, IrVal v) {
     return x.sel(x.icmp(IR_ICMP_UGE, mode, x.k(GFX7_BUFFER_SWAP_32)), halves, v);
 }
 
-// The high bits of the address in dword 1 of a buffer descriptor.
-static IrVal address_high(IrTranslator& x, IrVal d1) {
-    return x.band(d1, x.k(x.t.info->gfx7_uses ? (1u << GFX7_BUFFER_SWAP_SHIFT) - 1 : 0xFFFFu));
+// The bits of dword 1 of a buffer descriptor that the address has.
+static u32 address_high_bits(const IrTranslator& x) {
+    return x.t.info->gfx7_uses ? (1u << GFX7_BUFFER_SWAP_SHIFT) - 1 : 0xFFFFu;
 }
 
 // The guard on EXEC around side effects and reads that may fault: none where every lane is known to run
@@ -1236,7 +1236,7 @@ static RuntimeDescriptor runtime_descriptor(IrTranslator& x, u32 rsrc) {
     RuntimeDescriptor d;
     IrVal d1 = ti_sgpr_data(x, rsrc + 1);
     d.lo = ti_sgpr_data(x, rsrc);
-    d.hi = address_high(x, d1);
+    d.hi = x.band(d1, x.k(address_high_bits(x)));
     d.stride = x.band(x.lshri(d1, 16), x.k(0x3FFFu));
     d.records = ti_sgpr_data(x, rsrc + 2);
     d.oob = x.band(x.lshri(ti_sgpr_data(x, rsrc + 3), 28), x.k(3));
@@ -1841,11 +1841,8 @@ static bool emit_heap_buffer_access(IrTranslator& x, const RdnaInst& in, bool re
         return true;
     }
     IrVal ret = ti_raw_load(x, handle, address, dword_mask(dwords));
-    IrVal values[4];
     for (u32 i = 0; i < dwords; i++)
-        values[i] = swap_bytes(x, rsrc, ir_extract(x.m, ret, i));
-    for (u32 i = 0; i < dwords; i++)
-        ti_write_vgpr(x, in, in.dst[0].reg + i, values[i]);
+        ti_write_vgpr(x, in, in.dst[0].reg + i, swap_bytes(x, rsrc, ir_extract(x.m, ret, i)));
     return true;
 }
 
@@ -2159,8 +2156,9 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
             // The title address the write reached: the view's base (the console descriptor's, as the
             // shadow holds it while the slot is unchanged) plus the write's offset in the view.
             IrVal lo, hi;
-            address_sum(x, ti_sgpr_data(x, rsrc), address_high(x, ti_sgpr_data(x, rsrc + 1)), 0, written_at,
-                        &lo, &hi);
+            address_sum(x, ti_sgpr_data(x, rsrc),
+                        x.band(ti_sgpr_data(x, rsrc + 1), x.k(address_high_bits(x))), 0, written_at, &lo,
+                        &hi);
             mark_eager(x, lo, hi, written_bytes, write_exec);
         }
         return !t.failed;

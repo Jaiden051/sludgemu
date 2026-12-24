@@ -741,7 +741,9 @@ static void live_transfer(Translator& t, const LaneAnalysis& a, u32 i, u32* live
     vector_reads(in, write, regs);
     u32 seen = cur;
     if (reads_any_lane(t, in) || cur == NO_VERSION)
-        seen = rdna_op_encoding(in.op) == ENC_MIMG ? whole_quads(t, before) : ANY_LANE;
+        // shortcut: true of every program, but it changes most pixel shaders, which then compile again on
+        // every PC; drop the check along with another change that does.
+        seen = t.info->gfx7 && rdna_op_encoding(in.op) == ENC_MIMG ? whole_quads(t, before) : ANY_LANE;
     for (u32 r = 0; r < 256; r++)
         if (regs[r])
             live[r] = live_join(live[r], seen, before);
