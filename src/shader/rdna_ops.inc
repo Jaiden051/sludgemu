@@ -980,3 +980,11 @@ RDNA_OP(GLOBAL_ATOMIC_OR, GLOBAL, 58)
 RDNA_OP(GLOBAL_ATOMIC_XOR, GLOBAL, 59)
 RDNA_OP(GLOBAL_ATOMIC_INC, GLOBAL, 60)
 RDNA_OP(GLOBAL_ATOMIC_DEC, GLOBAL, 61)
+
+// --- GFX7 only ---------------------------------------------------------------------------------------
+// The decoder names these itself: other instructions have their opcodes in RDNA 2.
+RDNA_OP(V_MIN_LEGACY_F32, VOP2, RDNA_NO_OPCODE)
+RDNA_OP(V_MAX_LEGACY_F32, VOP2, RDNA_NO_OPCODE)
+RDNA_OP(V_LOG_CLAMP_F32, VOP1, RDNA_NO_OPCODE)
+RDNA_OP(V_RCP_CLAMP_F32, VOP1, RDNA_NO_OPCODE)
+RDNA_OP(V_RSQ_CLAMP_F32, VOP1, RDNA_NO_OPCODE)

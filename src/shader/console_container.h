@@ -32,13 +32,38 @@ struct ContainerSlot {
     bool pack2;
 };
 
+// A descriptor the code of a Direct3D 11 container reads, in the order of its place in the translated
+// program (ShaderInfo::gfx7_uses): resources by index, samplers by parameter. Entries of 8 dwords have two
+// slots: an image's second one is its view with the number format UNORM.
+enum ContainerUseKind : u8 {
+    CONTAINER_VIEW,
+    CONTAINER_SAMPLER,
+    CONTAINER_CONSTANTS,
+    CONTAINER_UNORDERED_VIEW = 4,
+};
+struct ContainerUse {
+    ContainerUseKind kind;
+    u8 reg;
+    u8 dim; // images: RdnaImageDim
+    bool image;
+    bool typed;   // buffers: read as elements of the view's format
+    bool address; // read for the memory its first two dwords point to alone
+    bool two_slots;
+};
+
+#define CONTAINER_MAX_USES 127 // their slots fit 8 bits
+
 struct ConsoleContainerShader {
     u8* object; // the decompressed shader object (owned: console_container_close)
     u32 object_size;
     u8* code; // machine code, inside `object`; pixel shader exports patched
-    u32 code_size; // with the image dimensions at its end (gfx7_images)
-    u8 gfx7;       // Xbox One objects: these two as ShaderInfo's
+    u32 code_size; // with the lists of gfx7_images and gfx7_uses at its end
+    u8 gfx7;       // Xbox One objects: these three as ShaderInfo's
     u8 gfx7_images;
+    u8 gfx7_uses;
+    u8 table_sgpr;                         // the first of the user SGPRs with the packed table's address
+    u8 table_slots;                        // of the resources
+    ContainerUse uses[CONTAINER_MAX_USES]; // gfx7_uses of them
     u8 user_sgprs;
     bool wave32;   // the code runs 32 lanes per wave (else 64)
     u16 vgpr_count;

@@ -348,7 +348,7 @@ static void record_undrawn(ConsolePipelineState* pso, const StreamPipeline& sp);
 
 // ShaderInfo::ps_db_shader_control for a pipeline: alpha to coverage takes pixels away after the program, which
 // the register's kill bit stands for.
-static u32 pixel_depth_control(u32 db_shader_control, const D3D12_BLEND_DESC& blend) {
+u32 console_pixel_depth_control(u32 db_shader_control, const D3D12_BLEND_DESC& blend) {
     const u32 kill_enable = 1u << 6;
     return blend.AlphaToCoverageEnable ? db_shader_control | kill_enable : db_shader_control;
 }
@@ -368,7 +368,7 @@ static void request_pixel_program(ConsolePipelineState* pso, const ConsoleSerial
     info.user_sgprs = g.ps_user_sgprs;
     info.ps_input_addr = g.ps_input_ena;
     info.ps_color_format = g.ps_color_format;
-    info.ps_db_shader_control = pixel_depth_control(g.db_shader_control, pso->fixed->blend);
+    info.ps_db_shader_control = console_pixel_depth_control(g.db_shader_control, pso->fixed->blend);
     if (mesh_link)
         memcpy(info.mesh_param_link, mesh_link, sizeof(info.mesh_param_link));
     pso->programs[1] = shader_program_get(ps.code, (u32)ps.code_size, info);
@@ -604,7 +604,7 @@ static void default_fixed_state(PipelineFixedState* f) {
     f->topology_type = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
 }
 
-static void input_layout(const D3D12_INPUT_LAYOUT_DESC& layout, PipelineFixedState* f) {
+void console_input_elements(const D3D12_INPUT_LAYOUT_DESC& layout, PipelineFixedState* f) {
     u32 next[D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT] = {};
     for (u32 i = 0; i < layout.NumElements && f->element_count < SHADER_MAX_VERTEX_ELEMENTS; i++) {
         const D3D12_INPUT_ELEMENT_DESC& e = layout.pInputElementDescs[i];
@@ -685,7 +685,7 @@ static bool read_stream(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, StreamPipe
         case STREAM_INPUT_LAYOUT: {
             D3D12_INPUT_LAYOUT_DESC layout;
             memcpy(&layout, p, sizeof(layout));
-            input_layout(layout, &out->fixed);
+            console_input_elements(layout, &out->fixed);
             out->layout = layout;
             break;
         }
@@ -723,8 +723,8 @@ static bool read_stream(const D3D12_PIPELINE_STATE_STREAM_DESC* desc, StreamPipe
 // Container vertex shaders leave loading their inputs to the driver's fetch subroutine, which loads
 // each input layout element the shader reads (matched by semantic) into four registers: inputs the code
 // never reads get none, so the ones it reads are packed in register order.
-static void fetch_layout(const D3D12_INPUT_LAYOUT_DESC& layout, const ConsoleContainerShader& vs,
-                         ShaderInfo* info) {
+void console_fetch_layout(const D3D12_INPUT_LAYOUT_DESC& layout, const ConsoleContainerShader& vs,
+                          ShaderInfo* info) {
     for (u32 i = 0; i < layout.NumElements && i < SHADER_MAX_VERTEX_ELEMENTS; i++) {
         const D3D12_INPUT_ELEMENT_DESC& e = layout.pInputElementDescs[i];
         for (u32 k = 0; e.SemanticName && k < vs.input_count; k++) {
@@ -746,7 +746,7 @@ static void fetch_layout(const D3D12_INPUT_LAYOUT_DESC& layout, const ConsoleCon
 }
 
 // The number type of each render target of `targets` (ShaderInfo::ps_integer_targets).
-static u16 integer_targets(const D3D12_RT_FORMAT_ARRAY& targets) {
+u16 console_integer_targets(const D3D12_RT_FORMAT_ARRAY& targets) {
     u16 mask = 0;
     u32 count = targets.NumRenderTargets < 8 ? targets.NumRenderTargets : 8;
     for (u32 i = 0; i < count; i++) {
@@ -792,8 +792,8 @@ static bool request_stream_pixel(ConsolePipelineState* pso, const StreamPipeline
     container_user_data(pso, ps, CONSOLE_FIRST_ROOT_SGPR_GRAPHICS, &info);
     info.ps_input_addr = ps.ps_input_addr;
     info.ps_color_format = ps.ps_color_format;
-    info.ps_db_shader_control = pixel_depth_control(ps.db_shader_control, sp.fixed.blend);
-    info.ps_integer_targets = integer_targets(sp.targets);
+    info.ps_db_shader_control = console_pixel_depth_control(ps.db_shader_control, sp.fixed.blend);
+    info.ps_integer_targets = console_integer_targets(sp.targets);
     pso->ps_integer_targets = info.ps_integer_targets;
     console_link_pixel_inputs(exporter, ps, &info);
     if (mesh_link) {
@@ -878,7 +878,7 @@ static bool request_stream_programs(ConsolePipelineState* pso, const StreamPipel
     info.vs_out_cntl = vs.vs_out_cntl;
     info.element_count = fixed.element_count;
     memcpy(info.elements, fixed.elements, sizeof(info.elements));
-    fetch_layout(sp.layout, vs, &info);
+    console_fetch_layout(sp.layout, vs, &info);
     pso->programs[0] = shader_program_get(vs.code, vs.code_size, info);
     bool rest = geometry ? request_stream_geometry(pso, sp, vs, why)
                          : request_stream_pixel(pso, sp, vs, nullptr, why);
@@ -928,6 +928,17 @@ static bool request_stream_mesh_programs(ConsolePipelineState* pso, const Stream
     return pixel && pso->programs[0] != nullptr;
 }
 
+void console_compute_launch(const ConsoleContainerShader& c, ShaderInfo* info) {
+    u32 rsrc2 = c.compute_rsrc2;
+    for (u32 i = 0; i < 3; i++)
+        info->threads[i] = c.threads[i];
+    info->group_id_mask =
+        (u8)((rsrc2 >> 7) & 7) | (u8)(((rsrc2 >> 10) & 1) << 3); // TGID_X/Y/Z_EN, TG_SIZE_EN
+    info->thread_id_count = (u8)(((rsrc2 >> 11) & 3) + 1);
+    info->lds_bytes = ((rsrc2 >> 15) & 0x1FF) * 512;
+    info->wave_size = c.wave32 ? 32 : 64;
+}
+
 // The program of a compute pipeline from its shader container.
 static bool request_compute_program(ConsolePipelineState* pso, const D3D12_SHADER_BYTECODE& cs, const char** why) {
     ConsoleContainerShader c;
@@ -944,13 +955,7 @@ static bool request_compute_program(ConsolePipelineState* pso, const D3D12_SHADE
     info.initial_float_mode = c.float_mode;
     info.has_initial_float_mode = true;
     container_user_data(pso, c, CONSOLE_FIRST_ROOT_SGPR_COMPUTE, &info);
-    u32 rsrc2 = c.compute_rsrc2;
-    for (u32 i = 0; i < 3; i++)
-        info.threads[i] = c.threads[i];
-    info.group_id_mask = (u8)((rsrc2 >> 7) & 7) | (u8)(((rsrc2 >> 10) & 1) << 3); // TGID_X/Y/Z_EN, TG_SIZE_EN
-    info.thread_id_count = (u8)(((rsrc2 >> 11) & 3) + 1);
-    info.lds_bytes = ((rsrc2 >> 15) & 0x1FF) * 512;
-    info.wave_size = c.wave32 ? 32 : 64;
+    console_compute_launch(c, &info);
     pso->programs[0] = shader_program_get(c.code, c.code_size, info);
     console_container_close(&c);
     return pso->programs[0] != nullptr;
@@ -1036,7 +1041,7 @@ HRESULT console_create_graphics_pipeline_state(ConsoleDevice*, const D3D12_GRAPH
     sp.fixed.sample_mask = desc->SampleMask;
     sp.fixed.rasterizer = desc->RasterizerState;
     sp.fixed.depth_stencil = desc->DepthStencilState;
-    input_layout(desc->InputLayout, &sp.fixed);
+    console_input_elements(desc->InputLayout, &sp.fixed);
     sp.fixed.strip_cut = desc->IBStripCutValue;
     sp.fixed.topology_type = desc->PrimitiveTopologyType;
     const char* why = nullptr;

@@ -13,6 +13,7 @@
 #include "common/profile.h"
 #include "common/thread_slot.h"
 #include "core/memory_internal.h"
+#include "core/thread_parking.h"
 
 MemoryState g_mem;
 
@@ -3349,7 +3350,11 @@ static LONG access_fault(EXCEPTION_POINTERS* ep) {
 // The faulting thread's last error is the title's: whatever handling the fault takes, it stays.
 static LONG CALLBACK on_access_fault(EXCEPTION_POINTERS* ep) {
     DWORD error = GetLastError();
-    LONG result = access_fault(ep);
+    LONG result;
+    {
+        ParkingDelay delay;
+        result = access_fault(ep);
+    }
     SetLastError(error);
     return result;
 }

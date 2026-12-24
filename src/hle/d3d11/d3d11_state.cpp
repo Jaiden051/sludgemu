@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "shader/console_container.h"
 
 static void* const* g_state_table;
 static void* const* g_depth_stencil_table;
@@ -55,8 +56,12 @@ static u32 next_id() {
 }
 
 static void shader_destroy(void* object) {
-    free(((D3d11Shader*)object)->code);
-    free(((D3d11Shader*)object)->slots);
+    D3d11Shader* s = (D3d11Shader*)object;
+    free(s->code);
+    free(s->slots);
+    if (s->machine_code)
+        console_container_close(s->machine_code);
+    free(s->machine_code);
 }
 static const D3d11Class k_shader_class = {"ID3D11Shader", k_child_iids, ARRAY_COUNT(k_child_iids),
                                           shader_destroy};

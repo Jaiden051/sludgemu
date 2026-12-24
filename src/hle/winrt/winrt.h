@@ -265,6 +265,8 @@ extern const WinRtClass g_core_classes[];
 extern const u32 g_core_class_count;
 extern const WinRtClass g_user_classes[];
 extern const u32 g_user_class_count;
+extern const WinRtClass g_network_classes[];
+extern const u32 g_network_class_count;
 extern const WinRtClass g_input_classes[];
 extern const u32 g_input_class_count;
 extern const WinRtClass g_package_classes[];

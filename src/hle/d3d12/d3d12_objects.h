@@ -226,6 +226,7 @@ struct ConsolePutBuffer {
 
 struct ConsoleDescriptorHeap;
 struct ConsoleRootSignature;
+struct ConsoleContainerShader;
 struct ViewKey;
 struct ConsoleFence;
 struct ConsolePipelineState;
@@ -974,6 +975,10 @@ u32 console_descriptor_place(ConsoleDescriptorHeap* heap, ConsoleCommandAllocato
 // Gives back the relocation ring space an allocator owns (it is being reset or destroyed).
 void console_allocator_release_relocations(ConsoleCommandAllocator* allocator);
 
+// The descriptor shadow (shader/translate.h) of a desktop resource heap with `visible_count` slots: its
+// buffer, where its records are for good and their GPU address. Null (logged) without memory.
+ID3D12Resource* console_create_shadow(u32 visible_count, u8** mapped, u64* gpu);
+
 HRESULT console_create_descriptor_heap(ConsoleDevice* device, const D3D12_DESCRIPTOR_HEAP_DESC* desc,
                                        REFIID iid, void** out);
 
@@ -1229,6 +1234,15 @@ struct ConsolePipelineState {
 };
 
 void console_pipeline_state_init();
+
+// Parts of a translated program's ShaderInfo, and the fixed state's vertex elements, from what a pipeline is
+// described with.
+void console_input_elements(const D3D12_INPUT_LAYOUT_DESC& layout, PipelineFixedState* fixed);
+void console_fetch_layout(const D3D12_INPUT_LAYOUT_DESC& layout, const ConsoleContainerShader& vs,
+                          ShaderInfo* info);
+u16 console_integer_targets(const D3D12_RT_FORMAT_ARRAY& targets);
+void console_compute_launch(const ConsoleContainerShader& cs, ShaderInfo* info);
+u32 console_pixel_depth_control(u32 db_shader_control, const D3D12_BLEND_DESC& blend);
 
 HRESULT console_create_graphics_pipeline_state(ConsoleDevice* device,
                                                const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID iid,

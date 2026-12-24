@@ -125,6 +125,17 @@ enum RawViewFit : u8 {
 };
 RawViewFit raw_view_range(u64 offset, u64 bytes, u64* first_dword, u32* dword_count);
 
+enum : u32 {
+    IMAGE_TYPE_1D = 8,
+    IMAGE_TYPE_2D = 9,
+    IMAGE_TYPE_3D = 10,
+    IMAGE_TYPE_CUBE = 11,
+    IMAGE_TYPE_1D_ARRAY = 12,
+    IMAGE_TYPE_2D_ARRAY = 13,
+    IMAGE_TYPE_2D_MSAA = 14,
+    IMAGE_TYPE_2D_MSAA_ARRAY = 15,
+};
+
 // A console image descriptor (8 dwords, the hardware layout) of a view of a texture, as the console
 // runtime makes it from the texture's console description, its address and the view's description (in
 // console format numbering): format, size, mip and slice range, type, component selects, swizzle mode.

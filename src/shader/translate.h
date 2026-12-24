@@ -141,6 +141,15 @@ struct Gfx7Image {
     u16 index;
 };
 
+// An entry of ShaderInfo::gfx7_uses: the dwords of the program's one packed table a descriptor takes, and
+// its place in the translated program's (root parameter, index in the table).
+struct Gfx7Use {
+    u8 at;
+    u8 dwords;
+    u8 parameter;
+    u8 index;
+};
+
 // Everything about the program that is not in its code.
 struct ShaderInfo {
     ShaderStage stage;
@@ -262,6 +271,11 @@ struct ShaderInfo {
     // Pixel shaders after a geometry shader: 1 + the parameter export holding the render target array index
     // (0: none), which the console gives them in the ancillary input.
     u8 ps_layer_param;
+    // Xbox One programs of Direct3D 11: their descriptors, of 4 or 8 dwords, are packed in one table whose
+    // address is in a pair of user SGPRs. The code ends, after gfx7_images, with gfx7_uses Gfx7Uses naming
+    // them. Resources are parameter 0, a table of 32-byte slots as elsewhere; each sampler has a parameter
+    // of its own past the user SGPRs, in user data only. Root parameters start at s0. 0 for others.
+    u8 gfx7_uses;
 
     // Add fields here only, zero for programs they don't concern: users then keep their stored programs and
     // pipelines (gpu/code_store.h).
@@ -342,6 +356,11 @@ struct InlineSampler {
 // The live desktop view is a typed buffer UAV of exactly R32_UINT or R32_SINT (signedness comes from
 // ShadowElement). A stride of 4 and integer values alone also describe packed formats like R16G16_UINT.
 #define SHADER_SHADOW_BUFFER_R32 (1u << 15)
+// In dword 1 of a GFX7 buffer descriptor, above the bits of an address: how the bytes of each dword
+// change places in loads and stores: 0 not at all, 3 only its halves.
+#define GFX7_BUFFER_SWAP_SHIFT 14
+#define GFX7_BUFFER_SWAP_16    1u // the bytes of each half
+#define GFX7_BUFFER_SWAP_32    2u // all four
 // Console byte offsets into heap buffers clamp to this before the bias is added: an offset this large is
 // out of bounds on both sides (desktop buffer views hold at most 2^29 bytes), and clamping keeps a negative
 // offset from wrapping into the bias bytes before the base.

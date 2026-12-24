@@ -67,6 +67,7 @@ set(SLUDGE_RUNTIME_SOURCES
     common/array.h
 
     core/title.h
+    core/thread_parking.cpp
     core/title.cpp
     core/memory.h
     core/memory.cpp
@@ -122,6 +123,7 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/winrt/core_application.cpp
     hle/winrt/user.cpp
     hle/winrt/input.cpp
+    hle/winrt/network.cpp
     hle/winrt/package.cpp
     hle/winrt/application_data.cpp
     hle/winrt/chat.cpp
@@ -233,6 +235,8 @@ set(SLUDGE_RUNTIME_SOURCES
     gpu/list_pool.cpp
     gpu/texture_untile.h
     gpu/texture_untile.cpp
+    gpu/x360_texture.h
+    gpu/x360_texture.cpp
     gpu/rt_structures.h
     gpu/rt_structures.cpp
     gpu/depth_plane_pass.cpp
@@ -308,6 +312,8 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/d3d11/d3d11_state.cpp
     hle/d3d11/d3d11_tables.cpp
     hle/d3d11/d3d11_tables.h
+    hle/d3d11/d3d11_translated.cpp
+    hle/d3d11/d3d11_translated.h
     hle/d3d11/d3d11_x.cpp
     hle/xfrontpaneldisplay/xfrontpaneldisplay.cpp
     hle/xgameruntime/runtime_api.h
@@ -402,10 +408,16 @@ sludge_shader(sludgemu gpu/shaders/present.hlsl vs_main vs_6_0 present_vs)
 sludge_shader(sludgemu gpu/shaders/present.hlsl ps_main ps_6_0 present_ps)
 sludge_shader(sludgemu gpu/shaders/mip.hlsl vs_main vs_6_0 mip_vs)
 sludge_shader(sludgemu gpu/shaders/mip.hlsl ps_main ps_6_0 mip_ps)
+sludge_shader(sludgemu gpu/shaders/float_10.hlsl ps_main ps_6_0 float_10_pack_ps PACK)
+sludge_shader(sludgemu gpu/shaders/float_10.hlsl ps_main ps_6_0 float_10_pack_samples_ps PACK SAMPLES)
+sludge_shader(sludgemu gpu/shaders/float_10.hlsl ps_main ps_6_0 float_10_unpack_ps)
+sludge_shader(sludgemu gpu/shaders/float_10.hlsl ps_main ps_6_0 float_10_unpack_samples_ps SAMPLES)
 sludge_shader(sludgemu gpu/shaders/untile.hlsl cs_main cs_6_0 untile_cs)
 sludge_shader(sludgemu gpu/shaders/untile.hlsl cs_main cs_6_0 untile_mixed_cs UNTILE_MIXED)
 sludge_shader(sludgemu gpu/shaders/untile.hlsl cs_retile cs_6_0 retile_uint_cs RETILE_UINT)
 sludge_shader(sludgemu gpu/shaders/untile.hlsl cs_retile cs_6_0 retile_float_cs RETILE_FLOAT)
+sludge_shader(sludgemu gpu/shaders/untile_x360.hlsl cs_main cs_6_0 untile_x360_cs)
+sludge_shader(sludgemu gpu/shaders/sample_count.hlsl cs_main cs_6_0 sample_count_cs)
 sludge_shader(sludgemu gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_cs)
 # As SHADER_EAGER_* in shader/translate.h (gpu/eager_units.cpp checks them).
 set(EAGER_DEFINES EAGER_GRANULES=4096 EAGER_BLOCKS=8192 EAGER_BLOCK_BYTES=131072 EAGER_SUMMARY=1056768

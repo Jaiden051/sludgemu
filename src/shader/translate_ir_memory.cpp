@@ -97,6 +97,24 @@ static void write_loaded(IrTranslator& x, const RdnaInst& in, u32 first, IrVal r
         ti_write_vgpr(x, in, first + i, ir_extract(x.m, ret, i));
 }
 
+// A dword loaded or stored through the buffer descriptor in `rsrc`, in the byte order the descriptor asks
+// for. Only packed tables' programs run with descriptors that can ask for one.
+// shortcut: atomics work on the dword as it is in memory, turn it around once a title has one.
+static IrVal swap_bytes(IrTranslator& x, u32 rsrc, IrVal v) {
+    if (!x.t.info->gfx7_uses)
+        return v;
+    IrVal mode = x.band(x.lshri(ti_sgpr_data(x, rsrc + 1), GFX7_BUFFER_SWAP_SHIFT), x.k(3));
+    IrVal bytes = x.bor(x.shli(x.band(v, x.k(0x00FF00FFu)), 8), x.band(x.lshri(v, 8), x.k(0x00FF00FFu)));
+    v = x.sel(x.lor(x.eq(mode, x.k(GFX7_BUFFER_SWAP_16)), x.eq(mode, x.k(GFX7_BUFFER_SWAP_32))), bytes, v);
+    IrVal halves = x.bor(x.shli(v, 16), x.lshri(v, 16));
+    return x.sel(x.icmp(IR_ICMP_UGE, mode, x.k(GFX7_BUFFER_SWAP_32)), halves, v);
+}
+
+// The high bits of the address in dword 1 of a buffer descriptor.
+static IrVal address_high(IrTranslator& x, IrVal d1) {
+    return x.band(d1, x.k(x.t.info->gfx7_uses ? (1u << GFX7_BUFFER_SWAP_SHIFT) - 1 : 0xFFFFu));
+}
+
 // The guard on EXEC around side effects and reads that may fault: none where every lane is known to run
 // (EXEC as at the start), whose writes fold to plain ones anyway. Returns whether one was opened.
 static bool begin_exec_guard(IrTranslator& x) {
@@ -128,10 +146,20 @@ static DxilResource raw_shape(bool read_write) {
     return view_shape(read_write, DXIL_KIND_RAW_BUFFER, DXIL_COMP_INVALID, 0);
 }
 
+// The slot of the resource descriptor in `reg`. An image with its number format set to UNORM has a view of
+// its own in the slot after (see descriptor_edit).
+static IrVal descriptor_slot(IrTranslator& x, u32 reg) {
+    IrVal address = ti_sgpr(x, reg);
+    Tag dword1 = sgpr_tag(x.t, reg + 1);
+    if (heap_loaded(dword1) && tag_payload(dword1) & HEAP_EDITED)
+        address = x.add(address, x.k(SHADER_SHADOW_DESCRIPTOR_BYTES));
+    return ti_heap_slot(x, address);
+}
+
 // The desktop view of the heap descriptor in `reg` (translated code holds its heap byte address; its slot
 // is bounded, see ti_heap_slot). Descriptors are in scalar registers: uniform indices.
 static IrVal heap_view(IrTranslator& x, u32 reg, const DxilResource& shape) {
-    IrVal slot = ti_heap_slot(x, ti_sgpr(x, reg));
+    IrVal slot = descriptor_slot(x, reg);
     if (x.view_cond != IR_NONE)
         slot = x.sel(x.view_cond, slot, x.k(SHADER_HEAP_NULL_SLOT));
     return ti_heap_handle(x, slot, shape, false);
@@ -141,7 +169,7 @@ static IrVal heap_view(IrTranslator& x, u32 reg, const DxilResource& shape) {
 // uniform read, invariant (one per descriptor where its uses are dominated). Found from the slot's index,
 // which the descriptor's handle takes too (the same value, numbered once).
 static IrVal shadow_kind_dword(IrTranslator& x, u32 reg) {
-    IrVal slot = ti_heap_slot(x, ti_sgpr(x, reg));
+    IrVal slot = descriptor_slot(x, reg);
     return ti_shadow_raw(x,
                          x.add(x.mul(slot, x.k(SHADER_SHADOW_RECORD_BYTES)), x.k(SHADER_SHADOW_KIND_OFFSET)));
 }
@@ -363,7 +391,7 @@ static IrVal region_kind_is_uav(IrTranslator& x, u32 reg, u32 block) {
 // Opens the branch on the slot's kind (`is_uav`): the current block is the read-write arm after it. The
 // arms annotate one handle (made here, where it dominates both; ir_optimize merges theirs into it).
 static void open_view_branch(IrTranslator& x, u32 reg, IrVal is_uav, IrBlock* read_only, IrBlock* join) {
-    IrVal slot = ti_heap_slot(x, ti_sgpr(x, reg));
+    IrVal slot = descriptor_slot(x, reg);
     x.dx(DXOP_CreateHandleFromHeap, IR_VOID, slot, x.kbool(false), x.kbool(false));
     IrBlock read_write = ir_block(x.m);
     *read_only = ir_block(x.m);
@@ -599,8 +627,7 @@ static void emit_element_run(IrTranslator& x, u32 reg, u32 first, u32 end) {
         return;
     }
     // The arms annotate one handle, made where it dominates them (ir_optimize merges theirs into it).
-    x.dx(DXOP_CreateHandleFromHeap, IR_VOID, ti_heap_slot(x, ti_sgpr(x, reg)), x.kbool(false),
-         x.kbool(false));
+    x.dx(DXOP_CreateHandleFromHeap, IR_VOID, descriptor_slot(x, reg), x.kbool(false), x.kbool(false));
     // Arms: float, integer, and for typed buffers 3-channel floats (SHADOW_ELEMENT_FLOAT3).
     IrBlock arms[3] = {ir_block(x.m), ir_block(x.m), ir_block(x.m)}, join = ir_block(x.m);
     u32 arm_count = buffers ? 3 : 2;
@@ -794,7 +821,7 @@ bool ti_emit_view_region(IrTranslator& x, u32 first, u32 block_end, u32* next) {
         // 5 blocks and 1 phi join instead of nested diamonds (9 blocks and 3 phi joins).
         IrVal element = shadow_element(x, reg);
         IrVal is_float = x.eq(element, x.k(SHADOW_ELEMENT_FLOAT));
-        IrVal slot = ti_heap_slot(x, ti_sgpr(x, reg));
+        IrVal slot = descriptor_slot(x, reg);
         x.dx(DXOP_CreateHandleFromHeap, IR_VOID, slot, x.kbool(false), x.kbool(false));
         IrVal key = x.bor(x.sel(is_uav, x.k(2), x.k(0)), x.sel(is_float, x.k(0), x.k(1)));
         IrBlock arms[4] = {ir_block(x.m), ir_block(x.m), ir_block(x.m), ir_block(x.m)};
@@ -1024,7 +1051,7 @@ static s32 pc_pool_of(Translator& t, const RdnaInst& in, bool* dynamic) {
         return -1;
     u32 rsrc = in.src[1].reg;
     if (in.op == OP_BUFFER_GL0_INV || in.op == OP_BUFFER_GL1_INV || in.mem.lds || in.mem.tfe ||
-        is_store(in.op) || is_buffer_atomic(in.op) || is_format_access(in.op) ||
+        is_store(in.op) || is_buffer_atomic(in.op) || (is_format_access(in.op) && in.enc != ENC_MTBUF) ||
         tag_kind(s.sgpr[(rsrc + 1) & 127]) == TAG_ROOT_HI || tag_kind(s.sgpr[rsrc & 127]) != TAG_PC)
         return -1;
     *dynamic = in.mem.idxen || in.mem.offen || is_scalar_register(in.src[2]);
@@ -1209,7 +1236,7 @@ static RuntimeDescriptor runtime_descriptor(IrTranslator& x, u32 rsrc) {
     RuntimeDescriptor d;
     IrVal d1 = ti_sgpr_data(x, rsrc + 1);
     d.lo = ti_sgpr_data(x, rsrc);
-    d.hi = x.band(d1, x.k(0xFFFFu));
+    d.hi = address_high(x, d1);
     d.stride = x.band(x.lshri(d1, 16), x.k(0x3FFFu));
     d.records = ti_sgpr_data(x, rsrc + 2);
     d.oob = x.band(x.lshri(ti_sgpr_data(x, rsrc + 3), 28), x.k(3));
@@ -1227,6 +1254,8 @@ static bool emit_directory_scalar_buffer(IrTranslator& x, const RdnaInst& in) {
     for (u32 i = 0; i < dwords; i++)
         in_range[i] = x.icmp(IR_ICMP_ULT, x.add(o, x.k(4 * i)), size);
     directory_read_dwords(x, lo, hi, dwords, in_range, x.kbool(true), values);
+    for (u32 i = 0; i < dwords; i++)
+        values[i] = swap_bytes(x, rsrc, values[i]);
     for (u32 i = 0; i < dwords; i++)
         ti_write_sgpr(x, in.dst[0], i, values[i]);
     return true;
@@ -1278,6 +1307,26 @@ static bool emit_scalar_memory(IrTranslator& x, const RdnaInst& in) {
     if (!buffer && heap_loaded(lo)) {
         translator_fail(t, "%s at 0x%x through a descriptor's address", rdna_op_name(in.op), in.offset);
         return false;
+    }
+    if (!buffer && tag_kind(lo) == TAG_HEAP && t.info->gfx7_uses) {
+        if (in.src[1].kind != OPND_SPECIAL || in.src[1].reg != SRC_NULL) {
+            translator_fail(t, "%s at 0x%x at a computed place in a packed table", rdna_op_name(in.op),
+                            in.offset);
+            return false;
+        }
+        IrVal table = ti_sgpr(x, base); // the destination may be over it
+        for (u32 i = 0; i < dwords; i++) {
+            u32 at = (u32)in.mem.offset / 4 + i;
+            const Gfx7Use* use = find_gfx7_use(t, at);
+            bool sampler = use && use->parameter;
+            u32 slot = sampler ? 16 : SHADER_SHADOW_DESCRIPTOR_BYTES;
+            IrVal first = !use      ? x.k(0)
+                          : sampler ? ti_user_data(x, t.info->parameters[use->parameter].sgpr)
+                                    : table;
+            ti_write_sgpr(x, in.dst[0], i,
+                          use ? x.add(first, x.k(use->index * slot + 4 * (at - use->at))) : first);
+        }
+        return true;
     }
     if (!buffer && tag_kind(lo) == TAG_HEAP) {
         note_table_reach(t, in);
@@ -1350,7 +1399,7 @@ static bool emit_scalar_memory(IrTranslator& x, const RdnaInst& in) {
                 ti_raw_load(x, handle, x.add(a, x.k(4 * i)), dword_mask(dwords - i < 4 ? dwords - i : 4));
         IrVal values[16];
         for (u32 i = 0; i < dwords; i++) {
-            IrVal v = ir_extract(x.m, ret[i / 4], i % 4);
+            IrVal v = swap_bytes(x, base, ir_extract(x.m, ret[i / 4], i % 4));
             values[i] =
                 bounds_unmodified ? v : x.sel(x.icmp(IR_ICMP_ULT, x.add(o, x.k(4 * i)), size), v, x.k(0));
         }
@@ -1503,6 +1552,8 @@ static bool emit_mtbuf_access(IrTranslator& x, const RdnaInst& in, IrVal handle,
             w[dw] = x.bor(w[dw], x.shli(enc, sh));
             bit_at += bits;
         }
+        for (u32 i = 0; i < dwords; i++)
+            w[i] = swap_bytes(x, in.src[1].reg, w[i]);
         bool guarded = guard_store && begin_exec_guard(x);
         ti_raw_store(x, handle, address, w, dword_mask(dwords));
         end_exec_guard(x, guarded);
@@ -1511,7 +1562,7 @@ static bool emit_mtbuf_access(IrTranslator& x, const RdnaInst& in, IrVal handle,
     IrVal ret = ti_raw_load(x, handle, address, dword_mask(dwords));
     IrVal words[4];
     for (u32 i = 0; i < dwords; i++)
-        words[i] = ir_extract(x.m, ret, i);
+        words[i] = swap_bytes(x, in.src[1].reg, ir_extract(x.m, ret, i));
     write_mtbuf_load(x, in, f, comps, d16, words);
     return true;
 }
@@ -1687,7 +1738,7 @@ static bool emit_heap_buffer_atomic(IrTranslator& x, const RdnaInst& in, u32 rsr
     IrVal kind = shadow_kind_dword(x, rsrc);
     IrVal key = x.band(kind, x.k(SHADER_SHADOW_BUFFER_R32 |
                                 (SHADER_SHADOW_ELEMENT_MASK << SHADER_SHADOW_ELEMENT_SHIFT)));
-    IrVal slot = ti_heap_slot(x, ti_sgpr(x, rsrc));
+    IrVal slot = descriptor_slot(x, rsrc);
     x.dx(DXOP_CreateHandleFromHeap, IR_VOID, slot, x.kbool(false), x.kbool(false));
     bool guarded = begin_exec_guard(x);
     IrBlock typed[2] = {ir_block(m), ir_block(m)}, raw = ir_block(m), join = ir_block(m);
@@ -1754,8 +1805,7 @@ static bool emit_heap_buffer_access(IrTranslator& x, const RdnaInst& in, bool re
                                                        : ELEMENT_ARM_FLOAT);
             return true;
         }
-        x.dx(DXOP_CreateHandleFromHeap, IR_VOID, ti_heap_slot(x, ti_sgpr(x, rsrc)), x.kbool(false),
-             x.kbool(false));
+        x.dx(DXOP_CreateHandleFromHeap, IR_VOID, descriptor_slot(x, rsrc), x.kbool(false), x.kbool(false));
         // Lazy VGPR writes stay out of the arms (as in emit_element_run): one arm's would stand for the
         // others' at the join, where it doesn't dominate.
         ti_flush_lazy_vgprs(x);
@@ -1784,13 +1834,39 @@ static bool emit_heap_buffer_access(IrTranslator& x, const RdnaInst& in, bool re
     if (store) {
         IrVal values[4];
         for (u32 i = 0; i < dwords; i++)
-            values[i] = ti_vgpr(x, in.dst[0].reg + i);
+            values[i] = swap_bytes(x, rsrc, ti_vgpr(x, in.dst[0].reg + i));
         bool guarded = begin_exec_guard(x);
         ti_raw_store(x, handle, address, values, dword_mask(dwords));
         end_exec_guard(x, guarded);
         return true;
     }
-    write_loaded(x, in, in.dst[0].reg, ti_raw_load(x, handle, address, dword_mask(dwords)), dwords);
+    IrVal ret = ti_raw_load(x, handle, address, dword_mask(dwords));
+    IrVal values[4];
+    for (u32 i = 0; i < dwords; i++)
+        values[i] = swap_bytes(x, rsrc, ir_extract(x.m, ret, i));
+    for (u32 i = 0; i < dwords; i++)
+        ti_write_vgpr(x, in, in.dst[0].reg + i, values[i]);
+    return true;
+}
+
+// The dwords an element of a formatted load has (its format in the instruction), and its components.
+static bool mtbuf_load_layout(IrTranslator& x, const RdnaInst& in, MtbufFmt* f, u32* comps, u32* dwords) {
+    if (!mtbuf_format_info(in.mem.format, f)) {
+        translator_fail(x.t, "%s with unsupported format %u at 0x%x", rdna_op_name(in.op), in.mem.format,
+                        in.offset);
+        return false;
+    }
+    *comps = (u32)(is_d16_format(in.op) ? in.op - OP_TBUFFER_LOAD_FORMAT_D16_X
+                                        : in.op - OP_TBUFFER_LOAD_FORMAT_X) +
+             1;
+    u32 bits = 0;
+    for (u32 i = 0; i < f->channels; i++)
+        bits += f->bits[i];
+    *dwords = (bits + 31) / 32;
+    if (*comps == 0 || *comps > 4 || *dwords == 0 || *dwords > 4) {
+        translator_fail(x.t, "%s at 0x%x: bad component count", rdna_op_name(in.op), in.offset);
+        return false;
+    }
     return true;
 }
 
@@ -1801,24 +1877,9 @@ static bool emit_directory_buffer(IrTranslator& x, const RdnaInst& in) {
     // A formatted load (its format in the instruction) reads its element's dwords, then decodes them.
     MtbufFmt f = {};
     u32 comps = 0;
-    bool d16 = false, formatted = in.enc == ENC_MTBUF;
-    if (formatted) {
-        if (!mtbuf_format_info(in.mem.format, &f)) {
-            translator_fail(x.t, "%s with unsupported format %u at 0x%x", rdna_op_name(in.op), in.mem.format,
-                            in.offset);
-            return false;
-        }
-        d16 = is_d16_format(in.op);
-        comps = (u32)(d16 ? in.op - OP_TBUFFER_LOAD_FORMAT_D16_X : in.op - OP_TBUFFER_LOAD_FORMAT_X) + 1;
-        u32 bits = 0;
-        for (u32 i = 0; i < f.channels; i++)
-            bits += f.bits[i];
-        dwords = (bits + 31) / 32;
-        if (comps == 0 || comps > 4 || dwords == 0 || dwords > 4) {
-            translator_fail(x.t, "%s at 0x%x: bad component count", rdna_op_name(in.op), in.offset);
-            return false;
-        }
-    }
+    bool formatted = in.enc == ENC_MTBUF;
+    if (formatted && !mtbuf_load_layout(x, in, &f, &comps, &dwords))
+        return false;
     u32 voffset_reg = vaddr + (in.mem.idxen ? 1 : 0);
     RuntimeDescriptor d = runtime_descriptor(x, rsrc);
     IrVal index = in.mem.idxen ? ti_vgpr_data(x, vaddr) : x.k(0);
@@ -1837,13 +1898,52 @@ static bool emit_directory_buffer(IrTranslator& x, const RdnaInst& in) {
                             x.sel(unchecked, x.ne(d.records, x.k(0)), structured));
     }
     directory_read_dwords(x, lo, hi, dwords, in_range, ti_exec_cond(x), values);
+    for (u32 i = 0; i < dwords; i++)
+        values[i] = swap_bytes(x, rsrc, values[i]);
     if (formatted) {
-        write_mtbuf_load(x, in, f, comps, d16, values);
+        write_mtbuf_load(x, in, f, comps, is_d16_format(in.op), values);
         return true;
     }
     for (u32 i = 0; i < dwords; i++)
         ti_write_vgpr(x, in, in.dst[0].reg + i, values[i]);
     return true;
+}
+
+// Pixel shaders load values that are the same for a whole wave into their parameter memory, a dword for each
+// lane of EXEC, and read them back with an operand (LDS_DIRECT) from any lane. Desktop waves have other
+// lanes, so the load only keeps what lanes load from, and reads load the dword of the lane that wrote it.
+static bool emit_direct_load(IrTranslator& x, const RdnaInst& in) {
+    Translator& t = x.t;
+    u32 rsrc = in.src[1].reg, m0 = 0, d3 = 0;
+    // Lane n's address: its number is an index (dword 3's bit 23) and its place in the memory is dword n.
+    if (t.info->stage != SHADER_PIXEL || in.op != OP_BUFFER_LOAD_DWORD || in.mem.offen || in.mem.idxen ||
+        in.mem.tfe || in.mem.offset || !sgpr_constant(t.tags, SRC_M0, &m0) || m0 ||
+        !sgpr_constant(t.tags, rsrc + 3, &d3) || !(d3 >> 23 & 1) || !descriptor_readable(t, rsrc)) {
+        translator_fail(t, "%s at 0x%x into LDS in a way not translated", rdna_op_name(in.op), in.offset);
+        return false;
+    }
+    RuntimeDescriptor d = runtime_descriptor(x, rsrc);
+    IrVal lo, hi;
+    address_sum(x, d.lo, d.hi, 0, soffset(x, in, 2), &lo, &hi);
+    ir_var_write(x.m, x.direct[0], lo);
+    ir_var_write(x.m, x.direct[1], hi);
+    ir_var_write(x.m, x.direct[2], d.stride);
+    return true;
+}
+
+IrVal ti_direct_read(IrTranslator& x) {
+    Translator& t = x.t;
+    u32 m0 = 0;
+    if (t.info->stage != SHADER_PIXEL || !sgpr_constant(t.tags, SRC_M0, &m0) || m0 >> 16 != 2 || m0 % 4) {
+        translator_fail(t,
+                        "LDS read as an operand in a way not translated"); // dwords (2) at known places are
+        return x.k(0);
+    }
+    IrVal lo, hi, value;
+    address_sum(x, ir_var_read(x.m, x.direct[0]), ir_var_read(x.m, x.direct[1]), 0,
+                x.mul(x.k((m0 & 0xFFFF) / 4), ir_var_read(x.m, x.direct[2])), &lo, &hi);
+    directory_read_dwords(x, lo, hi, 1, nullptr, ti_exec_cond(x), &value);
+    return value;
 }
 
 // The byte offset of an indexed access through the heap buffer descriptor in `rsrc` (index * stride +
@@ -1904,8 +2004,10 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
             return false;
         return ti_emit_vertex_fetch(x, in, tag_payload(lo)); // vertex shaders only (fails elsewhere)
     }
-    if (in.mem.lds || in.mem.tfe) {
-        translator_fail(t, "buffer access with LDS or TFE at 0x%x", in.offset);
+    if (in.mem.lds)
+        return emit_direct_load(x, in);
+    if (in.mem.tfe) {
+        translator_fail(t, "buffer access with TFE at 0x%x", in.offset);
         return false;
     }
     bool store = is_store(in.op);
@@ -2057,13 +2159,24 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
             // The title address the write reached: the view's base (the console descriptor's, as the
             // shadow holds it while the slot is unchanged) plus the write's offset in the view.
             IrVal lo, hi;
-            address_sum(x, ti_sgpr_data(x, rsrc), x.band(ti_sgpr_data(x, rsrc + 1), x.k(0xFFFFu)), 0, written_at,
+            address_sum(x, ti_sgpr_data(x, rsrc), address_high(x, ti_sgpr_data(x, rsrc + 1)), 0, written_at,
                         &lo, &hi);
             mark_eager(x, lo, hi, written_bytes, write_exec);
         }
         return !t.failed;
     }
-    if (!store && !atomic && !format && tag_kind(lo) == TAG_PC) {
+    if (!store && !atomic && (!format || in.enc == ENC_MTBUF) && tag_kind(lo) == TAG_PC) {
+        MtbufFmt f = {};
+        u32 comps = 0;
+        if (format && !mtbuf_load_layout(x, in, &f, &comps, &dwords))
+            return false;
+        auto write = [&](const IrVal* values) {
+            if (format)
+                write_mtbuf_load(x, in, f, comps, d16, values);
+            for (u32 i = 0; i < dwords && !format; i++)
+                ti_write_vgpr(x, in, in.dst[0].reg + i, values[i]);
+            return true;
+        };
         s32 pool = in.mem.addr64 ? register_code_pool(t) : register_pc_pool(t, rsrc);
         if (pool >= 0 && in.mem.addr64) { // the descriptor's size doesn't bound these
             IrVal at = x.add(x.add(ti_sgpr(x, rsrc), voffset), x.k((u32)in.mem.offset));
@@ -2071,9 +2184,7 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
             IrVal values[4];
             if (!pc_values(x, in, pool, index, dwords, values))
                 return false;
-            for (u32 i = 0; i < dwords; i++)
-                ti_write_vgpr(x, in, in.dst[0].reg + i, values[i]);
-            return true;
+            return write(values);
         }
         if (pool >= 0) {
             IrVal offset = x.add(x.add(voffset, x.k((u32)in.mem.offset)), soffset(x, in, 2));
@@ -2081,9 +2192,7 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
             IrVal values[4];
             if (!pc_values(x, in, pool, x.lshri(x.add(x.mul(index, stride), offset), 2), dwords, values))
                 return false;
-            for (u32 i = 0; i < dwords; i++)
-                ti_write_vgpr(x, in, in.dst[0].reg + i, values[i]);
-            return true;
+            return write(values);
         }
         pool = reads_code_pool(t, rsrc) ? register_code_pool(t) : -1;
         if (pool >= 0) {
@@ -2092,9 +2201,7 @@ static bool emit_buffer(IrTranslator& x, const RdnaInst& in) {
             IrVal values[4];
             if (!code_pool_values(x, in, pool, rsrc, x.add(x.mul(index, stride), offset), dwords, values))
                 return false;
-            for (u32 i = 0; i < dwords; i++)
-                ti_write_vgpr(x, in, in.dst[0].reg + i, values[i]);
-            return true;
+            return write(values);
         }
     }
     // A descriptor the program put together: its memory through the address directory.
@@ -2853,10 +2960,14 @@ static bool emit_image(IrTranslator& x, const RdnaInst& in) {
             return emit_image(x, cube);
         }
     }
-    // Texel offsets: 6-bit signed fields at bits 0, 8 and 16 of a register whose value is known.
+    // Texel offsets: 6-bit signed fields at bits 0, 8 and 16 of a register whose value is known: to the tags,
+    // or to the module, where a write under a wider EXEC than this one's replaced the register.
     if (form.offset) {
-        u32 value;
-        if (!vgpr_constant(t.tags, addr.regs[a.offset_at], &value)) {
+        u64 value;
+        u32 known;
+        if (vgpr_constant(t.tags, addr.regs[a.offset_at], &known)) {
+            value = known;
+        } else if (!ir_const_value(x.m, ti_vgpr(x, addr.regs[a.offset_at]), &value)) {
             translator_fail(t, "%s at 0x%x with non-constant texel offsets", rdna_op_name(in.op), in.offset);
             return false;
         }

@@ -394,6 +394,8 @@ static void set_tag(TagState& s, const RdnaOperand& o, u32 part, Tag t) {
     if (o.kind == OPND_SGPR || (o.kind == OPND_SPECIAL && o.reg < 128 && o.reg != SRC_NULL)) {
         u32 reg = (o.reg + part) & 127;
         s.sgpr[reg] = t;
+        if (s.exec_saved == reg + 1 || s.exec_saved == reg)
+            s.exec_saved = 0;
         s.constant_known[reg / 64] &= ~(1ull << (reg % 64));
         s.sampler_known[reg / 64] &= ~(1ull << (reg % 64));
         s.sampler_conflict[reg / 64] &= ~(1ull << (reg % 64));
@@ -452,11 +454,11 @@ static bool is_scalar_value_reg(const RdnaOperand& o, u32 part = 0) {
     if (o.kind == OPND_SGPR)
         return true;
     u32 reg = o.reg + part;
-    return o.kind == OPND_SPECIAL && reg >= SRC_VCC_LO && reg <= SRC_VCC_HI;
+    return o.kind == OPND_SPECIAL && ((reg >= SRC_VCC_LO && reg <= SRC_VCC_HI) || reg == SRC_M0);
 }
 
 // The value of an integer operand known at translation time: literals (zero-extended for 64-bit
-// operations), inline integers (sign-extended), and SGPRs and VCC holding constants.
+// operations), inline integers (sign-extended), and SGPRs, VCC and M0 holding constants.
 static bool constant_of(const TagState& s, const RdnaOperand& o, u32 part, u32* value) {
     switch (o.kind) {
     case OPND_LITERAL:
@@ -848,7 +850,8 @@ static Tag merged_tag(Tag a, Tag b, bool converting = false) {
     if (la && lb && !same_table(a, b))
         parameter = HEAP_NO_TABLE;
     u32 payload = ((pa | pb) & 1) | parameter << 1 | HEAP_LOADED | ((pa | pb) & HEAP_MODIFIED);
-    if (!la || !lb || ((pa ^ pb) & 1))
+    payload |= pa & pb & HEAP_EDITED;
+    if (!la || !lb || ((pa ^ pb) & (1 | HEAP_EDITED)))
         payload |= HEAP_MODIFIED;
     return make_tag(TAG_HEAP, payload);
 }
@@ -932,6 +935,16 @@ static bool compares_sampler_descriptors(const TagState& s, const RdnaInst& in) 
             return false;
     }
     return true;
+}
+
+bool descriptor_edit(const Translator& t, const TagState& s, const RdnaInst& in) {
+    if (!t.info->gfx7_uses || (in.op != OP_S_AND_B32 && in.op != OP_S_OR_B32))
+        return false;
+    Tag tag = tag_of(s, in.src[0]);
+    u32 value = 0, heap = in.op == OP_S_AND_B32 ? HEAP_RESOURCES : HEAP_SAMPLERS;
+    return heap_loaded(tag) && (tag_payload(tag) & (1 | HEAP_MODIFIED)) == heap &&
+           constant_of(s, in.src[1], 0, &value) &&
+           value == (heap == HEAP_RESOURCES ? GFX7_IMAGE_UNORM_MASK : GFX7_SAMPLER_TRUNCATION);
 }
 
 bool copies_tags(const Translator& t, const TagState& s, const RdnaInst& in, u32 inst_idx) {
@@ -1287,10 +1300,35 @@ void tags_transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 ins
         }
     }
     // A new EXEC: vector constants written from now on hold only in its lanes (see vgpr_constant).
+    const RdnaOperand& src = in.src[0];
+    bool move = in.op == (t.wave32 ? OP_S_MOV_B32 : OP_S_MOV_B64);
     if (writes_exec(in)) {
+        bool whole = in.dst[0].kind == OPND_SPECIAL && in.dst[0].reg == SRC_EXEC_LO;
+        bool saved = whole && s.exec_saved && src.kind == OPND_SGPR && src.reg + 1 == s.exec_saved;
+        u32 version = inst_idx != ~0u ? inst_idx + 1 : 0x7FFFFFFFu;
+        if (saved && move) {
+            // The saved EXEC again: what was written in its whole quads was written in its lanes.
+            version = s.exec_saved_version;
+            for (u32 r = 0; r < 256 && s.exec_quads; r++)
+                if (s.vgpr_exec[r] == s.exec_version)
+                    s.vgpr_exec[r] = version;
+        }
+        s.exec_quads = saved && in.op == (t.wave32 ? OP_S_WQM_B32 : OP_S_WQM_B64);
         s.exec_full = false;
-        s.exec_version = inst_idx != ~0u ? inst_idx + 1 : 0x7FFFFFFFu;
+        s.exec_version = version;
+    } else if (move && in.dst[0].kind == OPND_SGPR && src.kind == OPND_SPECIAL && src.reg == SRC_EXEC_LO) {
+        s.exec_saved = in.dst[0].reg + 1;
+        s.exec_saved_version = s.exec_version;
+        s.exec_quads = false;
     }
+}
+
+const Gfx7Use* find_gfx7_use(const Translator& t, u32 at) {
+    const Gfx7Use* uses = (const Gfx7Use*)(t.code + t.code_size + t.info->gfx7_images * sizeof(Gfx7Image));
+    for (u32 i = 0; i < t.info->gfx7_uses; i++)
+        if (at - uses[i].at < uses[i].dwords)
+            return &uses[i];
+    return nullptr;
 }
 
 // The tag of a root parameter's user data dword.
@@ -1478,8 +1516,12 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
         }
         set_constant(s, in.dst[0], 0, in.offset + 4);
         set_constant(s, in.dst[0], 1, 0u);
-        if (t.info->gfx7) // it comes back with the address of the root data in memory there
+        if (t.info->gfx7_uses) { // it comes back with the packed table's address
+            set_tag(s, in.dst[0], 0, make_tag(TAG_HEAP, HEAP_RESOURCES));
+            set_descriptor(s, in.dst[0], 0, 0);
+        } else if (t.info->gfx7) { // with the address of the root data in memory
             set_tag(s, in.dst[0], 0, make_tag(TAG_USER_DATA, 0));
+        }
         for (u32 i = 0; i < t.info->element_count; i++)
             for (u32 c = 0; c < t.info->fetch_components[i]; c++) {
                 u32 r = (t.info->fetch_vgpr[i] + c) & 255;
@@ -1594,6 +1636,12 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
     case OP_V_ADD3_U32: {
         clear_spill(t, s, in.dst[0], 0);
         Tag a = tag_of(s, in.src[0]), b = tag_of(s, in.src[1]);
+        if (descriptor_edit(t, s, in)) {
+            u32 descriptor = descriptor_of(s, in.src[0]);
+            set_tag(s, in.dst[0], 0, a | HEAP_EDITED);
+            set_descriptor(s, in.dst[0], 0, descriptor);
+            return;
+        }
         if (tag_kind(a) == TAG_MASK || tag_kind(b) == TAG_MASK) {
             bool keep_mask = !native_wave64(t) && (in.op == OP_S_AND_B32 || in.op == OP_S_OR_B32);
             set_tag(s, in.dst[0], 0, keep_mask ? make_tag(TAG_MASK, 0) : TAG_NONE);
@@ -1695,6 +1743,18 @@ static void transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 i
         // Loads through a loaded descriptor read the memory it points to: plain values (emission fails
         // on them).
         bool null_soffset = in.src[1].kind == OPND_SPECIAL && in.src[1].reg == SRC_NULL;
+        if (tag_kind(base) == TAG_HEAP && !heap_loaded(base) && t.info->gfx7_uses && null_soffset) {
+            for (u32 i = 0; i < in.dst[0].count; i++) {
+                u32 at = (u32)in.mem.offset / 4 + i;
+                const Gfx7Use* use = find_gfx7_use(t, at);
+                set_tag(s, in.dst[0], i,
+                        use ? (Tag)(parameter_tag(t.info->parameters[use->parameter], use->parameter, 0) |
+                                    HEAP_LOADED)
+                            : TAG_NONE);
+                set_descriptor(s, in.dst[0], i, use ? use->index : NO_DESCRIPTOR);
+            }
+            return;
+        }
         if (tag_kind(base) == TAG_HEAP && !heap_loaded(base)) {
             // Descriptors from the heap: each register holds its own byte address.
             result = (Tag)(base | HEAP_LOADED);
@@ -1855,6 +1915,11 @@ static bool tags_merge(const Translator& t, TagState& into, const TagState& from
         into.exec_version = joined;
         changed = true;
     }
+    if (into.exec_saved && (into.exec_saved != from.exec_saved || into.exec_quads != from.exec_quads ||
+                            into.exec_saved_version != from.exec_saved_version)) {
+        into.exec_saved = 0;
+        changed = true;
+    }
     // Sampler constants and slot indices first, while the tags still tell what each register holds.
     changed |= samplers_merge(into, from);
     for (u32 i = 0; i < 128; i++)
@@ -1972,7 +2037,8 @@ static void tags_entry(const Translator& t, const ShaderInfo& info, TagState& s)
         const UserDataParameter& p = info.parameters[i];
         for (u32 part = 0; part < 2; part++) {
             Tag tag = parameter_tag(p, i, part);
-            if (tag == TAG_NONE || (info.gfx7 && p.sgpr + part >= CONSOLE_GFX7_USER_SGPRS))
+            if (tag == TAG_NONE ||
+                (info.gfx7 && p.sgpr + part >= (info.gfx7_uses ? info.user_sgprs : CONSOLE_GFX7_USER_SGPRS)))
                 continue;
             s.sgpr[p.sgpr + part] = tag;
             if (tag_kind(tag) == TAG_HEAP)
@@ -1988,9 +2054,9 @@ static void tags_entry(const Translator& t, const ShaderInfo& info, TagState& s)
         // Geometry pipelines: the driver's own table, which says where the wave's ring starts (0 here).
         s.sgpr[8] = make_tag(TAG_VB_TABLE, 0);
         s.sgpr[9] = make_tag(TAG_VB_TABLE, 1);
-    } else if (info.gfx7) {
+    } else if (info.gfx7 && !info.gfx7_uses) {
         s.sgpr[0] = make_tag(TAG_USER_DATA, 0);
-    } else if (info.stage == SHADER_VERTEX) {
+    } else if (info.stage == SHADER_VERTEX && !info.gfx7) {
         s.sgpr[0] = make_tag(TAG_VB_TABLE, 0);
         s.sgpr[1] = make_tag(TAG_VB_TABLE, 1);
     }
@@ -3563,7 +3629,7 @@ bool translate_prepare(Translator& t, const void* code, u32 size, const ShaderIn
     t.out = out;
     t.code = (const u8*)code;
     t.code_tag = shader_code_tag(code, size);
-    size -= info.gfx7_images * (u32)sizeof(Gfx7Image);
+    size -= info.gfx7_images * (u32)sizeof(Gfx7Image) + info.gfx7_uses * (u32)sizeof(Gfx7Use);
     t.code_size = size;
     t.keep_exec_guards = keep_exec_guards;
     bool ok = decode_program(code, size, info.gfx7 != 0, info.stage == SHADER_VERTEX && info.es_item_dwords,

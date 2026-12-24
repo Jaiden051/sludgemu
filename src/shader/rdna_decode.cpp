@@ -26,6 +26,8 @@ static RdnaOp g_sop2[128], g_sopk[32], g_sop1[256], g_sopc[128], g_sopp[128], g_
 static RdnaOp g_vop2[64], g_vop1[256], g_vopc[256], g_vop3[1024], g_vop3p[128], g_vintrp[4];
 static RdnaOp g_ds[256], g_mubuf[256], g_mtbuf[16], g_mimg[256], g_global[128];
 
+#define RDNA_NO_OPCODE 0xFFFF
+
 static const struct {
     const char* name;
     RdnaEncoding enc;
@@ -49,6 +51,8 @@ void rdna_init() {
         name[n] = 0;
         g_ops[op] = {name, k_op_table[i].enc, k_op_table[i].opcode};
         u16 code = k_op_table[i].opcode;
+        if (code == RDNA_NO_OPCODE)
+            continue;
         switch (k_op_table[i].enc) {
         case ENC_SOP2:
             g_sop2[code] = op;
@@ -734,6 +738,19 @@ static void decode_mimg(Reader& r, u32 w, u32 w1, RdnaInst* in) {
     }
 }
 
+// GFX7 typed buffer instructions name the sizes and the type of the channels apart: RDNA 2's number for both
+// (see mtbuf_format_info), 0 for none.
+static u8 gfx7_buffer_format(u32 data, u32 number) {
+    static const u8 k_first[] = {0, 1, 7, 14, 20, 23, 30, 37, 44, 50, 56, 62, 65, 72, 75};
+    if (data == 0 || data >= ARRAY_COUNT(k_first) || number == 6)
+        return 0;
+    u32 count = data == 14 ? 3 : k_first[data + 1] - k_first[data];
+    u32 at = number == 7 ? 6 : number;
+    if (count == 3) // 32-bit channels are integers or floats
+        at = number >= 4 ? at - 4 : count;
+    return at < count ? (u8)(k_first[data] + at) : 0;
+}
+
 static void decode_buffer(Reader& r, u32 w, u32 w1, RdnaInst* in, bool typed, bool gfx7) {
     RdnaMemory& m = in->mem;
     m.offset = (s32)bits(w, 0, 12);
@@ -748,8 +765,8 @@ static void decode_buffer(Reader& r, u32 w, u32 w1, RdnaInst* in, bool typed, bo
     u8 data = 1;
     if (typed) {
         in->enc = ENC_MTBUF;
-        in->op = g_mtbuf[bits(w, 16, 3) | (bits(w1, 21, 1) << 3)];
-        m.format = (u8)bits(w, 19, 7);
+        in->op = g_mtbuf[bits(w, 16, 3) | (gfx7 ? 0 : bits(w1, 21, 1) << 3)];
+        m.format = gfx7 ? gfx7_buffer_format(bits(w, 19, 4), bits(w, 23, 3)) : (u8)bits(w, 19, 7);
         data = (u8)((in->op - OP_TBUFFER_LOAD_FORMAT_X) % 4 + 1);
         if (in->op >= OP_TBUFFER_LOAD_FORMAT_D16_X)
             data = (u8)((data + 1) / 2); // two 16-bit components per register
@@ -792,7 +809,8 @@ static void decode_buffer(Reader& r, u32 w, u32 w1, RdnaInst* in, bool typed, bo
     }
     if (m.tfe)
         data++;
-    in->dst[0] = vgpr(bits(w1, 8, 8), data);
+    if (!m.lds) // the load's value goes there instead
+        in->dst[0] = vgpr(bits(w1, 8, 8), data);
     in->src[0] = vgpr(bits(w1, 0, 8), (m.offen && m.idxen) || m.addr64 ? 2 : 1);
     if (!m.offen && !m.idxen)
         in->src[0].kind = OPND_NONE; // no address VGPR ("off"): the field is not read
@@ -888,7 +906,7 @@ static void decode_flat(u32 w, u32 w1, RdnaInst* in) {
 // --- GFX7 --------------------------------------------------------------------------------------------
 
 // GFX7 numbers its two-operand vector instructions differently, and has more of them in VOP2.
-// v_min_legacy_f32, v_max_legacy_f32 (13, 14) and v_cvt_pkaccum_u8_f32 (44) have no RDNA 2 instruction.
+// v_cvt_pkaccum_u8_f32 (44) is not decoded.
 static const RdnaOp k_gfx7_vop2[64] = {
     OP_V_CNDMASK_B32,
     OP_V_READLANE_B32,
@@ -903,8 +921,8 @@ static const RdnaOp k_gfx7_vop2[64] = {
     OP_V_MUL_HI_I32_I24,
     OP_V_MUL_U32_U24,
     OP_V_MUL_HI_U32_U24,
-    OP_INVALID,
-    OP_INVALID,
+    OP_V_MIN_LEGACY_F32,
+    OP_V_MAX_LEGACY_F32,
     OP_V_MIN_F32,
     OP_V_MAX_F32,
     OP_V_MIN_I32,
@@ -956,9 +974,32 @@ static void swap_shift_operands(RdnaInst* in) {
     in->src[1] = value;
 }
 
+static RdnaOp gfx7_vop1_op(u32 opcode) {
+    switch (opcode) {
+    case 0x26:
+        return OP_V_LOG_CLAMP_F32;
+    case 0x28:
+        return OP_V_RCP_CLAMP_F32;
+    case 0x2C:
+        return OP_V_RSQ_CLAMP_F32;
+    default:
+        return g_vop1[opcode];
+    }
+}
+
+// GFX7 compares that write EXEC write their destination too.
+static void gfx7_exec_compare(RdnaInst* in, RdnaOperand mask) {
+    if (rdna_op_encoding(in->op) != ENC_VOPC || !name_has(in->op, "_cmpx_"))
+        return;
+    in->dst[0] = special(SRC_EXEC_LO, 2);
+    in->dst[1] = mask;
+}
+
 static RdnaOp gfx7_vop3_op(u32 opcode) {
     if (opcode >= 0x100 && opcode < 0x140)
         return k_gfx7_vop2[opcode - 0x100];
+    if (opcode >= 0x180)
+        return gfx7_vop1_op(opcode - 0x180);
     switch (opcode) {
     case 0x161:
         return OP_V_LSHLREV_B64;
@@ -979,6 +1020,7 @@ static void decode_gfx7_vop3(Reader& r, u32 w, u32 w1, RdnaInst* in) {
     // The clamp bit is where RDNA 2 has operand selects.
     u32 fields = is_vop3b(op) ? bits(w, 0, 15) : bits(w, 0, 11) | bits(w, 11, 1) << 15;
     decode_vop3(r, fields, w1, op, in);
+    gfx7_exec_compare(in, source(r, bits(w, 0, 8), 2));
     if (opcode == 0x106)
         in->src[2] = in->dst[0];
     if (is_gfx7_forward_shift(opcode))
@@ -1022,7 +1064,7 @@ bool rdna_decode(const u32* code, u32 code_dwords, u32 offset, RdnaInst* in, boo
         u32 t7 = w >> 25;
         if (t7 == 0x3F) { // VOP1
             in->enc = ENC_VOP1;
-            in->op = g_vop1[bits(w, 9, 8)];
+            in->op = gfx7 ? gfx7_vop1_op(bits(w, 9, 8)) : g_vop1[bits(w, 9, 8)];
             if (in->op) {
                 Widths wd = op_widths(in->op);
                 if (!vop1_no_source(in->op)) {
@@ -1039,12 +1081,12 @@ bool rdna_decode(const u32* code, u32 code_dwords, u32 offset, RdnaInst* in, boo
             if (in->op) {
                 Widths wd = op_widths(in->op);
                 bool cmpx = name_has(in->op, "_cmpx_");
-                if (cmpx && gfx7)
-                    return false; // shortcut: writes VCC as well as EXEC there; add when a program has one
                 in->dst[0] = special(cmpx ? SRC_EXEC_LO : SRC_VCC_LO, 2);
                 in->src[0] = source(r, bits(w, 0, 9), wd.src[0]);
                 in->src[1] = vgpr(bits(w, 9, 8), wd.src[1]);
                 in->num_src = 2;
+                if (gfx7)
+                    gfx7_exec_compare(in, special(SRC_VCC_LO, 2));
                 vop_extension(r, in, bits(w, 0, 9));
             }
         } else { // VOP2
@@ -1110,9 +1152,8 @@ bool rdna_decode(const u32* code, u32 code_dwords, u32 offset, RdnaInst* in, boo
     } else {
         u32 t6 = w >> 26;
         r.extra = 2;
-        // GFX7 has no VOP3P. shortcut: typed buffer and flat instructions are refused; add when a program
-        // has one.
-        if (gfx7 && (t6 == 0x33 || t6 == 0x35 || t6 == 0x37 || t6 == 0x3A || t6 == 0x3D))
+        // GFX7 has no VOP3P. shortcut: flat instructions are refused; add when a program has one.
+        if (gfx7 && (t6 == 0x33 || t6 == 0x35 || t6 == 0x37 || t6 == 0x3D))
             return false;
         switch (t6) {
         case 0x3D:

@@ -13,6 +13,7 @@
 // name the frames holding the loop end and start and the subframes within them.
 
 #include <windows.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "common/log.h"
@@ -102,6 +103,7 @@ static struct {
     Stream* streams; // one per context
     u32 enabled[MAX_CONTEXTS / 32];
     bool halted;          // by the control register
+    bool big_endian;      // samples go out in the Xbox 360's byte order, by the output register
     const u32* registers; // nullptr until a title asks for them
 } g_xma = {SRWLOCK_INIT};
 
@@ -275,12 +277,26 @@ static u32 first_frame(const InputBuffer& in, u32 pos) {
     return pos + (((u32)(h[0] & 3) << 13) | ((u32)h[1] << 5) | (h[2] >> 3));
 }
 
+// Whether frames start at or after `pos` in its packet, whose header counts those that start in it.
+static bool frames_left(const InputBuffer& in, u32 pos) {
+    u32 packet_start = pos / PACKET_BITS * PACKET_BITS;
+    u32 frames = in.data[packet_start / 8] >> 2;
+    for (u32 at = first_frame(in, packet_start + HEADER_BITS); frames && at < pos; frames--) {
+        u32 length = read_bits15(in, at);
+        at = advance(in, at, length ? length : 1);
+    }
+    return frames != 0;
+}
+
 // Whether a frame starts at `pos`, or only padding follows to the end of the packet: a length of
-// all ones, or too few bits for a length field without the next packet continuing a frame.
+// all ones, zeros after the packet's last frame, or too few bits for a length field without the next packet
+// continuing a frame.
 static bool frame_starts(const InputBuffer& in, u32 pos) {
     u32 left = (pos / PACKET_BITS + 1) * PACKET_BITS - pos;
-    if (left >= 15)
-        return read_bits15(in, pos) != FINAL_FRAME;
+    if (left >= 15) {
+        u32 length = read_bits15(in, pos);
+        return length != FINAL_FRAME && (length || frames_left(in, pos));
+    }
     u32 next = next_packet(in, pos);
     return next < in.bits && first_frame(in, next) != next;
 }
@@ -476,9 +492,12 @@ static void run_context(u32 index) {
             continue;
         }
         while (st->next < st->end && free >= subframe_blocks) {
-            const u8* src = (const u8*)(st->pcm + st->next * SUBFRAME_SAMPLES * channels);
-            for (u32 b = 0; b < subframe_blocks; b++, write = (write + 1) % blocks)
-                memcpy(ring + (usize)write * BLOCK_BYTES, src + (usize)b * BLOCK_BYTES, BLOCK_BYTES);
+            const u16* src = (const u16*)(st->pcm + st->next * SUBFRAME_SAMPLES * channels);
+            for (u32 b = 0; b < subframe_blocks; b++, write = (write + 1) % blocks) {
+                u16* dst = (u16*)(ring + (usize)write * BLOCK_BYTES);
+                for (u32 i = 0; i < BLOCK_BYTES / sizeof(u16); i++, src++)
+                    dst[i] = g_xma.big_endian ? _byteswap_ushort(*src) : *src;
+            }
             free -= subframe_blocks;
             st->next++;
         }
@@ -547,9 +566,12 @@ u32 xma_take(u32 index, u32 count, s16 (*out)[2], u32* channels) {
 
 #define REGISTER_BYTES   4096u
 #define REGISTER_CONTROL 0x004u // bit 0: decode
+#define REGISTER_OUTPUT  0x020u // OUTPUT_BIG_ENDIAN: the Xbox 360's byte order, for its emulated titles
 #define REGISTER_ENABLE  0x140u // from here on a bit per context, which act where they are 1
 #define REGISTER_DISABLE 0x240u
 #define REGISTER_CLEAR   0x280u
+
+#define OUTPUT_BIG_ENDIAN 0x60u // always set together
 
 // Titles stop a context to look at it and start it again where it was: the decoder goes on then. The
 // context's fields that name the position, and the format.
@@ -587,6 +609,8 @@ static void write_register(u32 offset, u32 value) {
     AcquireSRWLockExclusive(&g_xma.lock);
     if (offset == REGISTER_CONTROL)
         g_xma.halted = !(value & 1);
+    if (offset == REGISTER_OUTPUT)
+        g_xma.big_endian = (value & OUTPUT_BIG_ENDIAN) == OUTPUT_BIG_ENDIAN;
     static const u32 k_groups[] = {REGISTER_ENABLE, REGISTER_DISABLE, REGISTER_CLEAR};
     for (u32 group : k_groups)
         if (offset >= group && offset < group + MAX_CONTEXTS / 8)

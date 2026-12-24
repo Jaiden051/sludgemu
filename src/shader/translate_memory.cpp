@@ -49,8 +49,11 @@ DescriptorOrigin descriptor_origin(const Translator& t, u32 reg, u32 dwords, u32
         // Arithmetic on a loaded dword gives a plain value (see carried).
         if (!heap_loaded(tag))
             return ORIGIN_MODIFIED;
+        // Edits are of one dword of images and one of samplers.
+        if (tag_payload(tag) & HEAP_EDITED && (heap == HEAP_SAMPLERS ? i != 0 : i != 1 || dwords != 8))
+            return ORIGIN_MODIFIED;
         // The same table; the same slot where known.
-        if ((tag & ~HEAP_MODIFIED) != (first & ~HEAP_MODIFIED) ||
+        if (((tag ^ first) & ~(HEAP_MODIFIED | HEAP_EDITED)) ||
             (slot != NO_DESCRIPTOR && d != NO_DESCRIPTOR && d != slot))
             return ORIGIN_ASSEMBLED;
         if (tag_payload(tag) & HEAP_MODIFIED)

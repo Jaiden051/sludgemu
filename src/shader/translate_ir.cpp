@@ -329,7 +329,8 @@ IrVal ti_register_data(IrTranslator& x, Tag tag, IrVal raw, bool vector) {
     // the first record instead (as in register_data).
     if (vector)
         raw = x.sel(ti_exec_cond(x), raw, x.k(0));
-    return ti_shadow_dword(x, raw);
+    IrVal value = ti_shadow_dword(x, raw);
+    return payload & HEAP_EDITED ? x.band(value, x.k(GFX7_IMAGE_UNORM_MASK)) : value;
 }
 
 IrVal ti_sgpr_data(IrTranslator& x, u32 reg) {
@@ -393,6 +394,8 @@ static IrVal operand_u32(IrTranslator& x, const RdnaOperand& o, OperandType type
         case SRC_EXEC_HI:
         case SRC_M0:
             return ti_sgpr_data(x, o.reg + part);
+        case SRC_LDS_DIRECT:
+            return ti_direct_read(x);
         case SRC_NULL:
             return x.k(0);
         case SRC_SCC:

@@ -379,6 +379,17 @@ static u64 canonical(const RangeSlot* s, u64 va, bool backed) {
     return CANON_FRAME | ((u64)id << MEM_PAGE_SHIFT) | (va & (MEM_PAGE_SIZE - 1));
 }
 
+// The address listeners hear of for title address `va`: they find what a shifted range shows only through
+// the range it shows it from. No locks held.
+static u64 reported_address(u64 va) {
+    AcquireSRWLockShared(&g_mem.range_lock);
+    const RangeSlot* s = find_range_locked((const void*)va);
+    if (s && s->info.flags & MEM_RANGE_SHIFTED)
+        va += s->shift;
+    ReleaseSRWLockShared(&g_mem.range_lock);
+    return va;
+}
+
 static int compare_spans(const void* a, const void* b) {
     u64 x = ((const Span*)a)->start, y = ((const Span*)b)->start;
     return x < y ? -1 : x > y ? 1 : 0;
@@ -2024,9 +2035,9 @@ void mem_end_write_watches(const void* base, u64 size) {
     ReleaseSRWLockShared(&g_mem.range_lock);
     report_writes(reports);
     if (access_ended && g_track.access_listener)
-        g_track.access_listener(start, end - start, false);
+        g_track.access_listener(reported_address(start), end - start, false);
     for (u32 i = 0; i < taken_count && g_track.taken_listener; i++)
-        g_track.taken_listener((const void*)taken[i]);
+        g_track.taken_listener((const void*)reported_address(taken[i]));
     free(taken);
 }
 
@@ -2040,6 +2051,11 @@ void mem_flush_taken_pages(const void* base, u64 size) {
     SmallList<u64, 16> taken;
     AcquireSRWLockShared(&g_mem.range_lock);
     const RangeSlot* s = find_range_locked(base);
+    if (s && s->info.flags & MEM_RANGE_SHIFTED) {
+        start += s->shift;
+        end += s->shift;
+        s = find_range_locked((const void*)start);
+    }
     if (s) {
         u64 range_end = (u64)s->info.base + s->info.size;
         if (end > range_end)
@@ -2288,7 +2304,7 @@ static bool end_access_watch(u64 addr, bool read) {
         return false;
     take_or_give((const void*)page, HOST_PAGE, false, ACCESS);
     if (g_track.access_listener) // after the watch ended: one armed again on hearing of it stays
-        g_track.access_listener(addr, 1, read);
+        g_track.access_listener(reported_address(addr), 1, read);
     return true;
 }
 
@@ -2317,7 +2333,7 @@ bool tracking_access_fault(u64 addr, u32* range_flags) {
         LOG_E("memory", "access to a taken page at %p with nobody to give it back", (void*)addr);
         return false;
     }
-    g_track.taken_listener((const void*)addr); // gives the page back; the access is retried
+    g_track.taken_listener((const void*)reported_address(addr)); // gives the page back; the access is retried
     return true;
 }
 
@@ -2737,7 +2753,8 @@ bool tracking_write_fault(EXCEPTION_POINTERS* ep, u64 addr, bool* was_taken, u32
             LOG_E("memory", "access to a taken page at %p with nobody to give it back", (void*)addr);
             return false;
         }
-        g_track.taken_listener((const void*)addr); // gives the page back; the access is retried
+        g_track.taken_listener(
+            (const void*)reported_address(addr)); // gives the page back; the access is retried
         if (was_taken)
             *was_taken = true;
         return true;
@@ -3093,9 +3110,11 @@ static void expect_device_writes_impl(HANDLE done, MemDevicePollFn is_done, MemD
         memcpy(g.spans, spans, spans_bytes);
     u32 ai = 0, fi = 0;
     for (u32 i = 0; i < count; i++) {
-        const MemSpan& sp = spans[i];
+        MemSpan& sp = g.spans[i];
         if (!sp.size)
             continue;
+        if (!sp.frames)
+            sp.base = reported_address(sp.base);
         if (sp.frames) {
             // Frame-run length, saturated so a near-UINT64_MAX size cannot wrap to a short run.
             u64 page_count = sp.size / MEM_PAGE_SIZE + (sp.size % MEM_PAGE_SIZE != 0);

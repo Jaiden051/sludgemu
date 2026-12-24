@@ -734,7 +734,7 @@ D3D12_SHADER_RESOURCE_VIEW_DESC whole_texture_srv(const D3D12_RESOURCE_DESC1& r)
     return d;
 }
 
-static D3D12_UNORDERED_ACCESS_VIEW_DESC whole_texture_uav(const D3D12_RESOURCE_DESC1& r) {
+D3D12_UNORDERED_ACCESS_VIEW_DESC whole_texture_uav(const D3D12_RESOURCE_DESC1& r) {
     D3D12_UNORDERED_ACCESS_VIEW_DESC d = {};
     if (r.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
         d.ViewDimension = is_array(r) ? D3D12_UAV_DIMENSION_TEXTURE1DARRAY : D3D12_UAV_DIMENSION_TEXTURE1D;
@@ -1273,7 +1273,7 @@ static ID3D12Resource* texture_srv(ConsoleDevice* self, const ConsoleResource* r
 
 void write_texture_srv(ConsoleDevice* self, ConsoleResource* resource,
                        const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, f32 min_lod,
-                       D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+                       D3D12_CPU_DESCRIPTOR_HANDLE dest, bool translated) {
     const ConsoleResource* r = console_resource_backing(resource);
     D3D12_SHADER_RESOURCE_VIEW_DESC d = desc ? *desc : whole_texture_srv(r->desc);
     if (d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D)
@@ -1286,7 +1286,7 @@ void write_texture_srv(ConsoleDevice* self, ConsoleResource* resource,
         d.TextureCube.ResourceMinLODClamp = min_lod;
     else if (d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY)
         d.TextureCubeArray.ResourceMinLODClamp = min_lod;
-    bool cube = d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE;
+    bool cube = !translated && d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURECUBE;
     srv_cube_as_array(&d); // what cubes are checked as
     ID3D12Resource* desktop = texture_srv(self, r, &d);
     if (cube && desktop) {

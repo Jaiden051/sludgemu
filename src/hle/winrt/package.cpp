@@ -303,6 +303,28 @@ static IInspectable* product_statics(REFIID iid) {
     return iid == __uuidof(ProductStaticsInterface) ? &s_statics : nullptr;
 }
 
+// Windows.Xbox.Media.Capture.ApplicationClipCapture: whether the console records what is played. Nothing is
+// recorded here, so either is done at once.
+MIDL_INTERFACE("82845b56-3150-4058-947a-b567537de0c2")
+ClipCaptureStaticsInterface : public IInspectable {
+    virtual HRESULT STDMETHODCALLTYPE Allow(WinRtAsyncInterface** action) = 0; // our names
+    virtual HRESULT STDMETHODCALLTYPE Prevent(WinRtAsyncInterface** action) = 0;
+};
+
+struct ClipCaptureStatics : WinRtObject<ClipCaptureStaticsInterface> {
+    ClipCaptureStatics() : WinRtObject(L"Windows.Xbox.Media.Capture.ApplicationClipCapture") {}
+    HRESULT STDMETHODCALLTYPE Allow(WinRtAsyncInterface** action) override {
+        *action = new WinRtAsync(nullptr);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Prevent(WinRtAsyncInterface** action) override { return Allow(action); }
+};
+
+static IInspectable* clip_capture_statics(REFIID iid) {
+    static ClipCaptureStatics s_statics;
+    return iid == __uuidof(ClipCaptureStaticsInterface) ? &s_statics : nullptr;
+}
+
 static PackageStatics g_package_statics;
 static TransferWatcherStatics g_watcher_statics;
 static TransferManagerStatics g_manager_statics;
@@ -327,5 +349,6 @@ const WinRtClass g_package_classes[] = {
      content_manager_activate},
     {L"Windows.Xbox.Services.XboxLiveConfiguration", live_configuration_statics, nullptr},
     {L"Windows.Xbox.ApplicationModel.Store.Product", product_statics, nullptr},
+    {L"Windows.Xbox.Media.Capture.ApplicationClipCapture", clip_capture_statics, nullptr},
 };
 const u32 g_package_class_count = ARRAY_COUNT(g_package_classes);

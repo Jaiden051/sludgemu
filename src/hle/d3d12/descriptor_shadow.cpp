@@ -65,17 +65,6 @@ BufferViewPlan buffer_marker_plan(u32 type_word) {
 //   6, 7   counters and compression metadata
 // Multisampled images keep log2 of the sample count where others have mip levels.
 
-enum : u32 {
-    IMAGE_TYPE_1D = 8,
-    IMAGE_TYPE_2D = 9,
-    IMAGE_TYPE_3D = 10,
-    IMAGE_TYPE_CUBE = 11,
-    IMAGE_TYPE_1D_ARRAY = 12,
-    IMAGE_TYPE_2D_ARRAY = 13,
-    IMAGE_TYPE_2D_MSAA = 14,
-    IMAGE_TYPE_2D_MSAA_ARRAY = 15,
-};
-
 // Border color swizzles: where the border color's alpha and colors go, given the component selects.
 enum : u32 {
     BORDER_XYZW = 0,

@@ -66,6 +66,7 @@ struct ClassTable {
 static const ClassTable k_tables[] = {
     {g_core_classes, &g_core_class_count},
     {g_user_classes, &g_user_class_count},
+    {g_network_classes, &g_network_class_count},
     {g_input_classes, &g_input_class_count},
     {g_package_classes, &g_package_class_count},
     {g_chat_classes, &g_chat_class_count},

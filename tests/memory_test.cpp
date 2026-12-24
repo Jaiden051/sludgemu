@@ -3262,6 +3262,37 @@ static void test_shifted_view() {
     CHECK(g_write_reports == 1 && a[2 * PAGE + 0x1000] == 7);
     CHECK(page_writable(a + PAGE) && page_writable(v + PAGE - 0x1000) &&
           page_writable(v + 3 * PAGE - 0x2000));
+    // What listeners hear of is the address in the range it shows.
+    static const void* s_taken;
+    static u64 s_device;
+    MemWriteListener on_device = [](u64 base, u64, MemWriteKind kind) {
+        if (kind == MEM_DEVICE_WROTE)
+            s_device = base;
+    };
+    mem_set_taken_listener([](const void* addr) {
+        s_taken = addr;
+        mem_give_pages((const void*)ALIGN_DOWN((u64)addr, (u64)PAGE), PAGE);
+    });
+    CHECK(mem_take_pages(a + PAGE, PAGE));
+    CHECK(((volatile u8*)v)[PAGE + 8] == a[PAGE + 0x1008] && s_taken == a + PAGE + 0x1008);
+    CHECK(mem_take_pages(a + PAGE, PAGE));
+    ((volatile u8*)v)[PAGE + 16] = 1;
+    CHECK(s_taken == a + PAGE + 0x1010);
+    CHECK(mem_take_pages(a + PAGE, PAGE));
+    mem_end_write_watches(v + PAGE, 1);
+    CHECK(s_taken == a + PAGE + 0x1000);
+    CHECK(mem_take_pages(a + PAGE, PAGE));
+    s_taken = nullptr;
+    mem_flush_taken_pages(v + PAGE, 1);
+    CHECK(s_taken == a + PAGE + 0x1000);
+    mem_set_taken_listener(nullptr);
+    mem_add_write_listener(on_device);
+    HANDLE done = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+    MemSpan span = {(u64)v + PAGE, 0x1000};
+    mem_expect_device_writes(done, &span, 1);
+    mem_poll_device_writes();
+    CHECK(s_device == (u64)a + PAGE + 0x1000);
+    mem_remove_write_listener(on_device);
     mem_remove_write_listener(on_write);
 }
 
@@ -4885,6 +4916,7 @@ void test_table_layout();
 void test_pixel_link();
 void test_launch();
 void test_pad_script();
+void test_thread_parking();
 void test_task_queue();
 void test_hid_pad();
 void test_user();
@@ -5024,6 +5056,7 @@ int main(int argc, char** argv) {
     test_pixel_link();
     test_launch();
     test_pad_script();
+    test_thread_parking();
     test_task_queue();
     test_hid_pad();
     test_user();

@@ -43,6 +43,7 @@ add_executable(sludgemu_tests
     placed_targets_test.cpp
     launch_test.cpp
     pad_script_test.cpp
+    thread_parking_test.cpp
     task_queue_test.cpp
     hid_pad_test.cpp
     user_test.cpp
@@ -71,6 +72,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/common/str.cpp
     ${PROJECT_SOURCE_DIR}/src/core/memory.cpp
     ${PROJECT_SOURCE_DIR}/src/core/memory_tracking.cpp
+    ${PROJECT_SOURCE_DIR}/src/core/thread_parking.cpp
     ${PROJECT_SOURCE_DIR}/src/core/title.cpp
     ${PROJECT_SOURCE_DIR}/src/core/vfs.cpp
     ${PROJECT_SOURCE_DIR}/src/core/store_patch.cpp

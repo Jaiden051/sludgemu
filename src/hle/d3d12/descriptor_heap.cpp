@@ -2146,7 +2146,7 @@ static void shared_shadow_give(u64 offset) {
 // where its records start in it, and its GPU address. Records up to SHADER_HEAP_NULL_SLOT's are readable,
 // and that one stays zero (see SHARED_SHADOW_BYTES): a heap's own buffer holds them, as records past
 // visible_count are never written.
-static ID3D12Resource* create_shadow(u32 visible_count, u8** mapped, u64* gpu) {
+ID3D12Resource* console_create_shadow(u32 visible_count, u8** mapped, u64* gpu) {
     u64 own = (u64)visible_count * SHADER_SHADOW_RECORD_BYTES;
     u64 offset;
     bool fits_shared = own <= SHARED_SHADOW_LARGEST;
@@ -4644,7 +4644,7 @@ HRESULT console_create_descriptor_heap(ConsoleDevice* device, const D3D12_DESCRI
     u8* shadow_cpu = nullptr;
     u64 shadow_gpu = 0;
     if (visible && d.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-        shadow = create_shadow(visible_count, &shadow_cpu, &shadow_gpu);
+        shadow = console_create_shadow(visible_count, &shadow_cpu, &shadow_gpu);
         if (!shadow) {
             if (cpu)
                 cpu->Release();

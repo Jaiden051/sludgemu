@@ -6,6 +6,7 @@
 
 #include <windows.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "hle/audio/apu.h"
@@ -25,7 +26,7 @@ const Field kSizeRead0 = {0, 0, 12}, kNumLoops = {0, 12, 8}, kValidBuffer = {0, 
             kLoopSubframeSkip = {1, 17, 3}, kNumChannels = {1, 29, 1}, kValidWrite = {1, 31, 1},
             kOffsetRead = {2, 0, 26}, kLoopStart = {3, 0, 26}, kLoopEnd = {4, 0, 26},
             kCurrentBuffer = {4, 31, 1}, kPtrRead0 = {5, 0, 32}, kPtrWrite = {7, 0, 32},
-            kWriteRead = {9, 0, 5};
+            kWriteRead = {9, 0, 5}, kSampleRate = {1, 27, 2}, kParserError = {3, 26, 5};
 
 u32 get(const u32* c, Field f) {
     return f.bits == 32 ? c[f.word] : (c[f.word] >> f.shift) & ((1u << f.bits) - 1);
@@ -250,6 +251,47 @@ bool make_frame(TestFrame* f, u32 channels, bool small_blocks) {
     return false;
 }
 
+// The output register's Xbox 360 byte order: the same samples with their bytes swapped.
+void test_byte_order() {
+    static TestFrame frame;
+    CHECK(make_frame(&frame, 1, false));
+    memset(g_arena, 0, sizeof(g_arena));
+    put_header(g_arena + kInput, 1, 0);
+    memcpy(g_arena + kInput + 4, frame.data, frame.bits / 8);
+    u32* c = (u32*)(g_arena + kContexts);
+    volatile u32* registers = (volatile u32*)xma_registers();
+    const s16* ring = (const s16*)(g_arena + kRing);
+    s16 plain[XMA_FRAME_SAMPLES];
+    for (u32 order = 0; order < 2; order++) {
+        set(c, kCurrentBuffer, 0);
+        set(c, kPtrRead0, kInput);
+        set(c, kSizeRead0, 1);
+        set(c, kValidBuffer, 1);
+        set(c, kOffsetRead, 0);
+        set(c, kSampleRate, 3);
+        set(c, kPtrWrite, kRing);
+        set(c, kSizeWrite, 6);
+        set(c, kOffsetWrite, 0);
+        set(c, kValidWrite, 1);
+        xma_set_contexts(c, 1);
+        registers[8] = order ? 0x60 : 0;
+        registers[0x140 / 4] = 1;
+        xma_run();
+        // The zeros after the only frame the packet's header counts are padding.
+        CHECK(!get(c, kValidBuffer) && !get(c, kParserError));
+        bool same = true, sound = false;
+        for (u32 i = 0; i < 4 * 128; i++) {
+            if (!order)
+                plain[i] = ring[i];
+            same &= (u16)ring[i] == (order ? _byteswap_ushort((u16)plain[i]) : (u16)plain[i]);
+            sound |= plain[i] != 0;
+        }
+        CHECK(same && sound);
+    }
+    registers[8] = 0;
+    xma_set_contexts(nullptr, 0);
+}
+
 // Loop points skip one subframe of the frame they start in, because only that one needs the frame
 // before: the rest decodes the same whatever came first.
 void test_frame_overlap() {
@@ -415,6 +457,7 @@ void test_xma() {
     test_registers();
     test_imdct();
     test_decoder_fuzz();
+    test_byte_order();
     test_frame_overlap();
     test_buffer();
     test_cut_frame();

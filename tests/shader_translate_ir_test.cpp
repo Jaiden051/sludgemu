@@ -523,6 +523,39 @@ static const u32 k_gfx7_image[] = {
     END,
 };
 
+// A packed table at s[0:1] with the descriptor of a buffer, which is written and read.
+static const u32 k_gfx7_byte_order[] = {
+    0xc0820100,             // s_load_dwordx4 s[4:7], s[0:1], 0x0
+    0xe0702000, 0x80010000, // buffer_store_dword v0, v0, s[4:7], 0 idxen
+    0xe0302000, 0x80010100, // buffer_load_dword v1, v0, s[4:7], 0 idxen
+    0xe0702004, 0x80010100, // buffer_store_dword v1, v0, s[4:7], 0 idxen offset:4
+    END,
+};
+
+// The offset of a sample, written in the whole quads of the EXEC it runs with (s[40:41]).
+static const u32 k_offset_in_quads[] = {
+    0xbe8c0302,             // s_mov_b32 s12, s2
+    0xbe8d0380,             // s_mov_b32 s13, 0
+    0xf40c0406, 0xfa000000, // s_load_dwordx8 s[16:23], s[12:13], 0x0
+    0xb0200092,             // s_movk_i32 s32, 0x92
+    0x92219682,             // s_bfm_b32 s33, 2, 22
+    0xbea203ff, 0x14500000, // s_mov_b32 s34, 0x14500000
+    0xbea30380,             // s_mov_b32 s35, 0
+    0x7e020d00,             // v_cvt_f32_u32_e32 v1, v0
+    0x34040082,             // v_lshlrev_b32_e32 v2, 2, v0
+    0xbf8cc07f,             // s_waitcnt lgkmcnt(0)
+    0xbefe0391,             // s_mov_b32 exec_lo, 17
+    0xbea8047e,             // s_mov_b64 s[40:41], exec
+    0xbefe0a28,             // s_wqm_b64 exec, s[40:41]
+    0x7e0a0283,             // v_mov_b32_e32 v5, 3
+    0x7e0c0301,             // v_mov_b32_e32 v6, v1
+    0x7e0e0301,             // v_mov_b32_e32 v7, v1
+    0xbefe0428,             // s_mov_b64 exec, s[40:41]
+    0xf0dc0f08, 0x01040405, // image_sample_lz_o v[4:7], v[5:7], s[16:23], s[32:35] dmask:0xf dim:2D
+    0xbf8c3f70,             // s_waitcnt vmcnt(0)
+    STORE_V4,   END,
+};
+
 static bool translate_with(IrModule* ir, const u32* code, u32 size, const ShaderInfo& info, bool stub_memory,
                            IrShaderDesc* desc, TranslatedShader* out, Text* dump, bool precise = false,
                            ShaderTarget target = {32, 32}) {
@@ -624,6 +657,34 @@ static void test_gfx7(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out, T
     // An image the list doesn't have.
     program.image.index = 1;
     CHECK(!translate_with(ir, program.code, sizeof(program), info, false, &desc, &out, &dump));
+
+    // Loads and stores turn the bytes around as the descriptor asks.
+    info = wave64_info();
+    info.gfx7 = info.gfx7_uses = 1;
+    info.user_sgprs = 2;
+    info.parameter_count = 1;
+    info.parameters[0].kind = USER_DATA_RESOURCE_TABLE;
+    info.parameters[0].dwords = 2;
+    struct {
+        u32 code[ARRAY_COUNT(k_gfx7_byte_order)];
+        Gfx7Use use;
+    } packed;
+    memcpy(packed.code, k_gfx7_byte_order, sizeof(k_gfx7_byte_order));
+    packed.use = {0, 4, 0, 0};
+    CHECK(translate_with(ir, packed.code, sizeof(packed), info, false, &desc, &out, &dump));
+    CHECK(count(dump, "0xFF00FF") == 12); // two for each dword of both halves of the wave
+}
+
+static void test_offset_in_quads(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out, Text& dump) {
+    u32 code[ARRAY_COUNT(k_offset_in_quads)];
+    memcpy(code, k_offset_in_quads, sizeof(code));
+    CHECK(translate_with(ir, code, sizeof(code), memory_info(64), false, &desc, &out, &dump));
+    CHECK(count(dump, "i32 3, i32 0, i32 undef") == 2); // both halves of the wave
+    // Lanes of another EXEC may have another offset.
+    for (u32& dword : code)
+        if (dword == 0xbefe0428)
+            dword = 0xbefe04c1; // s_mov_b64 exec, -1
+    CHECK(!translate_with(ir, code, sizeof(code), memory_info(64), false, &desc, &out, &dump));
 }
 
 static void test_memory(IrModule* ir, IrShaderDesc& desc, TranslatedShader& out, Text& dump) {
@@ -1816,6 +1877,7 @@ void test_shader_translate_ir() {
     CHECK(translate(ir, with_ds_nop, sizeof(with_ds_nop), false, &desc, &out, &dump));
     CHECK(count(dump, "rawBufferStore") == 2 && count(dump, "@lds") == 0);
     test_gfx7(ir, desc, out, dump);
+    test_offset_in_quads(ir, desc, out, dump);
     test_memory(ir, desc, out, dump);
     test_heap_buffer_atomics(ir, desc, out, dump);
     test_write_miss_hoist_and_dedup(ir, desc, out, dump);

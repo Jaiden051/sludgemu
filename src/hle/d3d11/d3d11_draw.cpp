@@ -1,24 +1,33 @@
 // Direct3D 11 state, draws, dispatches and copies. The shaders' containers hold the standard bytecode beside
 // the hardware's, so the desktop driver takes them as they are: pipelines, root signatures and descriptors
-// are the desktop's own, recorded on the desktop list of the context's console list. The title binds
-// resources by the hardware's descriptors, which are read when a draw or dispatch needs them.
+// are the desktop's own, recorded on the desktop list of the context's console list. Those that hold the
+// hardware's alone are translated (d3d11_translated.h). The title binds resources by the hardware's
+// descriptors, which are read when a draw or dispatch needs them.
 
 #include "hle/d3d11/d3d11_objects.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "common/array.h"
 #include "common/log.h"
 #include "core/memory.h"
+#include "gpu/address_directory.h"
 #include "gpu/formats.h"
 #include "gpu/gpu.h"
 #include "gpu/graphics_pipeline.h"
 #include "gpu/page_tables.h"
 #include "gpu/pipeline_book.h"
+#include "hle/d3d11/d3d11_translated.h"
 #include "hle/d3d12/barriers.h"
 #include "hle/d3d12/views.h"
 #include "shaders/mip_ps.h"
+#include "shaders/float_10_pack_ps.h"
+#include "shaders/float_10_pack_samples_ps.h"
+#include "shaders/float_10_unpack_ps.h"
+#include "shaders/float_10_unpack_samples_ps.h"
+#include "shaders/sample_count_cs.h"
 #include "shaders/mip_vs.h"
 
 // The numbers fast resource setters name stages by.
@@ -54,7 +63,8 @@ struct Parameter {
     u8 stage;
     u8 slot;
     bool comparison;
-    u32 value; // constant buffers: bytes; tables: the first of the program's views
+    u32 value; // constant buffers: bytes; tables: the first of the program's views; samplers of translated
+               // programs: the user data dword with its place
 };
 
 struct ProgramView {
@@ -63,12 +73,21 @@ struct ProgramView {
     u8 dimension; // 0: a structured buffer with a counter
     bool unordered;
     u32 stride;
+    // Of translated programs, whose tables hold everything but samplers:
+    bool constants;
+    bool typed;
+    bool address; // is read for the memory it points to alone
+    bool image;   // has two slots (d3d11_translated_view)
+    u16 place;    // the slot, in the tables of all stages
 };
 
 // Shaders used together, and their root signature.
 struct Program {
     ID3D12RootSignature* signature; // null: draws and dispatches with it are skipped
     ID3D12PipelineState* compute;
+    bool translated;
+    u32 first_slot[2]; // translated: of the tables of the first stage and the pixel shader
+    u32 slot_count;
     u32 id;
     bool writes; // through unordered access views
     u32 parameter_count;
@@ -110,9 +129,18 @@ struct Bound {
     D3D12_INDEX_BUFFER_VIEW index_buffer;
     u32 index_swap; // `index_buffer`'s, like the next one
     u32 reset_index;
+    // Of translated programs, for graphics and compute; tables also hold constant buffers:
+    u64 constants[2][2 * CONSTANT_BUFFERS][2];
+    u32 user_data[2][2][TRANSLATED_USER_DWORDS]; // of the first stage and the pixel shader
 };
 
 #define PACKET_WORDS 4096
+
+// A twin that has its texture's contents (see D3d11Float10).
+struct Float10Use {
+    D3d11Resource* twin; // its texture is referenced
+    bool written;
+};
 
 struct D3d11DrawState {
     Registers saved; // see store_constant_ram
@@ -150,6 +178,10 @@ struct D3d11DrawState {
     // State bundles inherit ends here.
     bool writes_pending;          // shaders wrote something no barrier followed
     bool title_orders_dispatches; // no barriers between dispatches but the title's own
+    Float10Use float_10[16];
+    u32 float_10_count;
+    bool counting; // a query of g_count_heap is open:
+    u32 count_slot;
     PipelineKey key;              // of `pipeline`
     ID3D12PipelineState* pipeline;
     Bound bound;
@@ -218,33 +250,40 @@ static void* cache_add(Cache* c, const void* key, void* value) {
 #define DESCRIPTOR_HEAP_BLOCKS 256
 
 static SRWLOCK g_descriptor_lock = SRWLOCK_INIT; // guards the free blocks
-static D3d11DescriptorBlock* g_free_blocks;
+static D3d11DescriptorBlock* g_free_blocks[2];   // of heaps for translated programs in the second
 static u32 g_view_stride, g_sampler_stride;
 
-static void new_descriptor_heap() {
+// Translated programs find the address directory's views at the end of the heap.
+static void new_descriptor_heap(bool translated) {
+    u32 count = translated ? SHADER_HEAP_NULL_SLOT / DESCRIPTOR_BLOCK : DESCRIPTOR_HEAP_BLOCKS;
     D3D12_DESCRIPTOR_HEAP_DESC d = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                                    DESCRIPTOR_BLOCK * DESCRIPTOR_HEAP_BLOCKS,
+                                    translated ? GPU_DIRECTORY_HEAP_SIZE : DESCRIPTOR_BLOCK * count,
                                     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
     ID3D12DescriptorHeap* heap;
-    D3d11DescriptorBlock* blocks =
-        (D3d11DescriptorBlock*)calloc(DESCRIPTOR_HEAP_BLOCKS, sizeof(D3d11DescriptorBlock));
-    if (!blocks || FAILED(gpu_device()->CreateDescriptorHeap(&d, IID_PPV_ARGS(&heap))))
+    u8* shadow = nullptr;
+    u64 shadow_address = 0;
+    D3d11DescriptorBlock* blocks = (D3d11DescriptorBlock*)calloc(count, sizeof(D3d11DescriptorBlock));
+    if (!blocks || FAILED(gpu_device()->CreateDescriptorHeap(&d, IID_PPV_ARGS(&heap))) ||
+        (translated && !console_create_shadow(SHADER_HEAP_NULL_SLOT, &shadow, &shadow_address)))
         FATAL("no descriptor heap for Direct3D 11 draws");
-    for (u32 i = 0; i < DESCRIPTOR_HEAP_BLOCKS; i++) {
-        blocks[i] = {g_free_blocks, heap, i * DESCRIPTOR_BLOCK, 0};
-        g_free_blocks = &blocks[i];
+    if (translated)
+        gpu_directory_add_heap(heap);
+    for (u32 i = 0; i < count; i++) {
+        blocks[i] = {g_free_blocks[translated], heap, i * DESCRIPTOR_BLOCK, 0, shadow, shadow_address};
+        g_free_blocks[translated] = &blocks[i];
     }
 }
 
 void d3d11_give_descriptors(D3d11DescriptorBlock* first) {
     if (!first)
         return;
-    D3d11DescriptorBlock* last = first;
-    while (last->next)
-        last = last->next;
     AcquireSRWLockExclusive(&g_descriptor_lock);
-    last->next = g_free_blocks;
-    g_free_blocks = first;
+    while (D3d11DescriptorBlock* b = first) {
+        first = b->next;
+        D3d11DescriptorBlock** free_blocks = &g_free_blocks[b->shadow != nullptr];
+        b->next = *free_blocks;
+        *free_blocks = b;
+    }
     ReleaseSRWLockExclusive(&g_descriptor_lock);
 }
 
@@ -252,28 +291,37 @@ struct Descriptors {
     ID3D12DescriptorHeap* heap;
     D3D12_CPU_DESCRIPTOR_HANDLE cpu;
     D3D12_GPU_DESCRIPTOR_HANDLE gpu;
+    u32 first;  // the slot in the heap
+    u8* shadow; // for translated programs: the first one's record, and the address of the heap's
+    u64 shadow_address;
 };
 
 // `count` consecutive shader-visible descriptors for what the context is recording.
-static Descriptors take_descriptors(D3d11Context* c, u32 count) {
+static Descriptors take_descriptors(D3d11Context* c, u32 count, bool translated = false) {
     D3d11DescriptorBlock** blocks = d3d11_batch_descriptors(c);
-    if (!*blocks || (*blocks)->used + count > DESCRIPTOR_BLOCK) {
+    D3d11DescriptorBlock* b = *blocks;
+    while (b && (b->shadow != nullptr) != translated)
+        b = b->next;
+    if (!b || b->used + count > DESCRIPTOR_BLOCK) {
         AcquireSRWLockExclusive(&g_descriptor_lock);
-        if (!g_free_blocks)
-            new_descriptor_heap();
-        D3d11DescriptorBlock* b = g_free_blocks;
-        g_free_blocks = b->next;
+        if (!g_free_blocks[translated])
+            new_descriptor_heap(translated);
+        b = g_free_blocks[translated];
+        g_free_blocks[translated] = b->next;
         ReleaseSRWLockExclusive(&g_descriptor_lock);
         b->next = *blocks;
         b->used = 0;
         *blocks = b;
     }
-    D3d11DescriptorBlock* b = *blocks;
-    u64 at = (u64)(b->first + b->used) * g_view_stride;
+    u32 first = b->first + b->used;
+    u64 at = (u64)first * g_view_stride;
     b->used += count;
     return {b->heap,
             {b->heap->GetCPUDescriptorHandleForHeapStart().ptr + at},
-            {b->heap->GetGPUDescriptorHandleForHeapStart().ptr + at}};
+            {b->heap->GetGPUDescriptorHandleForHeapStart().ptr + at},
+            first,
+            translated ? b->shadow + (u64)first * SHADER_SHADOW_RECORD_BYTES : nullptr,
+            b->shadow_address};
 }
 
 // Null views, by kind and dimension.
@@ -486,6 +534,62 @@ static void make_signature(Program* p, D3d11Shader* const* shaders) {
     ranges.release();
 }
 
+// Lists what translated shaders read, in the order of their tables. False if they can't be translated.
+static bool list_uses(Program* p, D3d11Shader* const* shaders) {
+    // The dimensions of images (RdnaImageDim), as shader resource views'.
+    static const u8 k_dimensions[] = {
+        D3D12_SRV_DIMENSION_TEXTURE1D,      D3D12_SRV_DIMENSION_TEXTURE2D,
+        D3D12_SRV_DIMENSION_TEXTURE3D,      D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+        D3D12_SRV_DIMENSION_TEXTURE1DARRAY, D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+        D3D12_SRV_DIMENSION_TEXTURE2DMS,    D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY};
+    p->translated = true;
+    for (u32 stage = 0; stage < STAGE_COUNT; stage++) {
+        if (!shaders[stage])
+            continue;
+        bool vertex = stage == STAGE_VERTEX;
+        if (!vertex && stage != STAGE_PIXEL && stage != STAGE_COMPUTE) {
+            LOG_W_ONCE("d3d11", "geometry and tessellation shaders of machine code alone aren't supported");
+            return false;
+        }
+        const ConsoleContainerShader* code =
+            d3d11_machine_code(shaders[stage], vertex                 ? SHADER_VERTEX
+                                               : stage == STAGE_PIXEL ? SHADER_PIXEL
+                                                                      : SHADER_COMPUTE);
+        if (!code)
+            return false;
+        u32 sampler = TRANSLATED_SAMPLERS;
+        p->first_slot[stage == STAGE_PIXEL] = p->slot_count;
+        for (u32 i = 0; i < code->gfx7_uses; i++) {
+            const ContainerUse& u = code->uses[i];
+            if (u.kind == CONTAINER_SAMPLER) {
+                bool comparison = false;
+                for (u32 k = 0; k < shaders[stage]->slot_count; k++) {
+                    const D3d11ShaderSlot& s = shaders[stage]->slots[k];
+                    comparison |= s.kind == D3D11_SLOT_SAMPLER && s.index == u.reg && s.comparison;
+                }
+                p->parameters[p->parameter_count++] = {PARAMETER_SAMPLER, (u8)stage, u.reg, comparison,
+                                                       sampler++};
+                continue;
+            }
+            ProgramView& v = p->views[p->view_count++];
+            v.stage = (u8)stage;
+            v.slot = u.reg;
+            v.unordered = u.kind == CONTAINER_UNORDERED_VIEW;
+            v.constants = u.kind == CONTAINER_CONSTANTS;
+            v.typed = u.typed;
+            v.address = u.address;
+            v.image = u.image;
+            v.dimension = u.image ? k_dimensions[u.dim] : (u8)D3D12_SRV_DIMENSION_BUFFER;
+            if (v.unordered && v.dimension == D3D12_SRV_DIMENSION_TEXTURECUBEARRAY)
+                v.dimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+            v.place = (u16)p->slot_count;
+            p->writes |= v.unordered;
+            p->slot_count += u.two_slots ? 2 : 1;
+        }
+    }
+    return true;
+}
+
 static const Program* find_program(D3d11Shader* const* shaders) {
     ProgramKey key;
     for (u32 i = 0; i < STAGE_COUNT; i++)
@@ -498,14 +602,16 @@ static const Program* find_program(D3d11Shader* const* shaders) {
         FATAL("out of memory making a pipeline");
     static volatile long s_last_id;
     p->id = (u32)InterlockedIncrement(&s_last_id);
-    bool runs = true;
+    bool translated = false;
     for (u32 i = 0; i < STAGE_COUNT; i++)
-        runs = runs && !(shaders[i] && shaders[i]->machine_code_only);
-    if (runs)
+        translated |= shaders[i] && shaders[i]->machine_code_only;
+    if (!translated)
         make_signature(p, shaders);
-    else
-        LOG_W_ONCE("d3d11", "shaders of machine code alone aren't supported: work with them is skipped");
-    if (const D3d11Shader* cs = shaders[STAGE_COMPUTE]; cs && p->signature) {
+    else if (list_uses(p, shaders))
+        p->signature = d3d11_translated_signature(shaders[STAGE_COMPUTE] != nullptr);
+    if (const D3d11Shader* cs = shaders[STAGE_COMPUTE]; cs && p->signature && p->translated) {
+        p->compute = d3d11_translated_compute(*cs->machine_code);
+    } else if (cs && p->signature) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC d = {};
         d.pRootSignature = p->signature;
         d.CS = {cs->code, cs->size};
@@ -636,6 +742,22 @@ static D3D12_DEPTH_STENCIL_DESC1 desktop_depth_stencil(const D3d11State* state, 
 static ID3D12PipelineState* make_pipeline(const D3d11DrawState* s, const Program* p,
                                           D3d11Shader* const* shaders, const D3d11InputLayout* layout,
                                           const PipelineKey& key) {
+    if (p->translated) {
+        PipelineFixedState f = {};
+        f.blend = desktop_blend(s->blend);
+        f.rasterizer = desktop_rasterizer(s->rasterizer);
+        D3D12_DEPTH_STENCIL_DESC1 d =
+            desktop_depth_stencil(s->depth_stencil, (DXGI_FORMAT)key.outputs.depth_format);
+        memcpy(&f.depth_stencil, &d, sizeof(f.depth_stencil)); // the same but for the bounds after it
+        if (d.DepthBoundsTestEnable)
+            LOG_W_ONCE("d3d11", "translated shaders are drawn without the depth bounds test");
+        f.sample_mask = key.sample_mask;
+        f.topology_type = (D3D12_PRIMITIVE_TOPOLOGY_TYPE)key.topology_type;
+        f.strip_cut = (D3D12_INDEX_BUFFER_STRIP_CUT_VALUE)key.strip_cut;
+        const D3d11Shader* ps = shaders[STAGE_PIXEL];
+        return d3d11_translated_graphics(*shaders[STAGE_VERTEX]->machine_code,
+                                         ps ? ps->machine_code : nullptr, layout, &f, key.outputs);
+    }
     PipelineStream d = {};
     auto code = [&](u32 stage) {
         const D3d11Shader* shader = shaders[stage];
@@ -886,12 +1008,228 @@ void d3d11_draw_state_unbound(D3d11Context* c) {
 
 static const u64* program_view(const D3d11DrawState* s, const ProgramView& v) {
     const auto& stage = s->registers.stages[v.stage];
-    return v.unordered ? stage.unordered_views[v.slot] : stage.views[v.slot];
+    return v.constants   ? stage.constant_buffers[v.slot]
+           : v.unordered ? stage.unordered_views[v.slot]
+                         : stage.views[v.slot];
+}
+
+// --- running sample counts ---------------------------------------------------------------------------
+//
+// Desktop queries count what is drawn while they are open, and lists can't leave one open: each adds its
+// result to the total that titles get.
+// shortcut: with work between that waits for the GPU at each count, to gather once titles write so many that
+// it costs frame time.
+
+#define COUNT_SLOTS 16384 // reused in turn, long after the GPU is done with them
+static ID3D12QueryHeap* g_count_heap;
+static ID3D12Resource* g_slot_counts;
+static ID3D12Resource* g_total_count; // see sample_count.hlsl
+static ID3D12RootSignature* g_count_signature;
+static ID3D12PipelineState* g_count_pipeline;
+static volatile long g_count_slot;
+
+static bool make_sample_counting() {
+    ID3D12Device13* device = gpu_device();
+    D3D12_QUERY_HEAP_DESC heap = {D3D12_QUERY_HEAP_TYPE_OCCLUSION, COUNT_SLOTS};
+    D3D12_COMPUTE_PIPELINE_STATE_DESC d = {};
+    d.CS = {k_sample_count_cs, sizeof(k_sample_count_cs)};
+    if (FAILED(device->CreateQueryHeap(&heap, IID_PPV_ARGS(&g_count_heap))) ||
+        FAILED(device->CreateRootSignature(0, d.CS.pShaderBytecode, d.CS.BytecodeLength,
+                                           IID_PPV_ARGS(&g_count_signature))) ||
+        (d.pRootSignature = g_count_signature,
+         FAILED(device->CreateComputePipelineState(&d, IID_PPV_ARGS(&g_count_pipeline)))))
+        FATAL("cannot count samples for a title");
+    g_slot_counts = new_buffer(COUNT_SLOTS * 8, D3D12_HEAP_TYPE_DEFAULT, "D3D11 sample counts");
+    g_total_count = new_buffer(16, D3D12_HEAP_TYPE_DEFAULT, "D3D11 total sample count");
+    return true;
+}
+
+static void count_samples(D3d11Context* c) {
+    D3d11DrawState* s = c->draw;
+    if (s->counting || !g_total_count)
+        return;
+    s->counting = true;
+    s->count_slot = (u32)InterlockedIncrement(&g_count_slot) % COUNT_SLOTS;
+    c->list->desktop->BeginQuery(g_count_heap, D3D12_QUERY_TYPE_OCCLUSION, s->count_slot);
+    c->list->open_queries++; // the list isn't split meanwhile
+}
+
+void d3d11_pause_sample_count(D3d11Context* c) {
+    D3d11DrawState* s = c->draw;
+    if (!s->counting)
+        return;
+    s->counting = false;
+    ID3D12GraphicsCommandList8* l = c->list->desktop;
+    l->EndQuery(g_count_heap, D3D12_QUERY_TYPE_OCCLUSION, s->count_slot);
+    c->list->open_queries--;
+    l->ResolveQueryData(g_count_heap, D3D12_QUERY_TYPE_OCCLUSION, s->count_slot, 1, g_slot_counts,
+                        (u64)s->count_slot * 8);
+    d3d11_full_barrier(c);
+    l->SetComputeRootSignature(g_count_signature);
+    l->SetPipelineState(g_count_pipeline);
+    l->SetComputeRootShaderResourceView(0, g_slot_counts->GetGPUVirtualAddress() + (u64)s->count_slot * 8);
+    l->SetComputeRootUnorderedAccessView(1, g_total_count->GetGPUVirtualAddress());
+    l->Dispatch(1, 1, 1);
+    d3d11_full_barrier(c);
+    d3d11_draw_state_unbound(c);
+}
+
+void d3d11_write_sample_counts(D3d11Context* c, u64 address, u32 stride, u32 units) {
+    static bool s_made = make_sample_counting();
+    (void)s_made;
+    count_samples(c); // with nothing drawn since the last count there may be no total yet
+    d3d11_pause_sample_count(c);
+    for (u32 i = 0; units >> i; i++) {
+        GpuAddress a;
+        if (!(units >> i & 1) ||
+            !list_translate_gpu(c->list, address + (u64)i * stride, 8, GPU_WRITE, &a, true))
+            continue;
+        c->list->desktop->CopyBufferRegion(a.buffer, a.offset, g_total_count, i ? 8 : 0, 8);
+        if (!a.permanent)
+            a.buffer->Release();
+        list_note_written_at(c->list, address + (u64)i * stride, 8);
+    }
+    c->draw->writes_pending = true;
+}
+
+// --- render targets in 10-bit floats -----------------------------------------------------------------
+
+static SRWLOCK g_float_10_lock = SRWLOCK_INIT;
+static ID3D12RootSignature* g_float_10_signature;
+static ID3D12PipelineState* g_float_10_pipelines[2][4]; // unpacking and packing, by log2 of the sample count
+
+static ID3D12PipelineState* float_10_pipeline(bool pack, u32 samples) {
+    u32 log2_samples = 0;
+    while (samples >> (log2_samples + 1))
+        log2_samples++;
+    AcquireSRWLockExclusive(&g_float_10_lock);
+    ID3D12PipelineState** pipeline = &g_float_10_pipelines[pack][log2_samples];
+    if (!*pipeline) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {};
+        d.VS = {k_mip_vs, sizeof(k_mip_vs)};
+        if (pack)
+            d.PS = samples > 1
+                       ? D3D12_SHADER_BYTECODE{k_float_10_pack_samples_ps, sizeof(k_float_10_pack_samples_ps)}
+                       : D3D12_SHADER_BYTECODE{k_float_10_pack_ps, sizeof(k_float_10_pack_ps)};
+        else
+            d.PS = samples > 1 ? D3D12_SHADER_BYTECODE{k_float_10_unpack_samples_ps,
+                                                       sizeof(k_float_10_unpack_samples_ps)}
+                               : D3D12_SHADER_BYTECODE{k_float_10_unpack_ps, sizeof(k_float_10_unpack_ps)};
+        d.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        d.SampleMask = UINT_MAX;
+        d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        d.NumRenderTargets = 1;
+        d.RTVFormats[0] = pack ? DXGI_FORMAT_R10G10B10A2_UINT : DXGI_FORMAT_R16G16B16A16_FLOAT;
+        d.SampleDesc.Count = samples;
+        HRESULT hr = S_OK;
+        if (!g_float_10_signature)
+            hr = gpu_device()->CreateRootSignature(0, k_float_10_pack_ps, sizeof(k_float_10_pack_ps),
+                                                   IID_PPV_ARGS(&g_float_10_signature));
+        d.pRootSignature = g_float_10_signature;
+        if (SUCCEEDED(hr))
+            hr = gpu_device()->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(pipeline));
+        if (FAILED(hr))
+            FATAL("cannot make the pipeline for targets in 10-bit floats (0x%08lx)", (unsigned long)hr);
+    }
+    ReleaseSRWLockExclusive(&g_float_10_lock);
+    return *pipeline;
+}
+
+// Draws a twin's contents into its texture, or the other way around.
+// shortcut: occlusion queries the title has open count these pixels, suspend them if one relies on it.
+static void convert_float_10(D3d11Context* c, D3d11Resource* twin, bool pack) {
+    d3d11_pause_sample_count(c);
+    const D3d11Float10* f = twin->twin_of;
+    const D3D11_TEXTURE2D_DESC& t = twin->texture2d.desktop;
+    D3d11Resource* from = pack ? twin : f->texture;
+    D3D12_SHADER_RESOURCE_VIEW_DESC d = {pack ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R10G10B10A2_UINT,
+                                         D3D12_SRV_DIMENSION_TEXTURE2D,
+                                         D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
+    d.Texture2D.MipLevels = 1;
+    if (t.SampleDesc.Count > 1)
+        d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+    Descriptors table = take_descriptors(c, 1);
+    write_texture_srv(g_d3d11_device->d3d12, from->d3d12, &d, 0, table.cpu);
+    d3d11_use(c, from, READ_STATE);
+    d3d11_use(c, pack ? f->texture : twin, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    list_om_set_render_targets(c->list, 1, pack ? &f->packed : &f->target, FALSE, nullptr);
+    D3D12_VIEWPORT viewport = {0, 0, (f32)t.Width, (f32)t.Height, 0, 1};
+    D3D12_RECT scissor = {0, 0, (LONG)t.Width, (LONG)t.Height};
+    ID3D12PipelineState* pipeline = float_10_pipeline(pack, t.SampleDesc.Count);
+    ID3D12GraphicsCommandList8* l = c->list->desktop;
+    l->SetDescriptorHeaps(1, &table.heap);
+    l->SetGraphicsRootSignature(g_float_10_signature);
+    l->SetGraphicsRootDescriptorTable(0, table.gpu);
+    l->SetPipelineState(pipeline);
+    l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    l->RSSetViewports(1, &viewport);
+    l->RSSetScissorRects(1, &scissor);
+    l->DrawInstanced(3, 1, 0, 0);
+    list_om_set_render_targets(c->list, 0, nullptr, FALSE, nullptr);
+    d3d11_draw_state_unbound(c);
+}
+
+void d3d11_float_10_use(D3d11Context* c, D3d11Resource* twin, bool writes, bool replaces) {
+    D3d11DrawState* s = c->draw;
+    for (u32 i = 0; i < s->float_10_count; i++)
+        if (s->float_10[i].twin == twin) {
+            s->float_10[i].written |= writes;
+            return;
+        }
+    if (s->float_10_count == ARRAY_COUNT(s->float_10))
+        d3d11_float_10_finish(c);
+    if (!replaces) {
+        if (s->writes_pending) // maybe to the texture's memory
+            d3d11_full_barrier(c);
+        s->writes_pending = false;
+        convert_float_10(c, twin, false);
+    }
+    d3d11_add_ref(twin->twin_of->texture);
+    s->float_10[s->float_10_count++] = {twin, writes};
+}
+
+void d3d11_float_10_finish(D3d11Context* c) {
+    D3d11DrawState* s = c->draw;
+    for (u32 i = 0; i < s->float_10_count; i++) {
+        D3d11Resource* twin = s->float_10[i].twin;
+        if (s->float_10[i].written) {
+            convert_float_10(c, twin, true);
+            s->writes_pending = true;
+        }
+        d3d11_release(twin->twin_of->texture);
+    }
+    s->float_10_count = 0;
+}
+
+// Before draws to other targets than the last ones: the twins that aren't among them are finished with.
+static void finish_unbound_float_10(D3d11Context* c) {
+    D3d11DrawState* s = c->draw;
+    if (s->bound.targets && s->bound.list)
+        return;
+    for (u32 i = 0; i < s->float_10_count; i++) {
+        bool bound = false;
+        for (u32 k = 0; k < s->target_count; k++)
+            bound |= s->targets[k] && s->targets[k]->resource == s->float_10[i].twin;
+        if (!bound) {
+            d3d11_float_10_finish(c);
+            return;
+        }
+    }
+}
+
+static bool reads_texture(const Program* p, const ProgramView& v) {
+    return !p->translated || v.image;
 }
 
 // Has the bound targets' textures in the states the draw needs. Returns the depth target.
 static D3D12_CPU_DESCRIPTOR_HANDLE use_targets(D3d11Context* c, const Program* p) {
     D3d11DrawState* s = c->draw;
+    finish_unbound_float_10(c);
+    for (u32 i = 0; i < s->target_count; i++)
+        if (s->targets[i] && s->targets[i]->resource->twin_of)
+            d3d11_float_10_use(c, s->targets[i]->resource, true, false);
     for (u32 i = 0; i < s->target_count; i++)
         if (s->targets[i])
             d3d11_use(c, s->targets[i]->resource, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -901,8 +1239,8 @@ static D3D12_CPU_DESCRIPTOR_HANDLE use_targets(D3d11Context* c, const Program* p
         bool read = s->depth->read_only;
         for (u32 i = 0; i < p->view_count && !read; i++) {
             D3d11TextureView v;
-            read = !p->views[i].unordered && d3d11_texture_view(program_view(s, p->views[i]), &v) &&
-                   v.resource == s->depth->resource;
+            read = !p->views[i].unordered && reads_texture(p, p->views[i]) &&
+                   d3d11_texture_view(program_view(s, p->views[i]), &v) && v.resource == s->depth->resource;
         }
         depth = read ? s->depth->read_only_target : s->depth->target;
         d3d11_use(c, s->depth->resource,
@@ -933,8 +1271,10 @@ static bool is_target(const D3d11DrawState* s, const D3d11Resource* r) {
 static void use_views(D3d11Context* c, const Program* p, bool compute) {
     D3d11DrawState* s = c->draw;
     for (u32 i = 0; i < p->view_count; i++) {
+        const u64* h = program_view(s, p->views[i]);
+        bool unordered = p->views[i].unordered;
         D3d11TextureView v;
-        if (!d3d11_texture_view(program_view(s, p->views[i]), &v))
+        if (!reads_texture(p, p->views[i]) || !d3d11_texture_view(h, &v))
             continue;
         target_tiles_touch(v.resource->d3d12);
         if (!compute && is_target(s, v.resource)) {
@@ -942,7 +1282,18 @@ static void use_views(D3d11Context* c, const Program* p, bool compute) {
                 LOG_W_ONCE("d3d11", "a texture is read while it is a render target");
             continue;
         }
-        d3d11_use(c, v.resource, p->views[i].unordered ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : READ_STATE);
+        if (v.resource->twin_of)
+            d3d11_float_10_use(c, v.resource, false, false);
+        d3d11_use(c, v.resource, unordered ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : READ_STATE);
+        if (!unordered)
+            d3d11_follow_gpu_writes(c, v.resource);
+    }
+    for (u32 i = 0; p->writes && i < p->view_count; i++) {
+        const u64* h = program_view(s, p->views[i]);
+        u32 stride = (u32)(h[0] >> 48) & 0x3FFF;
+        if (p->views[i].unordered && h[2] != D3D11_TEXTURE_DESCRIPTOR)
+            d3d11_note_gpu_write(c, h[0] & D3D11_DESCRIPTOR_ADDRESS_MASK,
+                                 (u64)(u32)h[1] * (stride ? stride : 1));
     }
 }
 
@@ -1118,12 +1469,177 @@ static void bind_program(D3d11Context* c, ID3D12GraphicsCommandList8* l, const P
     b.views[compute] = true;
 }
 
+// Writes the view of a buffer for translated programs, and the first four dwords of the descriptor its shadow
+// record holds. Returns the record's last dword.
+static u32 write_translated_buffer(D3d11Context* c, const u64* h, const ProgramView& v,
+                                   D3D12_CPU_DESCRIPTOR_HANDLE out, u32 record[4]) {
+    u64 address = h[0] & D3D11_DESCRIPTOR_ADDRESS_MASK;
+    u32 stride = (u32)(h[0] >> 48) & 0x3FFF, records = (u32)h[1], element = SHADOW_ELEMENT_FLOAT;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    if (v.typed) {
+        format = (DXGI_FORMAT)(u32)h[3];
+        if (!format) // composed
+            format = d3d11_hardware_format((u32)(h[1] >> 47) & 0xF, (u32)(h[1] >> 44) & 7);
+        element = format == DXGI_FORMAT_R32G32B32_FLOAT ? (u32)SHADOW_ELEMENT_FLOAT3
+                                                        : (u32)desktop_view_element(format);
+        stride = format ? format_info(format).bytes_per_element : 0;
+        records = format ? records : 0; // the hardware reads zeros without one
+    }
+    shadow_buffer_descriptor(address, stride, records, record);
+    // The programs that load through it turn the bytes around.
+    u32 swap = (u32)(h[0] >> (32 + GFX7_BUFFER_SWAP_SHIFT)) & 3;
+    if (!v.typed)
+        record[1] |= swap << GFX7_BUFFER_SWAP_SHIFT;
+    else if (swap && address)
+        LOG_W_ONCE("d3d11", "a typed buffer in byte order %u is accessed as it is", swap);
+    u32 kind = SHADOW_VIEW_UAV | element << SHADER_SHADOW_ELEMENT_SHIFT;
+    if (!v.unordered)
+        kind |= SHADER_SHADOW_READ_ONLY;
+    bool raw = !v.typed || element == SHADOW_ELEMENT_FLOAT3;
+    MemRange range;
+    GpuAddress a;
+    if (address && records && mem_query_range((void*)address, &range)) {
+        u64 bytes = min((u64)records * (stride ? stride : 1), (u64)range.base + range.size - address);
+        if (list_translate_gpu(c->list, address, bytes, v.unordered ? GPU_WRITE : GPU_READ, &a, true)) {
+            u64 first;
+            u32 count;
+            bool viewed = true;
+            if (raw) {
+                viewed = raw_view_range(a.offset, bytes, &first, &count) != RAW_VIEW_UNALIGNED;
+                if (viewed)
+                    write_raw_uav_descriptor(a.buffer, first, count, out);
+                kind |= (u32)(a.offset & SHADER_RAW_VIEW_BIAS_MASK) << SHADER_SHADOW_BIAS_SHIFT;
+            } else if (stride && a.offset % stride == 0) {
+                D3D12_UNORDERED_ACCESS_VIEW_DESC d = {format_desktop_uav(format), D3D12_UAV_DIMENSION_BUFFER};
+                d.Buffer = {a.offset / stride, (u32)(bytes / stride)};
+                gpu_device()->CreateUnorderedAccessView(a.buffer, nullptr, &d, out);
+                if (format == DXGI_FORMAT_R32_UINT || format == DXGI_FORMAT_R32_SINT)
+                    kind |= SHADER_SHADOW_BUFFER_R32;
+            } else {
+                viewed = false;
+            }
+            if (!a.permanent && a.buffer)
+                a.buffer->Release();
+            if (viewed)
+                return kind;
+            LOG_W_ONCE("d3d11", "a view of a buffer that isn't aligned to its elements (%u bytes)", stride);
+        }
+    }
+    record[2] = 0; // no elements
+    if (raw)
+        write_raw_uav_descriptor(nullptr, 0, 1, out);
+    else
+        gpu_device()->CopyDescriptorsSimple(1, out, null_view(true, D3D12_UAV_DIMENSION_BUFFER),
+                                            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    return kind;
+}
+
+static void write_translated_tables(D3d11Context* c, const Program* p, const Descriptors& table) {
+    for (u32 i = 0; i < p->view_count; i++) {
+        const ProgramView& v = p->views[i];
+        const u64* h = program_view(c->draw, v);
+        D3D12_CPU_DESCRIPTOR_HANDLE out = {table.cpu.ptr + (usize)v.place * g_view_stride};
+        u32 record[2][SHADER_SHADOW_RECORD_BYTES / sizeof(u32)] = {};
+        if (v.address) {
+            // The program makes a descriptor of its own from it, for less memory than a page has.
+            gpu_page_tables_route((h[0] & IMAGE_ADDRESS_MASK) << 8);
+            memcpy(record[0], h, sizeof(h[0]));
+            write_raw_uav_descriptor(nullptr, 0, 1, out);
+        } else if (!v.image) {
+            record[0][SHADER_SHADOW_KIND_OFFSET / 4] = write_translated_buffer(c, h, v, out, record[0]);
+        } else {
+            D3d11TranslatedView view;
+            if (d3d11_translated_view(h, &view)) {
+                memcpy(record[0], view.descriptor, SHADER_SHADOW_DESCRIPTOR_BYTES);
+                record[0][SHADER_SHADOW_KIND_OFFSET / 4] = view.kind;
+                memcpy(record[1], record[0], sizeof(record[0]));
+            } else {
+                view.desktop[0] = view.desktop[1] = null_view(v.unordered, v.dimension);
+            }
+            for (u32 k = 0; k < 2; k++)
+                gpu_device()->CopyDescriptorsSimple(1, {out.ptr + (usize)k * g_view_stride}, view.desktop[k],
+                                                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+        memcpy(table.shadow + v.place * SHADER_SHADOW_RECORD_BYTES, record,
+               (v.image ? 2 : 1) * SHADER_SHADOW_RECORD_BYTES);
+    }
+}
+
+// The same as bind_program for translated ones.
+static void bind_translated(D3d11Context* c, ID3D12GraphicsCommandList8* l, const Program* p, bool compute,
+                            u32 base_vertex = 0, u32 first_instance = 0) {
+    D3d11DrawState* s = c->draw;
+    Bound& b = s->bound;
+    bool same = b.program[compute] == p && b.views[compute];
+    for (u32 i = 0, n = 0; i < p->view_count; i++) {
+        if (!p->views[i].constants)
+            continue;
+        const u64* h = program_view(s, p->views[i]);
+        u64* bound = b.constants[compute][n++];
+        same &= bound[0] == h[0] && bound[1] == h[1];
+        memcpy(bound, h, sizeof(b.constants[0][0]));
+    }
+    u32 user_data[2][TRANSLATED_USER_DWORDS];
+    memcpy(user_data, b.user_data[compute], sizeof(user_data));
+    bool bound = b.program[compute] && b.program[compute]->translated;
+    if (!same) {
+        Descriptors table = take_descriptors(c, p->slot_count, true);
+        write_translated_tables(c, p, table);
+        user_data[0][compute ? TRANSLATED_TABLE : TRANSLATED_VERTEX_TABLE] =
+            (table.first + p->first_slot[0]) * TRANSLATED_RESOURCE_BYTES;
+        user_data[1][TRANSLATED_TABLE] = (table.first + p->first_slot[1]) * TRANSLATED_RESOURCE_BYTES;
+        // Signatures of programs that index the heaps are set after these.
+        if (b.heap != table.heap) {
+            ID3D12DescriptorHeap* heaps[] = {table.heap, g_sampler_heap};
+            l->SetDescriptorHeaps(2, heaps);
+            b.heap = table.heap;
+            b.program[!compute] = nullptr;
+            bound = false;
+        }
+        if (!bound) {
+            compute ? l->SetComputeRootSignature(p->signature) : l->SetGraphicsRootSignature(p->signature);
+            u64 misses = gpu_directory_misses_address(), directory = gpu_directory_address();
+            if (compute) {
+                l->SetComputeRootShaderResourceView(TRANSLATED_SHADOW, table.shadow_address);
+                l->SetComputeRootUnorderedAccessView(TRANSLATED_MISSES, misses);
+                l->SetComputeRootShaderResourceView(TRANSLATED_DIRECTORY, directory);
+            } else {
+                l->SetGraphicsRootShaderResourceView(TRANSLATED_SHADOW, table.shadow_address);
+                l->SetGraphicsRootUnorderedAccessView(TRANSLATED_MISSES, misses);
+                l->SetGraphicsRootShaderResourceView(TRANSLATED_DIRECTORY, directory);
+            }
+        }
+        b.program[compute] = p;
+        b.views[compute] = true;
+    }
+    if (!compute) {
+        user_data[0][TRANSLATED_BASE_VERTEX] = base_vertex;
+        user_data[0][TRANSLATED_FIRST_INSTANCE] = first_instance;
+    }
+    for (u32 i = 0; i < p->parameter_count; i++) {
+        const Parameter& q = p->parameters[i];
+        user_data[q.stage == STAGE_PIXEL][q.value] =
+            sampler_index(s->registers.stages[q.stage].samplers[q.slot], q.comparison) *
+            TRANSLATED_SAMPLER_BYTES;
+    }
+    for (u32 i = 0; i < (compute ? 1u : 2u); i++) {
+        if (bound && memcmp(user_data[i], b.user_data[compute][i], sizeof(user_data[i])) == 0)
+            continue;
+        memcpy(b.user_data[compute][i], user_data[i], sizeof(user_data[i]));
+        u32 parameter = i ? TRANSLATED_PIXEL_USER_DATA : TRANSLATED_USER_DATA;
+        compute ? l->SetComputeRoot32BitConstants(parameter, TRANSLATED_USER_DWORDS, user_data[i], 0)
+                : l->SetGraphicsRoot32BitConstants(parameter, TRANSLATED_USER_DWORDS, user_data[i], 0);
+    }
+}
+
 // What draws and dispatches have in common: barriers, and what is bound known to be on the list.
 static ID3D12GraphicsCommandList8* prepare(D3d11Context* c, const Program* p, bool compute) {
     D3d11DrawState* s = c->draw;
     D3D12_CPU_DESCRIPTOR_HANDLE depth = {};
     if (!compute)
         depth = use_targets(c, p);
+    else
+        d3d11_float_10_finish(c);
     use_views(c, p, compute);
     if (s->writes_pending && !(compute && s->title_orders_dispatches)) {
         console_record_full_barrier(c->list->desktop);
@@ -1134,13 +1650,16 @@ static ID3D12GraphicsCommandList8* prepare(D3d11Context* c, const Program* p, bo
         memset(&s->bound, 0, sizeof(s->bound));
         s->bound.list = c->list->desktop;
     }
-    if (!compute)
+    if (!compute) {
         bind_targets(c, depth);
+        count_samples(c);
+    }
     return s->bound.list;
 }
 
 #define HARDWARE_PRIMITIVE_TYPE(topology) ((u32)((topology) >> 41) & 0x3F)
 #define HARDWARE_TRIANGLE_FAN             5
+#define HARDWARE_RECTANGLE_LIST           0x11
 #define HARDWARE_QUAD_LIST                0x13
 
 // The topology in the hardware's number for it (VGT_PRIMITIVE_TYPE, with a patch's control points).
@@ -1161,6 +1680,7 @@ static u32 desktop_topology(u64 hardware) {
         return D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
     case HARDWARE_TRIANGLE_FAN: // see draw_expanded
     case HARDWARE_QUAD_LIST:
+    case HARDWARE_RECTANGLE_LIST: // a geometry shader makes them of triangles
         return D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     case 9:
         return D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST - 1 + ((u32)(hardware >> 52) & 0x3F);
@@ -1208,7 +1728,8 @@ static void bind_vertex_buffers(D3d11Context* c, ID3D12GraphicsCommandList8* l, 
 }
 
 // Draws record on what this returns, or not at all if it is null.
-static ID3D12GraphicsCommandList8* prepare_draw(D3d11Context* c, bool indexed) {
+static ID3D12GraphicsCommandList8* prepare_draw(D3d11Context* c, bool indexed, u32 base_vertex = 0,
+                                                u32 first_instance = 0) {
     apply_packets(c);
     D3d11DrawState* s = c->draw;
     s->shaders[STAGE_VERTEX] = (D3d11Shader*)c->vertex_shader;
@@ -1237,6 +1758,11 @@ static ID3D12GraphicsCommandList8* prepare_draw(D3d11Context* c, bool indexed) {
     key.rasterizer = s->rasterizer ? s->rasterizer->id : 0;
     key.depth_stencil = s->depth_stencil ? s->depth_stencil->id : 0;
     key.outputs = c->list->state.outputs;
+    key.outputs.rect_list = HARDWARE_PRIMITIVE_TYPE(c->topology) == HARDWARE_RECTANGLE_LIST;
+    if (key.outputs.rect_list && !p->translated) {
+        LOG_W_ONCE("d3d11", "rectangles are drawn with translated shaders only");
+        return nullptr;
+    }
     if (!key.outputs.sample_count)
         key.outputs.sample_count = 1;
     if (s->sample_mask != (s->sample_mask & 0xFFFF) * 0x0001000100010001ull)
@@ -1260,7 +1786,8 @@ static ID3D12GraphicsCommandList8* prepare_draw(D3d11Context* c, bool indexed) {
         l->SetPipelineState(s->pipeline);
         b.pipeline = s->pipeline;
     }
-    bind_program(c, l, p, false);
+    p->translated ? bind_translated(c, l, p, false, base_vertex, first_instance)
+                  : bind_program(c, l, p, false);
     if (b.topology != topology) {
         l->IASetPrimitiveTopology((D3D12_PRIMITIVE_TOPOLOGY)topology);
         b.topology = topology;
@@ -1416,7 +1943,7 @@ static bool needs_expanding(const D3d11Context* c) {
 static void draw(D3d11Context* c, u32 count, u32 instances, u32 first, u32 first_instance) {
     if (!count || !instances || bundle_record(c, BUNDLE_DRAW, count, instances, first, first_instance))
         return;
-    ID3D12GraphicsCommandList8* l = prepare_draw(c, false);
+    ID3D12GraphicsCommandList8* l = prepare_draw(c, false, first, first_instance);
     if (l && needs_expanding(c))
         draw_expanded(c, l, count, instances, (s32)first, first_instance, [](u32 i) { return i; });
     else if (l)
@@ -1428,7 +1955,7 @@ static void draw_indexed(D3d11Context* c, u64 indices, u64 base, u32 instances) 
     if (!count || !instances ||
         bundle_record(c, BUNDLE_DRAW_INDEXED, (u32)indices, count, (u32)base, (u32)(base >> 32), instances))
         return;
-    ID3D12GraphicsCommandList8* l = prepare_draw(c, true);
+    ID3D12GraphicsCommandList8* l = prepare_draw(c, true, (u32)base, (u32)(base >> 32));
     if (l && needs_expanding(c)) {
         const D3d11DrawState* s = c->draw;
         u32 size = s->index_format == DXGI_FORMAT_R16_UINT ? 2 : 4;
@@ -1477,6 +2004,8 @@ static ID3D12CommandSignature* new_command_signature(D3D12_INDIRECT_ARGUMENT_TYP
     return s;
 }
 
+// shortcut: translated vertex shaders see a base vertex and first instance of 0; to do with the arguments
+// copied to a signature that sets them once a title draws so with others.
 static void execute_indirect(D3d11Context* c, ID3D12GraphicsCommandList8* l,
                              ID3D12CommandSignature* signature, u64 arguments) {
     GpuAddress a;
@@ -1534,7 +2063,7 @@ static ID3D12GraphicsCommandList8* prepare_dispatch(D3d11Context* c) {
         l->SetPipelineState(p->compute);
         c->draw->bound.pipeline = p->compute;
     }
-    bind_program(c, l, p, true);
+    p->translated ? bind_translated(c, l, p, true) : bind_program(c, l, p, true);
     return l;
 }
 
@@ -1562,7 +2091,7 @@ static void WINAPI context_enable_automatic_flush(D3d11Context* self, BOOL enabl
 }
 
 // Waits for shaders of one stage and flushes of one cache, which title code orders its dispatches with.
-static void WINAPI context_send_event(D3d11Context* self, UINT) {
+static void WINAPI context_send_event(D3d11Context* self, UINT f) {
     d3d11_full_barrier(self);
 }
 
@@ -1638,8 +2167,7 @@ static void WINAPI context_set_placement_constant_buffer(D3d11Context* self, UIN
 }
 
 template <u32 Stage>
-static void WINAPI context_set_shader_resources(D3d11Context* self, UINT start, UINT count,
-                                                D3d11View* const* views) {
+static void set_shader_resources(D3d11Context* self, UINT start, UINT count, D3d11View* const* views) {
     D3d11DrawState* s = self->draw;
     for (UINT i = 0; i < count && start + i < VIEWS; i++) {
         u64* slot = registers(self).stages[Stage].views[start + i];
@@ -1652,9 +2180,21 @@ static void WINAPI context_set_shader_resources(D3d11Context* self, UINT start, 
     views_changed(s, Stage);
 }
 
+// The arguments are the first slot, the count and the views; in version 2 the views, the first slot and the
+// header of a packet with their descriptors, whose upper half is the size of those in dwords, less one.
+template <u32 Stage>
+static void WINAPI context_set_shader_resources(D3d11Context* self, u64 a, u64 b, u64 c) {
+    if (d3d11_version() >> 16 == 2)
+        set_shader_resources<Stage>(self, (UINT)b,
+                                    (u16)(((u32)c >> 16) + 1) / (sizeof(D3d11View::descriptor) / 4),
+                                    (D3d11View* const*)a);
+    else
+        set_shader_resources<Stage>(self, (UINT)a, (UINT)b, (D3d11View* const*)c);
+}
+
 template <u32 Stage>
 static void WINAPI context_set_fast_shader_resource(D3d11Context* self, UINT slot, D3d11View* view) {
-    context_set_shader_resources<Stage>(self, slot, 1, &view);
+    set_shader_resources<Stage>(self, slot, 1, &view);
 }
 
 template <u32 Stage>
@@ -2034,6 +2574,8 @@ static void WINAPI context_rs_set_scissor_rects(D3d11Context* self, UINT count, 
 }
 
 void d3d11_draw_state_clear(D3d11Context* c) {
+    d3d11_float_10_finish(c);
+    d3d11_pause_sample_count(c);
     apply_packets(c);
     D3d11DrawState* s = c->draw;
     c->topology = 0;
@@ -2218,6 +2760,8 @@ void d3d11_bundle_run(D3d11Context* c, const D3d11Bundle* b) {
 
 // Around work other than draws and dispatches: it sees what shaders wrote before, and they what it wrote.
 static void begin_other_work(D3d11Context* c) {
+    d3d11_float_10_finish(c);
+    d3d11_pause_sample_count(c);
     if (c->draw->writes_pending)
         d3d11_full_barrier(c);
 }

@@ -37,31 +37,45 @@ static void log_access(const char* fn, const wchar_t* path, bool ok) {
     SetLastError(error);
 }
 
-// Whether `path` would be changed or made in the package, which is mounted read-only on the console: the
-// caller then fails with the error set here.
-static bool refuse_package_write(const wchar_t* path) {
+static bool in_package(const wchar_t* path) {
     wchar_t full[PATH_CAP];
     usize dir = wcslen(g_title.dir);
     DWORD length = path ? GetFullPathNameW(path, PATH_CAP, full, nullptr) : 0;
-    if (length <= dir || length >= PATH_CAP || _wcsnicmp(full, g_title.dir, dir) != 0 || full[dir] != L'\\')
+    return length > dir && length < PATH_CAP && _wcsnicmp(full, g_title.dir, dir) == 0 && full[dir] == L'\\';
+}
+
+// Whether `path` would be changed or made in the package, which is mounted read-only on the console: the
+// caller then fails with the error set here.
+static bool refuse_package_write(const wchar_t* path) {
+    if (!in_package(path))
         return false;
-    LOG_I("file", "refused a write into the package: %ls", full);
+    LOG_I("file", "refused a write into the package: %ls", path);
     SetLastError(ERROR_WRITE_PROTECT);
     return true;
 }
 
 static bool opens_for_writing(DWORD access, DWORD disposition, const wchar_t* path) {
-    const DWORD k_write = GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE |
-                          FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA | WRITE_DAC | WRITE_OWNER;
+    const DWORD k_write =
+        GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE | WRITE_DAC | WRITE_OWNER;
     return (access & k_write) || disposition == CREATE_ALWAYS || disposition == TRUNCATE_EXISTING ||
            (disposition != OPEN_EXISTING && GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES);
+}
+
+// Refuses opens that would change the package. Those to read a file and change its attributes work on a
+// read-only volume, where only the change fails: they get no right to it.
+static bool refuse_package_open(const wchar_t* path, DWORD* access, DWORD disposition) {
+    if (path && opens_for_writing(*access, disposition, path))
+        return refuse_package_write(path);
+    if ((*access & (FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA)) && in_package(path))
+        *access &= ~(DWORD)(FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA);
+    return false;
 }
 
 static HANDLE WINAPI hk_CreateFileW(LPCWSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa,
                                     DWORD disposition, DWORD flags, HANDLE template_file) {
     wchar_t buf[PATH_CAP];
     const wchar_t* p = host_path(path, buf);
-    if (p && opens_for_writing(access, disposition, p) && refuse_package_write(p))
+    if (refuse_package_open(p, &access, disposition))
         return INVALID_HANDLE_VALUE;
     HANDLE h = CreateFileW(p, access, share, sa, disposition, flags, template_file);
     log_access("CreateFileW", p, h != INVALID_HANDLE_VALUE);
@@ -79,7 +93,7 @@ static HANDLE WINAPI hk_CreateFile2(LPCWSTR path, DWORD access, DWORD share, DWO
                                     LPCREATEFILE2_EXTENDED_PARAMETERS params) {
     wchar_t buf[PATH_CAP];
     const wchar_t* p = host_path(path, buf);
-    if (p && opens_for_writing(access, disposition, p) && refuse_package_write(p))
+    if (refuse_package_open(p, &access, disposition))
         return INVALID_HANDLE_VALUE;
     HANDLE h = CreateFile2(p, access, share, disposition, params);
     log_access("CreateFile2", p, h != INVALID_HANDLE_VALUE);

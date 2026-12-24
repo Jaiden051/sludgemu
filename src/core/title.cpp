@@ -210,6 +210,7 @@ static void read_manifest(TitleInfo* out) {
         FAILED(xml->SetProperty(XmlReaderProperty_DtdProcessing, DtdProcessing_Prohibit)) ||
         FAILED(xml->SetInput(file.Get())))
         return;
+    char display[1024] = {};
     XmlNodeType type;
     while (xml->Read(&type) == S_OK) {
         const wchar_t* name = nullptr;
@@ -220,7 +221,11 @@ static void read_manifest(TitleInfo* out) {
             LOG_W("title", "the package manifest's identity isn't valid");
         else if (!wcscmp(name, L"XboxFission") && attribute(xml.Get(), L"IsFissionApp", fission))
             out->fission = !strcmp(fission, "true");
+        else if (!wcscmp(name, L"DisplayName") && !scalar(xml.Get(), display))
+            LOG_W("title", "the package manifest's display name isn't valid");
     }
+    load_resource(out->dir, display);
+    str_to_wide(out->display_name, ARRAY_COUNT(out->display_name), display);
 }
 
 static void set_error(wchar_t* error, usize cap, const wchar_t* fmt, const wchar_t* arg) {

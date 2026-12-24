@@ -747,7 +747,7 @@ void ti_graphics_prologue(IrTranslator& x) {
     bool pixel = info.stage == SHADER_PIXEL;
     // User SGPRs from the root constants; the console system values in s0..s7 have no desktop counterpart
     // and are 0 (as the rest).
-    u32 first_user = info.gfx7 ? CONSOLE_GFX7_FIRST_ROOT_SGPR : CONSOLE_FIRST_ROOT_SGPR_GRAPHICS;
+    u32 first_user = info.gfx7 ? gfx7_first_root_sgpr(info) : CONSOLE_FIRST_ROOT_SGPR_GRAPHICS;
     for (u32 r = 0; r < 128; r++) {
         bool user = r >= first_user && r < mesh_user_end(info);
         ir_var_write(x.m, x.sgpr_var[r], user ? ti_user_data(x, r) : x.k(0));
@@ -805,6 +805,10 @@ void ti_graphics_prologue(IrTranslator& x) {
     if (pixel) {
         zero_vars(x, &x.out_target[0][0], 32);
         zero_vars(x, &x.out_depth, 1);
+        for (IrVar& v : x.direct) {
+            v = ir_var(x.m, IR_I32);
+            ir_var_write(x.m, v, x.k(0));
+        }
     } else {
         zero_vars(x, x.out_position, 4);
         zero_vars(x, x.out_clip, 8);
@@ -1170,8 +1174,9 @@ bool ti_emit_fetch_subroutine(IrTranslator& x, const RdnaInst& in) {
             ti_write_vgpr(x, in, t.info->fetch_vgpr[i] + c, element_component(x, i, component & 3));
         }
     }
-    // The return address, which the subroutine jumps back to.
-    ti_write_sgpr(x, in.dst[0], 0, x.k(in.offset + 4));
+    // The return address, which the subroutine jumps back to, or what it leaves there (see tags_transfer).
+    ti_write_sgpr(x, in.dst[0], 0,
+                  t.info->gfx7_uses ? ti_user_data(x, t.info->parameters[0].sgpr) : x.k(in.offset + 4));
     ti_write_sgpr(x, in.dst[0], 1, x.k(0));
     return true;
 }

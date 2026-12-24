@@ -113,6 +113,9 @@ struct D3d11Resource {
     u64 descriptor[2]; // the hardware's buffer descriptor; title code offsets it and binds the result
     void* memory;      // dynamic resources: where the immediate context has them
     u64 reserved;
+    // The console runtime's own state, whose bit 0 of 0x16C title code carries over from a texture to its
+    // copy.
+    u8 runtime_state[0x130];
 
     D3D11_RESOURCE_DIMENSION dimension;
     union {
@@ -124,6 +127,10 @@ struct D3d11Resource {
     ConsoleResource* d3d12;        // textures
     u32 state;                     // textures: the D3D12_RESOURCE_STATES the immediate context left it in
     u32 views;                     // textures: what d3d11_texture_view knows one of its views by, plus one
+    u64 writes_seen;               // textures: see d3d11_follow_gpu_writes
+    struct X360Source* x360;       // textures over memory in an Xbox 360 layout: what they show
+    D3d11Resource* float_10;       // textures with views in 10-bit floats: the twin those are of
+    struct D3d11Float10* twin_of;  // such twins
     u32 use_hint;                  // textures: where a deferred context's list last had it among its own
     u64 owned_attributes;          // buffers whose memory the runtime allocated
     u64 submission;                // staging buffers: the last one that uses it, or D3D11_SUBMISSION_UNKNOWN
@@ -131,7 +138,7 @@ struct D3d11Resource {
     u64 first_memory;              // dynamic buffers: where the descriptors of their views have them
     D3d11Rename* volatile renames; // dynamic buffers: by D3d11Context::index, null until one is needed
 };
-static_assert(offsetof(D3d11Resource, dimension) == 0x40, "Direct3D 11 resource layout");
+static_assert(offsetof(D3d11Resource, runtime_state) == 0x40, "Direct3D 11 resource layout");
 #define D3D11_SUBMISSION_UNKNOWN (~0ull) // a deferred context's list uses it
 
 // A view described in the hardware's own formats and swizzles.
@@ -196,6 +203,15 @@ struct D3d11TextureView {
 DXGI_FORMAT d3d11_hardware_format(u32 data_format, u32 number_format);
 // False for descriptors of anything but a view of a live texture.
 bool d3d11_texture_view(const u64 descriptor[4], D3d11TextureView* out);
+#define IMAGE_ADDRESS_MASK 0xFFFFFFFFFFull // image descriptors': in units of 256 bytes
+
+// The same for translated programs.
+struct D3d11TranslatedView {
+    D3D12_CPU_DESCRIPTOR_HANDLE desktop[2]; // the view, and with its numbers read as unsigned normalized ones
+    const u32* descriptor;                  // the hardware's
+    u32 kind;                               // its shadow record's last dword
+};
+bool d3d11_translated_view(const u64 descriptor[4], D3d11TranslatedView* out);
 // The most detailed mip shaders read through a shader resource view, from its next binding on.
 void d3d11_set_view_min_lod(D3d11View* view, f32 min_lod);
 // The console descriptor of a render target view of nothing, for gaps between bound targets.
@@ -310,6 +326,7 @@ struct D3d11Shader {
     bool machine_code_only; // its container has no portable bytecode, or some that isn't
     u32 slot_count;
     D3d11ShaderSlot* slots;
+    ConsoleContainerShader* machine_code; // opened, once it is translated (d3d11_machine_code)
 };
 
 struct D3d11InputLayout {
@@ -425,6 +442,10 @@ struct D3d11DescriptorBlock {
     ID3D12DescriptorHeap* heap;
     u32 first;
     u32 used;
+    // Heaps of translated programs: the heap's descriptor shadow (shader/translate.h), and where the GPU has
+    // it.
+    u8* shadow;
+    u64 shadow_address;
 };
 // The blocks taken for what the context is recording, the newest first; and its queries that ended.
 D3d11DescriptorBlock** d3d11_batch_descriptors(D3d11Context* context);
@@ -447,6 +468,12 @@ struct D3d11Bundle;
 D3d11Bundle* d3d11_bundle_start(D3d11Context* context, bool keep);
 void d3d11_bundle_run(D3d11Context* context, const D3d11Bundle* bundle);
 void d3d11_bundle_free(D3d11Bundle* bundle);
+// Shaders of a context write [address, address + bytes) from now on.
+void d3d11_note_gpu_write(const D3d11Context* context, u64 address, u64 bytes);
+// Work about to be recorded reads a texture: one over memory that shaders wrote since it was last read gets
+// what they wrote.
+void d3d11_follow_gpu_writes(D3d11Context* context, D3d11Resource* texture);
+
 struct D3d11DrawState* d3d11_draw_state_new();
 // Everything bound back to the default (ClearState).
 void d3d11_draw_state_clear(D3d11Context* context);
@@ -458,12 +485,28 @@ void d3d11_draw_state_unbound(D3d11Context* context);
 void d3d11_give_descriptors(D3d11DescriptorBlock* first);
 bool d3d11_query_take(u32* index);
 void d3d11_query_give(u32 index);
+// Titles have the hardware write its running counts of the samples that passed the depth test, one per depth
+// unit, and take the difference of two. From the first d3d11_write_sample_counts on, draws are counted.
+void d3d11_write_sample_counts(D3d11Context* context, u64 address, u32 stride, u32 units);
+// Before work recorded that isn't the title's drawing, and before the list ends or may be split.
+void d3d11_pause_sample_count(D3d11Context* context);
 
 // `format` and `swap` are the hardware's numbers.
 void d3d11_set_index_buffer(D3d11Context* context, u32 format, u32 swap, u64 address);
 // Sets a register of the graphics hardware by its number.
 void d3d11_set_register(D3d11Context* context, u32 number, u32 value);
 void d3d11_use_window_offset(D3d11Context* c, bool use);
+// The desktop has no textures in 10-bit floats (CONSOLE_FORMAT_R10G10B10_7E3_A2_FLOAT). Views of a title's
+// texture in them are of a twin with wider floats, which work recorded next has the texture's contents in
+// after d3d11_float_10_use. What it writes there gets to the texture with d3d11_float_10_finish, which has to
+// come before other work that may find the texture's memory. `replaces`: the work writes all of it.
+struct D3d11Float10 {
+    D3d11Resource* texture;             // the title's
+    D3D12_CPU_DESCRIPTOR_HANDLE target; // render target view of the twin
+    D3D12_CPU_DESCRIPTOR_HANDLE packed; // and of the texture, as integers
+};
+void d3d11_float_10_use(D3d11Context* c, D3d11Resource* twin, bool writes, bool replaces);
+void d3d11_float_10_finish(D3d11Context* c);
 void d3d11_set_rasterizer(D3d11Context* context, D3d11State* state);
 
 // --- interfaces for the console's own software (d3d11_private.cpp) ------------------------------------

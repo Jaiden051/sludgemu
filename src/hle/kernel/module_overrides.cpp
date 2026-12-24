@@ -276,6 +276,7 @@ static BOOL WINAPI hk_CreateProcessW(const wchar_t* application, wchar_t* comman
         SetLastError(error);
         return FALSE;
     }
+    watch_starvation(out->dwProcessId);
     if (!(flags & CREATE_SUSPENDED))
         ResumeThread(out->hThread);
     LOG_I("kernel", "started a program of the package (process %lu)", out->dwProcessId);

@@ -212,8 +212,14 @@ struct CoreWindow : WinRtObject<WindowInterface> {
 
 static CoreWindow g_core_window;
 
+#define WM_FULL_RESOURCES (WM_APP + 0) // see Application::Run
+
+static void raise_resource_availability();
+
 static LRESULT CALLBACK core_window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     CoreWindow& w = g_core_window;
+    if (msg == WM_FULL_RESOURCES)
+        raise_resource_availability();
     if (!g_local_play.kbm)
         return DefWindowProcW(hwnd, msg, wp, lp);
     switch (msg) {
@@ -379,6 +385,9 @@ struct Application : WinRtObject<ICoreApplication> {
             hr = view->Load(nullptr);
         if (SUCCEEDED(hr))
             hr = g_view.m_activated.InvokeAll(&g_view, &g_activated_args);
+        // The console starts titles with constrained resources and gives them all once they are active.
+        // Titles are told when they next process events, and some are silent until then.
+        PostMessageW(g_core_window.m_hwnd, WM_FULL_RESOURCES, 0, 0);
         if (SUCCEEDED(hr))
             hr = view->Run();
         if (SUCCEEDED(hr))
@@ -433,6 +442,11 @@ static Application g_application;
 static ApplicationExit g_exit;
 static GpuPolicy g_gpu_policy;
 static ApplicationResources g_resources;
+
+static void raise_resource_availability() {
+    g_resources.ResourceAvailabilityChanged.InvokeAll(nullptr, nullptr);
+}
+
 static WindowStatics g_window_statics;
 
 static IInspectable* application_statics(REFIID iid) {

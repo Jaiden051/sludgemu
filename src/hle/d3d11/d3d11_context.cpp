@@ -275,6 +275,8 @@ static void submit_batch(D3d11Context* self, D3d11Batch* batch) {
 }
 
 u64 d3d11_submit(D3d11Context* self) {
+    d3d11_float_10_finish(self);
+    d3d11_pause_sample_count(self);
     if (!anything_recorded(self)) {
         if (self->waits) // an empty submission, done when what the queue waits for is
             queue_signal(self->queue, self->fence, ++self->submitted);
@@ -370,6 +372,8 @@ static const D3d11Class k_command_list_class = {"ID3D11CommandList", k_command_l
 static HRESULT WINAPI context_finish_command_list(D3d11Context* self, BOOL restore, D3d11CommandList** out) {
     if (!self->deferred)
         return DXGI_ERROR_INVALID_CALL;
+    d3d11_float_10_finish(self);
+    d3d11_pause_sample_count(self);
     D3d11Batch* batch = self->batch;
     HRESULT hr = self->bundles ? S_OK : list_close(self->list);
     D3d11CommandList* l = (D3d11CommandList*)d3d11_alloc_child(sizeof(D3d11CommandList),
@@ -419,6 +423,10 @@ static void WINAPI context_clear_render_target_view(D3d11Context* self, D3d11Vie
                                                     const FLOAT color[4]) {
     if (!view)
         return;
+    if (view->resource->twin_of)
+        d3d11_float_10_use(self, view->resource, true, true);
+    else
+        d3d11_float_10_finish(self);
     d3d11_use(self, view->resource, D3D12_RESOURCE_STATE_RENDER_TARGET);
     list_clear_render_target_view(self->list, view->target, color, 0, nullptr);
     d3d11_draw_state_unbound(self);
@@ -439,6 +447,7 @@ static void WINAPI context_clear_depth_stencil_view(D3d11Context* self, D3d11Vie
                                                     FLOAT depth, UINT8 stencil) {
     if (!view)
         return;
+    d3d11_float_10_finish(self);
     d3d11_use(self, view->resource, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     list_clear_depth_stencil_view(self->list, view->target, (D3D12_CLEAR_FLAGS)flags, depth, stencil, 0,
                                   nullptr);
@@ -468,39 +477,38 @@ static void WINAPI context_insert_wait_on_fence(D3d11Context* self, UINT, UINT64
 }
 
 static void WINAPI context_write_value_bottom_of_pipe(D3d11Context* self, void* destination, UINT value) {
+    d3d11_pause_sample_count(self);
     list_write_32bit_bottom_of_pipe_x(self->list, (u64)destination, value, 0, 0);
     d3d11_draw_state_unbound(self);
 }
 
 static void WINAPI context_write_value_end_of_pipe_64(D3d11Context* self, void* destination, UINT64 value,
                                                       UINT) {
+    d3d11_pause_sample_count(self);
     list_write_64bit_bottom_of_pipe_x(self->list, (u64)destination, value, 0, 0);
     d3d11_draw_state_unbound(self);
 }
 
 // Every depth unit of the hardware keeps an occlusion count of its own, all of which titles add up.
-#define OCCLUSION_COUNT_VALID   0x8000000000000000ull
 #define QUERY_USE_LAST_SETTINGS 0x100
 
-// shortcut: whatever was drawn counts as visible (each write is higher than any before it), so titles draw
-// what they could have skipped; to do with desktop queries once a title needs the counts themselves.
-static void WINAPI context_write_query(D3d11Context* self, UINT type, UINT, UINT flags, D3d11Resource* buffer,
-                                       UINT offset, UINT stride) {
-    static volatile LONG64 s_count;
+static void WINAPI context_write_query(D3d11Context* self, UINT type, UINT index, UINT flags,
+                                       D3d11Resource* buffer, UINT offset, UINT stride) {
     if (type != D3D11_QUERY_OCCLUSION || !buffer) {
         LOG_W_ONCE("d3d11", "queries of type %u aren't written", type);
         return;
     }
     if (flags & QUERY_USE_LAST_SETTINGS)
         LOG_W_ONCE("d3d11", "queries written with the settings of the last one aren't supported");
-    u64 value = (u64)InterlockedIncrement64(&s_count) << 12 | OCCLUSION_COUNT_VALID;
-    u64 address = d3d11_buffer_address(self, buffer) + offset;
-    u32 units = console_profile().model == CONSOLE_ONE_X ? 8 : 4;
-    for (u32 i = 0; i < units; i++)
-        if (!(flags & 0xFF) || flags & 1u << i)
-            list_write_64bit_bottom_of_pipe_x(self->list, address + (u64)i * stride, value, 0, 0);
-    d3d11_draw_state_unbound(self);
+    if (index)
+        LOG_W_ONCE("d3d11", "the second occlusion count is written as the first");
+    u32 units = console_profile().model == CONSOLE_ONE_X ? 0xFF : 0xF;
+    d3d11_write_sample_counts(self, d3d11_buffer_address(self, buffer) + offset, stride,
+                              flags & 0xFF ? flags & units : units);
 }
+
+// shortcut: counts run on, which is the same to titles that take differences; to do once one reads a count
+// alone.
 static void WINAPI context_reset_query(D3d11Context*, UINT, UINT, UINT) {}
 static void WINAPI context_configure_query(D3d11Context*, UINT, const void*, UINT) {}
 static void WINAPI context_set_predication_from_query(D3d11Context*, UINT, D3d11Resource*, UINT, UINT) {}

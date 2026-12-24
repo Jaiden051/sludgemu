@@ -7,8 +7,15 @@
 
 #include "common/log.h"
 
-#define DISPLAY_WIDTH  1920.0f
-#define DISPLAY_HEIGHT 1080.0f
+// The display a swap chain is placed on, in whose pixels presents give positions and scales: one of 4K for
+// chains larger than 1080p.
+static f32 display_width(const DXGI_SWAP_CHAIN_DESC1& d) {
+    return d.Width > 1920 || d.Height > 1080 ? 3840.0f : 1920.0f;
+}
+
+static f32 display_height(const DXGI_SWAP_CHAIN_DESC1& d) {
+    return display_width(d) * 9 / 16;
+}
 
 struct D3d11DxgiObject {
     D3d11Object object;
@@ -132,8 +139,8 @@ static HRESULT WINAPI swap_chain_get_desc1(D3d11SwapChain* self, DXGI_SWAP_CHAIN
 static HRESULT WINAPI swap_chain_present(D3d11SwapChain* self, UINT interval, UINT) {
     D3d11PresentParameters p = {};
     p.source = {0, 0, (LONG)self->desc.Width, (LONG)self->desc.Height};
-    p.scale_horizontal = DISPLAY_WIDTH / (f32)self->desc.Width;
-    p.scale_vertical = DISPLAY_HEIGHT / (f32)self->desc.Height;
+    p.scale_horizontal = display_width(self->desc) / (f32)self->desc.Width;
+    p.scale_vertical = display_height(self->desc) / (f32)self->desc.Height;
     return DXGIXPresentArray(interval, 0, 0, 1, &self, &p);
 }
 
@@ -217,11 +224,12 @@ HRESULT WINAPI DXGIXPresentArray(UINT interval, UINT, UINT, UINT count, D3d11Swa
             continue;
         d3d11_use(context, swap_chains[i]->buffer, D3D12_RESOURCE_STATE_PRESENT);
         sources[shown] = p.source;
+        f32 width = display_width(swap_chains[i]->desc), height = display_height(swap_chains[i]->desc);
         f32* d = destinations[shown];
-        d[0] = (f32)p.destination.x / DISPLAY_WIDTH;
-        d[1] = (f32)p.destination.y / DISPLAY_HEIGHT;
-        d[2] = d[0] + (f32)(p.source.right - p.source.left) * p.scale_horizontal / DISPLAY_WIDTH;
-        d[3] = d[1] + (f32)(p.source.bottom - p.source.top) * p.scale_vertical / DISPLAY_HEIGHT;
+        d[0] = (f32)p.destination.x / width;
+        d[1] = (f32)p.destination.y / height;
+        d[2] = d[0] + (f32)(p.source.right - p.source.left) * p.scale_horizontal / width;
+        d[3] = d[1] + (f32)(p.source.bottom - p.source.top) * p.scale_vertical / height;
         ConsolePresentPlane& plane = planes[shown];
         plane.token = g_frame;
         plane.resource_count = 1;
