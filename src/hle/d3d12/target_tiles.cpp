@@ -27,6 +27,13 @@ struct TileRun {
     u32 count;
 };
 
+// Whose tiles the textures of a class have (see target_tiles.h).
+enum TileSharing : u8 {
+    TILES_OWN,    // the class's, until its contents start anew
+    TILES_SHARED, // the title memory's, with other classes
+    TILES_APART,  // the class's for good: it started over memory another class still used
+};
+
 struct TargetTexture {
     ConsoleResource* resource;
     ID3D12Resource* texture; // our reference
@@ -43,6 +50,9 @@ struct TargetTexture {
     bool stale;                  // tiles to resolve before the next submission
     bool initialized;            // resolved once (render target and depth: fresh regions discarded)
     bool resolved;               // resolved once: its keys are known
+    bool held;                   // its contents started and the title isn't done with them
+    bool ended;                  // the title was done with all its contents once
+    TileSharing sharing;         // equal in all textures of its class
     u32 id;
     u64 klass;
     TargetRegion* regions;
@@ -102,6 +112,13 @@ static struct {
     u32 next_id;
 } g_targets = {SRWLOCK_INIT};
 
+// The class whose contents last started in each tile of the pool. Under g_targets.lock.
+struct TileOwner {
+    u64 klass; // 0: none
+    u64 start; // of its textures
+};
+static TileOwner s_owners[GPU_TILE_MAX_HEAPS * GPU_TILE_HEAP_TILES];
+
 // Lock-free fast-path bitsets of activated and SRV-checked target IDs.
 #define ACTIVE_ID_BITS 16384u
 static volatile long g_active_ids[ACTIVE_ID_BITS / 32];
@@ -135,6 +152,7 @@ static u32 acquire_tile(u64* key, bool* kept, u64 start) {
     if (!gpu_tiles_alloc(GPU_TILE_DOMAIN_TARGET, 1, &tile))
 #endif
         FATAL("out of video memory resolving the tiles of a texture at 0x%llx", start);
+    s_owners[tile] = {};
     if (*key != SHARED_TILE_PRIVATE && !shared_tile_insert(&g_targets.shared, *key, tile)) {
         // A tile keyed by the memory is what every alias of that memory must resolve to; making this
         // texture's own would let an alias resolve elsewhere and lose the contents they share.
@@ -438,13 +456,11 @@ static void zero_fresh(const TargetTexture* t) {
 
 // Gives each tile of `t` the tile of what its page shows now, and maps the ones that changed on the tile
 // queue. A new texture's regions without contents are discarded. Lock held.
-// The key a texture of class `klass` names the tile of title memory `key` by: textures share a tile only
-// where they are of one class (one description from one place, gpu/tile_classes.h). Desktop drivers
-// lay each description's texels out in their own way, so
-// the bytes one description leaves in a tile are garbage to another (whole tiles of NaN in a title's HDR
-// target, written through a tile another texture over the same pages had filled); the console's aliasing
-// of one memory by several descriptions can't be had by sharing tiles. A texture of another class over
-// the same memory gets tiles of its own, zeros until written.
+// The key a texture of class `klass` names the tile of title memory `key` by (one description from one
+// place, gpu/tile_classes.h). Class 0 names the tile classes share once the title starts their contents
+// anew: desktop drivers lay each description's texels out in their own way, so the bytes one leaves in a
+// tile are garbage to another (whole tiles of NaN in a title's HDR target, written through a tile another
+// texture over the same pages had filled).
 static u64 class_key(u64 key, u64 klass) {
     if (key == SHARED_TILE_PRIVATE)
         return key;
@@ -455,6 +471,11 @@ static u64 class_key(u64 key, u64 klass) {
     h = (h ^ (h >> 27)) * 0x94D049BB133111EBull;
     h ^= h >> 31;
     return h > 1 ? h : h + 2;
+}
+
+// The key `t` names the tile of title memory `key` by.
+static u64 tile_key(const TargetTexture* t, u64 key) {
+    return class_key(key, t->sharing == TILES_SHARED ? 0 : t->klass);
 }
 
 static bool ensure_scratch_keys(u32 count) {
@@ -484,8 +505,7 @@ static bool has_live_class_tile_locked(const TargetTexture* t) {
     u64* keys = g_targets.scratch_keys;
     shared_tile_keys(t->start, pages, keys);
     for (u32 i = 0; i < pages; i++) {
-        if (keys[i] != SHARED_TILE_PRIVATE &&
-            shared_tile_exists(&g_targets.shared, class_key(keys[i], t->klass)))
+        if (keys[i] != SHARED_TILE_PRIVATE && shared_tile_exists(&g_targets.shared, tile_key(t, keys[i])))
             return true;
     }
     return false;
@@ -504,7 +524,7 @@ static void resolve(TargetTexture* t) {
     pages = pages < t->tile_count ? pages : t->tile_count;
     shared_tile_keys(t->start, pages, keys);
     for (u32 i = 0; i < pages; i++)
-        keys[i] = class_key(keys[i], t->klass);
+        keys[i] = tile_key(t, keys[i]);
     for (u32 i = pages; i < t->tile_count; i++)
         keys[i] = SHARED_TILE_PRIVATE;
 
@@ -650,6 +670,9 @@ static TargetTexture* make_texture(ConsoleResource* r, ID3D12Resource* texture, 
     t->srv_checked = false;
     t->stale = false;
     t->resolved = false;
+    t->held = false;
+    t->ended = false;
+    t->sharing = TILES_OWN;
     t->regions = (TargetRegion*)(t + 1);
     t->keys = (u64*)(t->regions + region_count);
     t->tiles = (u32*)(t->keys + total);
@@ -757,6 +780,13 @@ bool target_tiles_add(ConsoleResource* r, ID3D12Resource* texture, const D3D12_R
     }
     texture->AddRef();
     u32 at = lower_bound(t->start);
+    // A class keeps its tiles while it has textures, removed ones that still map them included.
+    for (u32 i = at; i < g_targets.count && g_targets.entries[i]->start == t->start; i++)
+        if (g_targets.entries[i]->klass == t->klass)
+            t->sharing = g_targets.entries[i]->sharing;
+    for (long i = 0; i < g_targets.removed_count; i++)
+        if (g_targets.removed[i]->klass == t->klass)
+            t->sharing = g_targets.removed[i]->sharing;
     memmove(&g_targets.entries[at + 1], &g_targets.entries[at],
             (g_targets.count - at) * sizeof(TargetTexture*));
     g_targets.entries[at] = t;
@@ -970,6 +1000,130 @@ void target_tiles_submit() {
         g_targets.unused_count = 0;
         ReleaseSRWLockExclusive(&g_targets.lock);
     }
+}
+
+// --- sharing -----------------------------------------------------------------------------------------
+
+void target_tiles_note(ListRecording* list, const ConsoleResource* r, const D3D12_TEXTURE_BARRIER& b) {
+    const TargetTexture* t = r->target;
+    if (!t)
+        return;
+    bool ends = b.LayoutAfter == D3D12_BARRIER_LAYOUT_UNDEFINED;
+    bool starts = !ends && (b.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED ||
+                            (b.Flags & D3D12_TEXTURE_BARRIER_FLAG_DISCARD));
+    const D3D12_BARRIER_SUBRESOURCE_RANGE& s = b.Subresources;
+    bool whole = s.NumMipLevels ? !s.IndexOrFirstMipLevel && s.NumMipLevels >= t->mips &&
+                                      !s.FirstArraySlice && s.NumArraySlices >= t->slices
+                                : s.IndexOrFirstMipLevel == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    if (!starts && !(ends && whole))
+        return;
+    if (list->target_use_count == list->target_use_capacity) {
+        u32 capacity = list->target_use_capacity ? list->target_use_capacity * 2 : 64;
+        ListRecording::TargetUse* grown = (ListRecording::TargetUse*)realloc(
+            list->target_uses, capacity * sizeof(ListRecording::TargetUse));
+        if (!grown)
+            FATAL("out of memory noting a render target's use");
+        list->target_uses = grown;
+        list->target_use_capacity = capacity;
+    }
+    list->target_uses[list->target_use_count++] = {t->id, starts, whole};
+}
+
+// Whether the title still uses a texture of class `klass` at `start`, `except` aside. Lock held.
+static bool class_held(u64 klass, u64 start, const TargetTexture* except) {
+    for (u32 i = lower_bound(start); i < g_targets.count && g_targets.entries[i]->start == start; i++) {
+        const TargetTexture* s = g_targets.entries[i];
+        if (s != except && s->klass == klass && s->held)
+            return true;
+    }
+    return false;
+}
+
+// Gives all textures of the class of `t` other tiles, from the next submission on. Lock held.
+static void set_sharing(const TargetTexture* t, TileSharing sharing) {
+    for (u32 i = lower_bound(t->start); i < g_targets.count && g_targets.entries[i]->start == t->start; i++) {
+        TargetTexture* s = g_targets.entries[i];
+        if (s->klass != t->klass)
+            continue;
+        s->sharing = sharing;
+        if (s->active && !s->stale) {
+            s->stale = true;
+            InterlockedIncrement(&g_targets.stale);
+        }
+    }
+}
+
+// Whether a shared tile of the memory under `t` belongs to another class the title still uses. Lock held.
+static bool memory_held(const TargetTexture* t, u32 pages) {
+    bool shares = t->sharing == TILES_SHARED;
+    if (!shares) {
+        if (!ensure_scratch_keys(pages))
+            FATAL("out of memory looking up the tiles of a texture at 0x%llx", t->start);
+        shared_tile_keys(t->start, pages, g_targets.scratch_keys);
+    }
+    u64 checked = t->klass;
+    for (u32 i = 0; i < pages; i++) {
+        u32 tile = t->tiles[i];
+        if (!shares &&
+            (g_targets.scratch_keys[i] == SHARED_TILE_PRIVATE ||
+             !shared_tile_exists(&g_targets.shared, class_key(g_targets.scratch_keys[i], 0), &tile)))
+            continue;
+        if (tile == GPU_NO_TILE)
+            continue;
+        const TileOwner& o = s_owners[tile];
+        if (!o.klass || o.klass == checked)
+            continue;
+        if (o.klass != t->klass && class_held(o.klass, o.start, nullptr))
+            return true;
+        checked = o.klass;
+    }
+    return false;
+}
+
+// The contents of `t` start anew (`whole`: all of them). Lock held.
+static void start_contents(TargetTexture* t, bool whole) {
+    bool class_in_use = class_held(t->klass, t->start, t);
+    t->held = true;
+    if (class_in_use || t->sharing == TILES_APART || !t->resolved)
+        return;
+    if (t->sharing == TILES_OWN && !whole && !t->ended)
+        return; // the rest of its contents may still count
+    u32 pages = (u32)(t->size >> MEM_PAGE_SHIFT);
+    pages = pages < t->tile_count ? pages : t->tile_count;
+    if (memory_held(t, pages)) {
+        for (u32 i = 0; i < pages; i++) // the shared tiles it leaves are no longer its class's
+            if (t->tiles[i] != GPU_NO_TILE && s_owners[t->tiles[i]].klass == t->klass)
+                s_owners[t->tiles[i]] = {};
+        set_sharing(t, TILES_APART);
+        return;
+    }
+    if (t->sharing == TILES_OWN) {
+        set_sharing(t, TILES_SHARED);
+        resolve(t);
+    }
+    for (u32 i = 0; i < pages; i++)
+        if (t->keys[i] != SHARED_TILE_PRIVATE)
+            s_owners[t->tiles[i]] = {t->klass, t->start};
+}
+
+void target_tiles_follow(const ListRecording* list) {
+    if (!list->target_use_count || !g_targets.queue)
+        return;
+    target_tiles_submit(); // the textures' tiles are known from here on
+    AcquireSRWLockExclusive(&g_targets.lock);
+    for (u32 i = 0; i < list->target_use_count; i++) {
+        TargetTexture* t = find_live(list->target_uses[i].id);
+        if (!t)
+            continue;
+        const ListRecording::TargetUse& use = list->target_uses[i];
+        if (!use.starts) {
+            t->held = false;
+            t->ended = true;
+        } else if (!t->held) {
+            start_contents(t, use.whole);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_targets.lock);
 }
 
 // --- ids ---------------------------------------------------------------------------------------------

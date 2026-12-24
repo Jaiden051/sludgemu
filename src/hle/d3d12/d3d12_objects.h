@@ -457,6 +457,15 @@ struct ListRecording {
     }* built_structures;
     u32 built_structure_count;
     u32 built_structure_capacity;
+    // Where the title's barriers start target textures' contents anew or end their use, in order (see
+    // target_tiles_follow). Reused across resets.
+    struct TargetUse {
+        u32 id;
+        bool starts; // false: ends
+        bool whole;  // of all subresources (ends always are)
+    }* target_uses;
+    u32 target_use_count;
+    u32 target_use_capacity;
 };
 
 // Drops a reference. The last one (a list's that went on with another recording, or the queue call's that

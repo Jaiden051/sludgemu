@@ -1597,9 +1597,8 @@ static bool prepare_shown_slot(ConsoleDescriptorHeap* heap, u32 desktop_index, u
 // view: an SRV/UAV descriptor mirrored into a shader-visible slot, written there directly, or copied
 // there by CopyDescriptors (which bypasses the mirror). SRV views defer activation on Tier 2+ when
 // no same-class tile exists (NULL tiles read deterministic zeros); UAV views activate immediately
-// except on depth textures that lose UAV access (which write whole-texture twins instead). No layout
-// gate: textures created UNDEFINED are made in COMMON, and any layout can be shown without a
-// preceding barrier.
+// except on depth textures that lose UAV access (which write whole-texture twins instead) and on
+// textures created UNDEFINED (the barrier they need first touches them).
 // The target texture a view of `key` touches on show, or 0. Called only at record construction, while
 // the caller holds the keeper; shows touch the copy stored in the record.
 static u32 target_id_for_view(const ViewKey& key) {
@@ -1610,7 +1609,10 @@ static u32 target_id_for_view(const ViewKey& key) {
         return 0;
     const ConsoleResource* res = (const ConsoleResource*)key.keeper;
     bool loses_uav = kind == VIEW_KEY_UAV && console_texture_loses_uav(res->desc);
-    return target_tiles_view_touches(kind, res->target != nullptr, loses_uav) ? target_tiles_id(res) : 0;
+    bool undefined = res->initial_layout == D3D12_BARRIER_LAYOUT_UNDEFINED;
+    return target_tiles_view_touches(kind, res->target != nullptr, loses_uav, undefined)
+               ? target_tiles_id(res)
+               : 0;
 }
 
 static void touch_target_record(const ViewRecord* r) {

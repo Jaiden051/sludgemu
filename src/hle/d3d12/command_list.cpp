@@ -1474,6 +1474,7 @@ void list_recording_release(ListRecording* work) {
     release_built_leases(work);
     work->built_structure_count = 0;
     work->table_count = 0;
+    work->target_use_count = 0;
     release_segment_refs(work);
     AcquireSRWLockExclusive(&g_recordings.lock);
     work->next = g_recordings.free[work->type];
@@ -1502,6 +1503,7 @@ static void list_destroy(void* object) {
     free(work->segments);
     free(work->tables);
     free(work->built_structures);
+    free(work->target_uses);
     free(work);
 }
 
@@ -1675,6 +1677,7 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
             &g_root_view_epochs); // periodic safety refresh (mapping changes bump buckets)
     reset_list_state(&self->state);
     self->work->table_count = 0;
+    self->work->target_use_count = 0;
     self->has_relocated_tables = false;
     self->has_bundle_tables = false;
     release_built_leases(self->work);

@@ -9,7 +9,8 @@
 //
 // Textures of one description over the same memory hold the same texels, as on console. Textures of
 // different descriptions don't: desktop drivers lay out (and compress) each description's texels in their
-// own way, so textures share tiles only within a class (see hle/d3d12/target_tiles.cpp, class_key).
+// own way, so classes share tiles only where neither needs what the other left (see
+// hle/d3d12/target_tiles.h).
 
 // The class of a desktop texture description with `mips` mips over title memory from `start`: equal for
 // textures that lay out and compress their texels alike (format, size, mips, samples, layout and the flags
