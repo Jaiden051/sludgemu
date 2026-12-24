@@ -1296,7 +1296,8 @@ static void plan_lds_fences(IrTranslator& x, const u32* rpo, u32 reached) {
 // too, but the desktop doesn't. One lane sends that request, and what it dominates (the path for counts out
 // of range) runs in that lane alone: a group barrier there would hang the desktop GPU, where the console's
 // barrier counts waves, not places in the code. Those blocks' barriers are left out, and every barrier of a
-// mesh shader without LDS. Without the memory, nothing is marked.
+// mesh shader without LDS. A request in the entry block is no such path: every lane runs what follows.
+// Without the memory, nothing is marked.
 static void plan_mesh_barriers(IrTranslator& x) {
     const Translator& t = x.t;
     const Program& p = t.program;
@@ -1313,7 +1314,7 @@ static void plan_mesh_barriers(IrTranslator& x) {
         free(seen);
         return;
     }
-    for (u32 a = 0; a < p.block_count; a++) {
+    for (u32 a = 1; a < p.block_count; a++) {
         bool alloc = false;
         for (u32 i = p.blocks[a].first; i < p.blocks[a].end && !alloc; i++) {
             const RdnaInst& in = p.insts[i];
@@ -1324,10 +1325,8 @@ static void plan_mesh_barriers(IrTranslator& x) {
         // The blocks reached from the entry without passing block a: the others (a included) it dominates.
         memset(seen, 0, p.block_count);
         u32 top = 0;
-        if (a != 0) {
-            seen[0] = 1;
-            stack[top++] = 0;
-        }
+        seen[0] = 1;
+        stack[top++] = 0;
         while (top) {
             u32 b = stack[--top];
             for (u32 k = 0; k < 2; k++) {
