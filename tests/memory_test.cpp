@@ -2484,11 +2484,13 @@ static void test_device_writes() {
     mem_expect_device_writes(done, spans, 2);
     CHECK(mem_device_writes_outstanding());
     CHECK(mem_device_writes_pending(0x10800, 0x10) && mem_device_writes_pending(0x4F000, 0x1001));
+    u32 finished = mem_device_writes_finished();
     CHECK(!mem_device_writes_pending(0x20000, 0x1000) && !mem_device_writes_pending(0x4F000, 0x1000));
     mem_poll_device_writes();
-    CHECK(g_write_reports == 0);
+    CHECK(g_write_reports == 0 && mem_device_writes_finished() == finished);
     SetEvent(done);
     mem_poll_device_writes();
+    CHECK(mem_device_writes_finished() != finished);
     CHECK(g_write_reports == 2 && g_write_base == 0x50000 && g_write_size == 0x2000);
     CHECK(!mem_device_writes_outstanding() && !mem_device_writes_pending(0x10800, 0x10));
 

@@ -63,6 +63,7 @@ enum UnitFlags {
     UNIT_SPLITS_SHIFT = 14,       // where its watches are cut (see Watch layouts): bit i of the splits at 14 + i
     UNIT_SPLITS_MASK = 0xFFFEu << 14,
     UNIT_WATCH_NEW = 1u << 30,    // watched coarse since its tile was made: no CPU write found yet
+    UNIT_PARKED = 1u << 31,       // in g_pt.parked: a device writes it, nothing to do before that ends
 };
 
 enum PtRouteReason : u32 {
@@ -324,6 +325,11 @@ static struct {
     // Work for the next submission.
     PtWatchMap watched; // address of each armed watch -> its unit's key (zero-tombstone)
     Array<u64> work;    // unit keys (UNIT_LISTED)
+    // Unit keys (UNIT_PARKED) put off because a device was writing their memory. They become work again when
+    // device writes finish (see unpark_units), not at every flush: a title streaming has hundreds of such
+    // pages at any time, and flushes run many times a frame.
+    Array<u64> parked;
+    u32 parked_at; // mem_device_writes_finished() before the looks that parked them
     Array<PendingMap> maps;
     // Tiles units let go of: the segments map them until the next flush applies `maps`, so they go back
     // to the pool only once that flush is counted (see release_freed_tiles).
@@ -718,6 +724,13 @@ u32 gpu_page_tables_test_entry(u64 address) {
     u32 entry = exists ? page_entry(&g_pt.entries, (u32)index, page) : 0;
     ReleaseSRWLockShared(&g_pt.lock);
     return entry;
+}
+
+void gpu_page_tables_test_units(u32* listed, u32* parked) {
+    AcquireSRWLockShared(&g_pt.lock);
+    *listed = g_pt.work.count;
+    *parked = g_pt.parked.count;
+    ReleaseSRWLockShared(&g_pt.lock);
 }
 
 void gpu_page_tables_test_serve_stores(bool on) {
@@ -1832,7 +1845,7 @@ bool gpu_translate_current(u64 address, u64 size, GpuAddress* out, bool* out_pag
                             any_gpu_newer = true;
                             break;
                         }
-                        if (u->flags & (UNIT_DIRTY | UNIT_FRESH | UNIT_LISTED))
+                        if (u->flags & (UNIT_DIRTY | UNIT_FRESH | UNIT_LISTED | UNIT_PARKED))
                             any_dirty = true;
                     }
                 }
@@ -2346,7 +2359,7 @@ static void on_frames_freed(u64 count, const u64* pfns) {
         if (u.flags & UNIT_WATCHED)
             watched_take(u.va);
         free_unit_tile(&u);
-        u.flags &= UNIT_LISTED; // a listed key finds nothing to do; a return finds it gone
+        u.flags &= UNIT_LISTED | UNIT_PARKED; // a listed key finds nothing to do; a return finds it gone
         u.va = 0;
         u.write_4k = 0;
         u.taken_4k = 0;
@@ -2738,7 +2751,6 @@ struct WorkCandidate {
 #define PT_COPY_RUNS 64
 
 static Array<Upload> s_uploads; // under the page tables lock
-static Array<u64> s_deferred;   // units listed again for the next flush
 static Array<PageRun> s_runs;   // of changed-dword and partial-subpage uploads
 static Array<WorkCandidate> s_candidates;
 static Array<MemWatchTakeOp> s_mem_ops;
@@ -2811,7 +2823,6 @@ static u16 lay_out_watches(Unit* u) {
 static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
     u64 pt0 = work_ticks ? prof_now_qpc() : 0;
     s_uploads.count = 0;
-    s_deferred.count = 0;
     s_candidates.count = 0;
     s_mem_ops.count = 0;
     s_op_masks.count = 0;
@@ -2841,9 +2852,13 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
             if (fresh)
                 s_uploads.push({u->tile, nullptr, key, u, true, false, 0, 0, 0, 0xFFFFu});
             u->flags &= ~UNIT_FRESH;
-            s_deferred.push(key);
+            if (!(u->flags & UNIT_PARKED)) {
+                u->flags |= UNIT_PARKED;
+                g_pt.parked.push(key);
+            }
             continue;
         }
+        u->flags &= ~UNIT_PARKED;
         bool can_take = cpu && (u->flags & (UNIT_WRITABLE | UNIT_HOST)) == (UNIT_WRITABLE | UNIT_HOST) && !u->eager;
         // Watched over its reach only (see Watch layouts). A taken unit's watches cover its taken sub-pages
         // too (they lie within the reach): they stay armed over them, so given back they are read-only again
@@ -3009,8 +3024,6 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
             }
         }
     }
-    for (u32 i = 0; i < s_deferred.count; i++)
-        list_unit(unit_of(s_deferred.items[i]), s_deferred.items[i]);
     u64 pt1 = (work_ticks || diff_ticks) ? prof_now_qpc() : 0;
     if (work_ticks)
         *work_ticks += pt1 - pt0;
@@ -3273,7 +3286,7 @@ static void release_unit(Unit* u, u64 key) {
             give_subpages(va, mask);
     }
     free_unit_tile(u);
-    u->flags &= UNIT_LISTED; // a listed key finds nothing to do
+    u->flags &= UNIT_LISTED | UNIT_PARKED; // a listed key finds nothing to do
     u->write_4k = 0;
     u->taken_4k = 0;
     if (key & FRAME_KEY)
@@ -3558,7 +3571,31 @@ static bool deferred_zeros_pending() {
             g_pt.deferred_zeros.count != g_pt.deferred_seen_count);
 }
 
+// Whether device writes finished since units were parked. Page tables lock held.
+static bool units_unparkable() {
+    return g_pt.parked.count && mem_device_writes_finished() != g_pt.parked_at;
+}
+
+// Units parked become work again once device writes finished: those writes may have been theirs. The reports
+// of what was written come later (on_written, from whichever thread found them finished), and work that needs
+// the data may be submitted before. Page tables lock held.
+static void unpark_units() {
+    u32 finished = mem_device_writes_finished(); // before the looks that may park units again
+    if (finished == g_pt.parked_at)
+        return;
+    g_pt.parked_at = finished;
+    for (u32 i = 0; i < g_pt.parked.count; i++) {
+        Unit* u = unit_of(g_pt.parked.items[i]);
+        if (u && (u->flags & UNIT_PARKED)) {
+            u->flags &= ~UNIT_PARKED;
+            list_unit(u, g_pt.parked.items[i]);
+        }
+    }
+    g_pt.parked.count = 0;
+}
+
 static void flush_locked() {
+    unpark_units();
     eager_off_after_hlsl();
     // Windows removed since the last flush (replaced or remapped): their directory entries still
     // name the removed windows' views, so re-mark the pages and this flush rewrites them (dropping
@@ -3785,9 +3822,9 @@ static bool returns_actionable() {
 }
 
 static bool work_pending() {
-    return g_pt.work.count || g_pt.maps.count || g_pt.freed_tiles.count || g_pt.stale.count ||
-           g_pt.directory_pages.count || returns_actionable() || gpu_directory_pending() ||
-           gpu_window_removed_pending() || deferred_zeros_pending();
+    return g_pt.work.count || units_unparkable() || g_pt.maps.count || g_pt.freed_tiles.count ||
+           g_pt.stale.count || g_pt.directory_pages.count || returns_actionable() ||
+           gpu_directory_pending() || gpu_window_removed_pending() || deferred_zeros_pending();
 }
 
 static void report_hot(const char* label, const HotRegion* tbl, bool show_wait) {

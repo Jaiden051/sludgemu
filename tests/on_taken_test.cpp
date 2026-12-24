@@ -2897,6 +2897,74 @@ static void run_coverage_epochs(ID3D12Device* device, ID3D12CommandQueue* queue,
     readback->Release();
 }
 
+// Pages a device writes while the GPU reaches them: flushes don't look at them again until device writes
+// finish, their tiles read zeros meanwhile, and each goes up with the first flush after its own write is done
+// (also a pending flush, when another thread's poll found it finished).
+static void run_device_written_pages(ID3D12Device* device, ID3D12CommandQueue* queue, u32 slot,
+                                     ID3D12CommandAllocator* allocator, ID3D12GraphicsCommandList* list) {
+    ID3D12Resource* readback = make_readback(device, PAGE_BYTES, 0xCD);
+    CHECK(readback != nullptr);
+    gpu_page_tables_submit(queue); // what the cases before left
+    u32 listed = 0, parked = 0;
+    gpu_page_tables_test_units(&listed, &parked);
+    CHECK(listed == 0 && parked == 0);
+
+    constexpr u32 PAGES = 3;
+    u8* pages[PAGES] = {};
+    HANDLE done[PAGES] = {};
+    GpuAddress at[PAGES] = {};
+    for (u32 i = 0; i < PAGES; i++) {
+        pages[i] = reach_page(0x1000u * (i + 1));
+        if (!readback || !pages[i])
+            return;
+        done[i] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        MemSpan span = {(u64)pages[i], PAGE_BYTES, false};
+        mem_expect_device_writes(done[i], &span, 1);
+        bool pt = false;
+        CHECK(gpu_translate((u64)pages[i], PAGE_BYTES, GPU_READ, &at[i], &pt));
+        CHECK(pt);
+        if (!pt)
+            return;
+    }
+    read_tile(allocator, list, queue, slot, readback, at[0], at[0].offset);
+    CHECK(readback_is_zero(readback, PAGE_BYTES));
+    for (u32 i = 0; i < 3; i++) {
+        gpu_page_tables_test_units(&listed, &parked);
+        CHECK(listed == 0 && parked == PAGES);
+        gpu_page_tables_submit(queue);
+    }
+
+    // One finishes: it goes up, the others wait on.
+    SetEvent(done[1]);
+    read_tile(allocator, list, queue, slot, readback, at[1], at[1].offset);
+    CHECK(readback_equals(readback, pages[1], PAGE_BYTES));
+    gpu_page_tables_test_units(&listed, &parked);
+    CHECK(listed == 0 && parked == PAGES - 1);
+    read_tile(allocator, list, queue, slot, readback, at[0], at[0].offset);
+    CHECK(readback_is_zero(readback, PAGE_BYTES));
+    // It is watched like any other page now: a CPU write goes up.
+    *(volatile u32*)(pages[1] + 64) = 0xD15C0001u;
+    read_tile(allocator, list, queue, slot, readback, at[1], at[1].offset);
+    CHECK(tile_dword(readback, 64) == 0xD15C0001u);
+
+    // Unmapped while a device still writes it: nothing is left to do for it once that ends.
+    CHECK(mem_map_physical(pages[2], 1, nullptr));
+    SetEvent(done[2]);
+    gpu_page_tables_submit(queue);
+    gpu_page_tables_test_units(&listed, &parked);
+    CHECK(listed == 0 && parked == 1);
+
+    // Found finished by a poll elsewhere: a pending flush, which doesn't poll, sends it up too.
+    SetEvent(done[0]);
+    mem_poll_device_writes();
+    gpu_page_tables_submit_pending(queue);
+    gpu_page_tables_test_units(&listed, &parked);
+    CHECK(listed == 0 && parked == 0);
+    read_tile(allocator, list, queue, slot, readback, at[0], at[0].offset);
+    CHECK(readback_equals(readback, pages[0], PAGE_BYTES));
+    readback->Release();
+}
+
 // Submissions on two queues from two threads at once, with fence signals between them, while this thread
 // takes handed points: the driver calls run outside the shared submission lock, so a number signaled out
 // of order, a handed point that goes back, or a lock-order deadlock between the queues' locks and the
@@ -3368,6 +3436,7 @@ int main(int argc, char** argv) {
     run_fine_watches(device, queue, slot, allocator, list);
     run_fine_watches_taken_eager(device, queue, slot, allocator, list);
     run_coverage_epochs(device, queue, slot, allocator, list);
+    run_device_written_pages(device, queue, slot, allocator, list);
     run_parallel_submissions(device);
 
     // The page tables' tiles are the only domain this test allocates, and the class's live/pending

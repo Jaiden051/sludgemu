@@ -2937,10 +2937,11 @@ static struct {
     u32 capacity;
     u32 addr_groups;
     u32 frame_groups;
+    volatile long finished; // bumped when groups finish (mem_device_writes_finished)
     u64 all_lo, all_hi;
     u64 all_frame_lo, all_frame_hi;
     SRWLOCK lock;
-} g_device = {nullptr, 0, 0, 0, 0, UINT64_MAX, 0, UINT64_MAX, 0, SRWLOCK_INIT};
+} g_device = {nullptr, 0, 0, 0, 0, 0, UINT64_MAX, 0, UINT64_MAX, 0, SRWLOCK_INIT};
 
 static int __cdecl cmp_span_start(const void* a, const void* b) {
     u64 sa = ((const Span*)a)->start;
@@ -3152,6 +3153,10 @@ bool mem_device_writes_outstanding() {
     return *(volatile u32*)&g_device.count != 0;
 }
 
+u32 mem_device_writes_finished() {
+    return (u32)InterlockedCompareExchange(&g_device.finished, 0, 0);
+}
+
 bool mem_device_writes_pending(u64 base, u64 size) {
     if (!size || *(volatile u32*)&g_device.addr_groups == 0)
         return false;
@@ -3233,6 +3238,7 @@ void mem_poll_device_writes() {
         }
     }
     if (keep != g_device.count) {
+        InterlockedIncrement(&g_device.finished);
         device_recompute_bounds_locked(keep);
         *(volatile u32*)&g_device.count = keep;
     }

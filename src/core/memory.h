@@ -568,6 +568,9 @@ bool mem_device_writes_pending(u64 base, u64 size);
 bool mem_device_writes_pending_frame(u64 pfn);
 // Whether device writes are outstanding at all; cheap.
 bool mem_device_writes_outstanding();
+// Changes whenever device writes finish, before they stop counting as pending: what was put off because
+// some were pending is worth another look once it differs from its value before that look.
+u32 mem_device_writes_finished();
 // Reports the device writes that finished.
 void mem_poll_device_writes();
 
