@@ -49,12 +49,17 @@ static void check_scratch_drive(const wchar_t* data_dir) {
     wcscpy_s(g_title.dir, L"D:\\Games\\Title\\");
     strcpy_s(g_title.title_id, "00ABCDEF");
     swprintf_s(expected, L"%s\\sludgemu\\00ABCDEF\\scratch\\log.txt", data_dir);
+    g_title.xbox_one = false; // Xbox Series titles have no such drive
+    CHECK(vfs_translate(L"d:/log.txt", out, MAX_PATH) && !wcscmp(out, L"d:/log.txt"));
+    g_title.xbox_one = true;
     CHECK(vfs_translate(L"d:/log.txt", out, MAX_PATH) && !_wcsicmp(out, expected));
     const wchar_t* file = L"D:\\Games\\Title\\a.bin";
     CHECK(vfs_translate(file, out, MAX_PATH) && !wcscmp(out, file));
+    CHECK(vfs_translate(L"d:/games/Title/a.bin", out, MAX_PATH) && !wcscmp(out, L"d:/games/Title/a.bin"));
     CHECK(vfs_translate(L"G:/a.bin", out, MAX_PATH) && !wcscmp(out, file));
     CHECK(vfs_translate(L"/a.bin", out, MAX_PATH) && !wcscmp(out, file));
     CHECK(vfs_translate(L"//a.bin", out, MAX_PATH) && !wcscmp(out, L"//a.bin")); // a server
+    g_title.xbox_one = false;
     SetEnvironmentVariableW(L"LOCALAPPDATA", previous[0] ? previous : nullptr);
     const wchar_t* levels[] = {L"\\sludgemu\\00ABCDEF\\scratch", L"\\sludgemu\\00ABCDEF", L"\\sludgemu"};
     for (const wchar_t* level : levels) {

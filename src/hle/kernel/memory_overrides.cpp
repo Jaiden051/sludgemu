@@ -5,6 +5,7 @@
 
 #include "common/log.h"
 #include "core/memory.h"
+#include "core/title.h"
 #include "hle/kernel/overrides.h"
 #include "hle/xmem/xmem.h"
 #include "hle/xmem/xmem_defs.h"
@@ -50,7 +51,8 @@ static BOOL WINAPI hk_VirtualFree(LPVOID base, SIZE_T size, DWORD type) {
 }
 
 // Whether [addr, addr + size) is all page frames mapped with `protect` already. They show through many views,
-// some still to be made, which no single Win32 call covers.
+// some still to be made, which no single Win32 call covers. What ranges were mapped with is all this knows,
+// so it is only asked for titles that set the protection of whole ranges and don't change it for a while.
 static bool frames_have_protection(const u8* addr, u64 size, DWORD protect) {
     MemRange r;
     for (const u8* p = addr; p < addr + size; p = r.base + r.size)
@@ -61,7 +63,8 @@ static bool frames_have_protection(const u8* addr, u64 size, DWORD protect) {
 }
 
 static BOOL WINAPI hk_VirtualProtect(LPVOID addr, SIZE_T size, DWORD new_protect, PDWORD old_protect) {
-    if (size && old_protect && frames_have_protection((const u8*)addr, size, new_protect)) {
+    if (g_title.xbox_one && size && old_protect &&
+        frames_have_protection((const u8*)addr, size, new_protect)) {
         *old_protect = new_protect;
         return TRUE;
     }

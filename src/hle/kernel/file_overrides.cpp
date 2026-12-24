@@ -82,10 +82,17 @@ static HANDLE WINAPI hk_CreateFileW(LPCWSTR path, DWORD access, DWORD share, LPS
     return h;
 }
 
+// Titles' narrow paths are UTF-8, as on the console, or came from Windows in the system's code page.
+static void widen_path(wchar_t (&wide)[PATH_CAP], const char* path) {
+    if (!path || (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, PATH_CAP) &&
+                  !MultiByteToWideChar(CP_ACP, 0, path, -1, wide, PATH_CAP)))
+        wide[0] = 0;
+}
+
 static HANDLE WINAPI hk_CreateFileA(LPCSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa,
                                     DWORD disposition, DWORD flags, HANDLE template_file) {
     wchar_t wide[PATH_CAP];
-    str_to_wide(wide, PATH_CAP, path);
+    widen_path(wide, path);
     return hk_CreateFileW(wide, access, share, sa, disposition, flags, template_file);
 }
 
@@ -112,7 +119,7 @@ static DWORD WINAPI hk_GetFileAttributesA(LPCSTR path) {
     if (!path)
         return GetFileAttributesA(path);
     wchar_t wide[PATH_CAP];
-    str_to_wide(wide, PATH_CAP, path);
+    widen_path(wide, path);
     return hk_GetFileAttributesW(wide);
 }
 
@@ -126,7 +133,7 @@ static BOOL WINAPI hk_GetFileAttributesExW(LPCWSTR path, GET_FILEEX_INFO_LEVELS 
 
 static BOOL WINAPI hk_GetFileAttributesExA(LPCSTR path, GET_FILEEX_INFO_LEVELS level, LPVOID info) {
     wchar_t wide[PATH_CAP];
-    str_to_wide(wide, PATH_CAP, path);
+    widen_path(wide, path);
     return hk_GetFileAttributesExW(wide, level, info);
 }
 
@@ -140,7 +147,7 @@ static HANDLE WINAPI hk_FindFirstFileW(LPCWSTR pattern, LPWIN32_FIND_DATAW data)
 
 static HANDLE WINAPI hk_FindFirstFileA(LPCSTR pattern, LPWIN32_FIND_DATAA data) {
     wchar_t wide[PATH_CAP];
-    str_to_wide(wide, PATH_CAP, pattern);
+    widen_path(wide, pattern);
     WIN32_FIND_DATAW found;
     HANDLE h = hk_FindFirstFileW(wide, &found);
     if (h == INVALID_HANDLE_VALUE)
@@ -237,7 +244,7 @@ static FILE* __cdecl hk_Fiopen_wide(const wchar_t* path, int mode, int share) {
 
 static FILE* __cdecl hk_Fiopen_narrow(const char* path, int mode, int share) {
     wchar_t wide[PATH_CAP];
-    str_to_wide(wide, PATH_CAP, path);
+    widen_path(wide, path);
     return hk_Fiopen_wide(wide, mode, share);
 }
 
@@ -283,25 +290,25 @@ static BOOL WINAPI hk_MoveFileExW(LPCWSTR from, LPCWSTR to, DWORD flags) {
 
 static BOOL WINAPI hk_CreateDirectoryA(LPCSTR path, LPSECURITY_ATTRIBUTES sa) {
     wchar_t wide[PATH_CAP];
-    str_to_wide(wide, PATH_CAP, path);
+    widen_path(wide, path);
     return hk_CreateDirectoryW(wide, sa);
 }
 
 static BOOL WINAPI hk_RemoveDirectoryA(LPCSTR path) {
     wchar_t wide[PATH_CAP];
-    str_to_wide(wide, PATH_CAP, path);
+    widen_path(wide, path);
     return hk_RemoveDirectoryW(wide);
 }
 
 static BOOL WINAPI hk_DeleteFileA(LPCSTR path) {
     wchar_t wide[PATH_CAP];
-    str_to_wide(wide, PATH_CAP, path);
+    widen_path(wide, path);
     return hk_DeleteFileW(wide);
 }
 
 static BOOL WINAPI hk_SetFileAttributesA(LPCSTR path, DWORD attributes) {
     wchar_t wide[PATH_CAP];
-    str_to_wide(wide, PATH_CAP, path);
+    widen_path(wide, path);
     return hk_SetFileAttributesW(wide, attributes);
 }
 

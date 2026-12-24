@@ -29,8 +29,12 @@ static const wchar_t* data_drive_root(DataDrive* drive) {
     return drive->dir[0] ? drive->dir : nullptr;
 }
 
+// Titles spell separators either way.
 static bool starts_with(const wchar_t* path, const wchar_t* prefix, usize length) {
-    return length && _wcsnicmp(path, prefix, length) == 0;
+    for (usize i = 0; i < length; i++)
+        if (is_separator(prefix[i]) ? !is_separator(path[i]) : towlower(path[i]) != towlower(prefix[i]))
+            return false;
+    return length != 0;
 }
 
 // The host folder behind the console drive `path` starts with, or null where it names none.
@@ -45,6 +49,8 @@ static const wchar_t* drive_root(const wchar_t* path) {
     case L't':
         return data_drive_root(&g_temp);
     case L'd': {
+        if (!g_title.xbox_one)
+            return nullptr;
         const wchar_t* root = data_drive_root(&g_scratch);
         // The host has drives of this name too: paths in the package and the title's data are the host's.
         if (!root || starts_with(path, g_title.dir, wcslen(g_title.dir)) ||
