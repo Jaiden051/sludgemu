@@ -301,6 +301,56 @@ bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 titl
 // reuse. Lock order is the structures lock before the directory lock, as everywhere else here.
 bool rt_structure_publish_bottom(u64 address, u64 location, u64 nodes);
 
+// Compaction. A desktop build takes the memory its largest result could need, mostly over twice what it
+// used. Structures the title keeps as built (no update or compaction of its own) are moved into memory of
+// the size the build reports:
+// - rt_structure_size_target, as the build is recorded, gives its postbuild info a destination.
+// - Once the build ran, the next recording of top-level builds copies the structure (rt_structures_move).
+// - Once the copy ran, top-level structures name it from the next build of each on. Those built before still
+//   trace the old one, whose memory waits until all of them were built again or dropped.
+// The allocator a build or copy was recorded into holds it (RtMove) until it is reset: the GPU is done with
+// it then, and no list runs it again.
+struct RtMove {
+    u64 address;  // the title structure
+    u32 slot;     // where the GPU writes: the build its compacted size, the copy a mark that it ran
+    u64 location; // the copy (0: a build), of `bytes`: in a buffer of its own, or in block `block` at
+                  // `offset`
+    u64 bytes;
+    ID3D12Resource* own;
+    u32 block;
+    u64 offset;
+    RtLease source; // the structure it reads
+};
+
+// A top-level structure given to the queues: its instances name structures as they were after `move` moves.
+struct RtSubmittedTop {
+    u64 address;
+    u64 move;
+};
+
+// The moves every one of `tops` was built after, of `moves` so far: nothing traces what those left.
+inline u64 rt_moves_settled(const Array<RtSubmittedTop>& tops, u64 moves) {
+    for (u32 i = 0; i < tops.count; i++)
+        moves = tops[i].move < moves ? tops[i].move : moves;
+    return moves;
+}
+
+// Where the build just targeted at `address` (desktop structure `location`) writes its compacted size, for
+// its postbuild info; noted in `moves`. 0 if there is no place for it: the structure stays as built.
+u64 rt_structure_size_target(u64 address, u64 location, Array<RtMove>& moves);
+
+// Records the copies of the structures whose compacted size is known, noted in `moves`. The caller orders
+// them with the builds before and after.
+void rt_structures_move(ID3D12GraphicsCommandList4* list, Array<RtMove>& moves);
+
+// The GPU is done with what `moves` notes (its allocator is reset or destroyed): takes the sizes builds
+// wrote, and the copies in place of what they copied.
+void rt_structures_moved(Array<RtMove>& moves);
+
+// A list that builds top-level structure `address`, or copies it from `source`, is about to be submitted.
+// True if structures moved since its last build: the directory must be uploaded first.
+bool rt_structure_top_submitted(u64 address, u64 source);
+
 // The queues were given the recordings that dropped structures so far: their memory is reused once the GPU
 // is done with it. Called after every queue submission, built structures or not, so structures a mapping
 // change dropped while only traces were submitted still retire (and empty blocks are still reclaimed)

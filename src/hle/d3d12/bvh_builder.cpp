@@ -399,6 +399,7 @@ struct PreparedBuild {
     u64 nodes;       // bottom-level: desktop address of its stand-in nodes (0: none)
     u64 nodes_title; // and their title GPU address
     bool top;
+    bool move;            // built to be moved into memory of its compacted size (RtMove)
     RtLease lease;        // pinned destination ranges, handed to the list's BuiltStructure at record time
     RtLease source_lease; // pinned update-source ranges (none: built afresh, or source is the destination)
 };
@@ -502,6 +503,12 @@ static bool prepare_build(BvhBuilder* self, ConsoleCommandList* list,
         t.Transform3x4 = 0;
         *pass_ran = true;
     }
+    // Bottom-level structures the title neither updates nor compacts itself are compacted for it.
+    out->move =
+        !top && !(d.Inputs.Flags & (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE |
+                                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION));
+    if (out->move)
+        d.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION;
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO info;
     self->device->GetRaytracingAccelerationStructurePrebuildInfo(&d.Inputs, &info);
     // An update reads the structure it updates: the desktop one of its source (the destination itself where
@@ -696,13 +703,21 @@ static void record_builds(BvhBuilder* self, ConsoleCommandList* list, u32 count,
         any_bottom |= !builds[i].top;
         any_top |= builds[i].top;
     }
+    if (any_top)
+        rt_structures_move(list->desktop, list->allocator->moves);
     for (u32 n = 0; n < 2 * ready; n++) {
         u32 i = n % ready;
         if (n == ready && any_bottom && any_top)
             barrier_after(list);
         if (builds[i].top != (n >= ready))
             continue;
-        list->desktop->BuildRaytracingAccelerationStructure(&builds[i].desc, 0, nullptr);
+        D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC size = {
+            0, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE};
+        if (builds[i].move)
+            size.DestBuffer = rt_structure_size_target(
+                builds[i].address, builds[i].desc.DestAccelerationStructureData, list->allocator->moves);
+        list->desktop->BuildRaytracingAccelerationStructure(&builds[i].desc, size.DestBuffer ? 1 : 0,
+                                                            size.DestBuffer ? &size : nullptr);
         if (!builds[i].top)
             note_structure(list, builds[i].address, builds[i].desc.DestAccelerationStructureData,
                            builds[i].nodes_title, false, 0, builds[i].lease, builds[i].source_lease);
@@ -782,7 +797,7 @@ static void bvh_copy(BvhBuilder* self, ConsoleCommandList* list, u64 dest, u64 s
     }
     barrier_after(list);
     if (top)
-        name_structure(list, dest, location, nodes.title, lease, source_lease);
+        name_structure(list, dest, location, source, lease, source_lease);
     else
         note_structure(list, dest, location, nodes.title, false, 0, lease, source_lease);
 }

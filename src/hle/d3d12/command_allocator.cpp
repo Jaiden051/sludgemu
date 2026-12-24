@@ -235,6 +235,8 @@ static void allocator_destroy(void* object) {
     free(self->chunks);
     scratch_give_back(self);
     free(self->scratch);
+    rt_structures_moved(self->moves);
+    self->moves.release();
     for (u32 i = 0; i < self->upload_count; i++) {
         InterlockedAdd64(&g_allocator_upload_bytes, -(LONG64)self->upload[i].size);
         gpu_retire(self->upload[i].buffer); // unmapped with the release
@@ -640,6 +642,7 @@ static HRESULT WINAPI allocator_reset(ConsoleCommandAllocator* self) {
     self->chunk_used = 0;
     scratch_give_back(self);
     scratch_trim_if_due();
+    rt_structures_moved(self->moves);
     self->upload_current = 0;
     self->upload_used = 0;
     console_allocator_release_relocations(self); // the GPU is done with the tables placed there too

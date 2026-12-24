@@ -2990,6 +2990,16 @@ static void test_rt_structures_reclaim() {
     u32 spares16 = 0;
     CHECK(!rt_block_should_reclaim(true, true, &spares16, RT_EMPTY_BLOCK_SPARES) && spares16 == 1);
     CHECK(rt_block_should_reclaim(true, true, &spares16, RT_EMPTY_BLOCK_SPARES) && spares16 == 1);
+
+    // Memory structures moved out of is given back once every top-level structure was built after the move.
+    Array<RtSubmittedTop> tops;
+    CHECK(rt_moves_settled(tops, 5) == 5); // no top-level structure traces anything
+    tops.push({0x1000, 5});
+    tops.push({0x2000, 3});
+    CHECK(rt_moves_settled(tops, 5) == 3); // one still names what the last two moves left
+    tops[1].move = 5;
+    CHECK(rt_moves_settled(tops, 5) == 5);
+    tops.release();
 }
 
 // Runs of clear bits: the first one long enough, across words, never past the end.

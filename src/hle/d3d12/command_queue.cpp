@@ -1055,7 +1055,8 @@ static void execute_lists(ConsoleCommandQueue* self, UINT count, ListRecording* 
         // submissions and replays until the list is reset (see RtLease in rt_structures.h).
         for (u32 s = 0; s < list->built_structure_count; s++) {
             const ListRecording::BuiltStructure& bs = list->built_structures[s];
-            if (!bs.top && rt_structure_publish_bottom(bs.address, bs.location, bs.nodes))
+            if (bs.top ? bs.location && rt_structure_top_submitted(bs.address, bs.nodes)
+                       : rt_structure_publish_bottom(bs.address, bs.location, bs.nodes))
                 pt_synced = false;
         }
         for (u32 s = 0; s < list->segment_count; s++) {

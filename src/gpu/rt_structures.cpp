@@ -95,6 +95,19 @@ struct Structure {
     u64 node_own_bytes;
     bool top;
     u32 lease_index; // its slot in the lease pool (RtLeaseEntry in rt_structures.h)
+    u32 move_slot;   // 1 + the slot its last build writes its compacted size to, or its copy its mark; or 0
+};
+
+// Slots the GPU writes for compaction, 64 KiB in all: the builds and copies of the recordings in flight.
+#define MOVE_SLOTS 8192u
+// Memory structures moved out of that may wait for top-level structures to be built again. A title that
+// keeps one without building it again holds that much, and the rest of its structures stay as built.
+#define MOVED_WAITING_MAX (64ull << 20)
+
+// The desktop memory a structure moved out of, which top-level structures built before may still trace.
+struct MovedOut {
+    Dropped memory;
+    u64 move; // `g_rt.moves` as of the move
 };
 
 // Lease pool entries, transitions and recycling live in rt_structures.h (shared with the unit tests);
@@ -113,6 +126,15 @@ static struct {
     Array<Structure> structures; // by title address, none overlapping
     Array<RtLeaseEntry> lease_pool;
     Array<u32> lease_free; // free pool slots, structures lock held
+    // Compaction (RtMove in rt_structures.h).
+    volatile u64* slots; // system memory the GPU writes and the CPU reads, 0 until written
+    u64 slots_address;
+    Array<u32> slots_free;
+    Array<RtMove> to_move; // builds that ran: the structure, the size it needs
+    Array<MovedOut> moved_out;
+    u64 moved_out_bytes;
+    Array<RtSubmittedTop> tops;
+    u64 moves; // so far
     u64 bytes;
 } g_rt = {SRWLOCK_INIT};
 
@@ -432,6 +454,22 @@ static bool range_pinned(const Dropped& d) {
     return rt_lease_pool_pinned(g_rt.lease_pool, {d.lease_index, d.lease_gen});
 }
 
+// Memory for `bytes` (aligned) of a structure: a buffer of its own or a block's. Lock held.
+static bool structure_alloc(u64 bytes, ID3D12Resource** own, u32* block, u64* offset, u64* location) {
+    if (bytes >= RT_OWN_BUFFER_FROM) {
+        *own = create_structure_buffer(bytes);
+        if (!*own)
+            return false;
+        *location = (*own)->GetGPUVirtualAddress();
+        g_rt.bytes += bytes;
+        return true;
+    }
+    if (!block_alloc(HEAP_STRUCTURES, bytes, block, offset))
+        return false;
+    *location = g_rt.blocks[HEAP_STRUCTURES][*block].address + *offset;
+    return true;
+}
+
 // Retires structure `i`'s desktop and stand-in node memory and removes it from `g_rt.structures`. Lock held.
 static void finish_drop(u32 i) {
     const Structure& s = g_rt.structures[i];
@@ -578,6 +616,7 @@ bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 titl
         if (s.address == address && s.capacity >= capacity && s.top == top && s.nodes.bytes >= node_bytes &&
             !grows_over_next) {
             s.title_bytes = title_bytes;
+            s.move_slot = 0;
             *location = s.location;
             *nodes = s.nodes;
             if (lease)
@@ -599,19 +638,7 @@ bool rt_structure_target(ID3D12GraphicsCommandList2* list, u64 address, u64 titl
     s.title_bytes = title_bytes;
     s.capacity = capacity;
     s.top = top;
-    bool ok;
-    if (capacity >= RT_OWN_BUFFER_FROM) {
-        s.own = create_structure_buffer(capacity);
-        ok = s.own != nullptr;
-        if (ok) {
-            s.location = s.own->GetGPUVirtualAddress();
-            g_rt.bytes += capacity;
-        }
-    } else {
-        ok = block_alloc(HEAP_STRUCTURES, capacity, &s.block, &s.offset);
-        if (ok)
-            s.location = g_rt.blocks[HEAP_STRUCTURES][s.block].address + s.offset;
-    }
+    bool ok = structure_alloc(capacity, &s.own, &s.block, &s.offset, &s.location);
     // Its nodes: none (logged) where there is no room, which leaves its instances out of top-level builds.
     u64 node_offset;
     if (ok && node_bytes >= RT_OWN_BUFFER_FROM) {
@@ -670,6 +697,184 @@ bool rt_structure_find(u64 address, u64* location, u64* capacity, u64* title_byt
     return found;
 }
 
+static Structure* structure_at(u64 address) {
+    u32 i = lower_bound(address);
+    return i < g_rt.structures.count && g_rt.structures[i].address == address ? &g_rt.structures[i] : nullptr;
+}
+
+static bool create_slots() {
+    if (g_rt.slots)
+        return true;
+    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                                  D3D12_MEMORY_POOL_L0};
+    D3D12_RESOURCE_DESC1 desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = MOVE_SLOTS * sizeof(u64);
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    ID3D12Resource* buffer = nullptr;
+    void* mapped = nullptr;
+    HRESULT hr = gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                                        D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr, nullptr, 0,
+                                                        nullptr, IID_PPV_ARGS(&buffer));
+    if (SUCCEEDED(hr))
+        hr = buffer->Map(0, nullptr, &mapped);
+    if (FAILED(hr)) {
+        if (buffer)
+            buffer->Release();
+        LOG_W_ONCE("gpu", "no memory for acceleration structure sizes (0x%08lx); structures stay as built",
+                   (unsigned long)hr);
+        return false;
+    }
+    gpu_set_name(buffer, "acceleration structure sizes");
+    g_rt.slots_address = buffer->GetGPUVirtualAddress();
+    g_rt.slots = (volatile u64*)mapped;
+    for (u32 i = 0; i < MOVE_SLOTS; i++)
+        g_rt.slots_free.push(i);
+    return true;
+}
+
+u64 rt_structure_size_target(u64 address, u64 location, Array<RtMove>& moves) {
+    u64 target = 0;
+    AcquireSRWLockExclusive(&g_rt.lock);
+    Structure* s = structure_at(address);
+    if (s && s->location == location && create_slots() && g_rt.slots_free.count) {
+        u32 slot = g_rt.slots_free.pop();
+        g_rt.slots[slot] = 0;
+        s->move_slot = slot + 1;
+        target = g_rt.slots_address + slot * sizeof(u64);
+        RtMove move = {address, slot};
+        move.source = rt_lease_none();
+        moves.push(move);
+    }
+    ReleaseSRWLockExclusive(&g_rt.lock);
+    return target;
+}
+
+void rt_structures_move(ID3D12GraphicsCommandList4* list, Array<RtMove>& moves) {
+    AcquireSRWLockExclusive(&g_rt.lock);
+    while (g_rt.to_move.count && g_rt.slots_free.count && g_rt.moved_out_bytes < MOVED_WAITING_MAX) {
+        RtMove move = g_rt.to_move.pop();
+        Structure* s = structure_at(move.address);
+        // (Still the build that wrote the size: its slot stays the structure's until it is built again.)
+        if (!s || s->move_slot != move.slot + 1 || move.bytes >= s->capacity) {
+            g_rt.slots_free.push(move.slot);
+            continue;
+        }
+        if (!structure_alloc(move.bytes, &move.own, &move.block, &move.offset, &move.location)) {
+            g_rt.slots_free.push(move.slot);
+            s->move_slot = 0;
+            break;
+        }
+        g_rt.slots[move.slot] = 0;
+        move.source = rt_lease_pool_issue(g_rt.lease_pool, s->lease_index);
+        list->CopyRaytracingAccelerationStructure(move.location, s->location,
+                                                  D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT);
+        D3D12_WRITEBUFFERIMMEDIATE_PARAMETER mark = {g_rt.slots_address + move.slot * sizeof(u64), 1};
+        D3D12_WRITEBUFFERIMMEDIATE_MODE after = D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT;
+        list->WriteBufferImmediate(1, &mark, &after);
+        moves.push(move);
+    }
+    ReleaseSRWLockExclusive(&g_rt.lock);
+}
+
+void rt_structures_moved(Array<RtMove>& moves) {
+    if (!moves.count)
+        return;
+    AcquireSRWLockExclusive(&g_rt.lock);
+    for (u32 i = 0; i < moves.count; i++) {
+        RtMove& move = moves[i];
+        u64 written = g_rt.slots[move.slot];
+        Structure* s = structure_at(move.address);
+        if (s && s->move_slot != move.slot + 1)
+            s = nullptr; // built again since
+        if (!move.location && s && written) {
+            move.bytes = (written + ALIGNMENT - 1) & ~(u64)(ALIGNMENT - 1);
+            g_rt.to_move.push(move); // the slot goes along
+            continue;
+        }
+        g_rt.slots_free.push(move.slot);
+        if (s)
+            s->move_slot = 0;
+        if (!move.location)
+            continue;
+        Dropped out = {};
+        out.heap = HEAP_STRUCTURES;
+        if (s && written) { // the copy ran
+            out.block = s->block;
+            out.offset = s->offset;
+            out.bytes = s->capacity;
+            out.own = s->own;
+            out.lease_index = s->lease_index;
+            out.lease_gen = g_rt.lease_pool[s->lease_index].gen;
+            rt_lease_pool_drop(g_rt.lease_pool, {out.lease_index, out.lease_gen});
+            g_rt.moved_out.push({out, ++g_rt.moves});
+            g_rt.moved_out_bytes += out.bytes;
+            s->block = move.block;
+            s->offset = move.offset;
+            s->capacity = move.bytes;
+            s->own = move.own;
+            s->location = move.location;
+            s->lease_index = rt_lease_pool_alloc(g_rt.lease_pool, g_rt.lease_free);
+            gpu_directory_set_bottom(s->address, s->location, s->nodes.title);
+        } else { // the structure went, or the recording never ran: so does the copy
+            out.block = move.block;
+            out.offset = move.offset;
+            out.bytes = move.bytes;
+            out.own = move.own;
+            out.lease_index = ~0u;
+            g_rt.dropped.push(out);
+        }
+        InterlockedIncrement(&g_rt_pending_count);
+        rt_lease_pool_release(g_rt.lease_pool, g_rt.lease_free, &move.source);
+    }
+    moves.clear();
+    ReleaseSRWLockExclusive(&g_rt.lock);
+}
+
+bool rt_structure_top_submitted(u64 address, u64 source) {
+    AcquireSRWLockExclusive(&g_rt.lock);
+    u64 move = g_rt.moves;
+    RtSubmittedTop* top = nullptr;
+    for (u32 i = 0; i < g_rt.tops.count; i++) {
+        RtSubmittedTop& t = g_rt.tops[i];
+        if (source && t.address == source)
+            move = t.move;
+        if (t.address == address)
+            top = &t;
+    }
+    bool moved = !top || top->move != move;
+    if (top)
+        top->move = move;
+    else if (structure_at(address))
+        g_rt.tops.push({address, move});
+    ReleaseSRWLockExclusive(&g_rt.lock);
+    return moved;
+}
+
+// Drops the memory structures moved out of that no top-level structure traces any more. Lock held.
+static void drop_moved_out() {
+    for (u32 i = 0; i < g_rt.tops.count; i++)
+        if (!structure_at(g_rt.tops[i].address))
+            g_rt.tops[i--] = g_rt.tops[--g_rt.tops.count];
+    u64 settled = rt_moves_settled(g_rt.tops, g_rt.moves);
+    u32 kept = 0;
+    for (u32 i = 0; i < g_rt.moved_out.count; i++) {
+        MovedOut m = g_rt.moved_out[i];
+        if (m.move > settled) {
+            g_rt.moved_out[kept++] = m;
+            continue;
+        }
+        g_rt.moved_out_bytes -= m.memory.bytes;
+        g_rt.dropped.push(m.memory);
+    }
+    g_rt.moved_out.count = kept;
+}
+
 bool rt_structure_publish_bottom(u64 address, u64 location, u64 nodes) {
     // The shared lock keeps the mapping listener (exclusive) from dropping the structure between the
     // check and the publication; anything dropped before it is not published, and anything dropped after
@@ -696,6 +901,7 @@ void rt_structures_submitted() {
     if (InterlockedCompareExchange(&g_rt_pending_count, 0, 0) == 0)
         return;
     AcquireSRWLockExclusive(&g_rt.lock);
+    drop_moved_out();
     u32 kept = 0;
     for (u32 i = 0; i < g_rt.dropped.count; i++) {
         const Dropped& d = g_rt.dropped[i];
@@ -739,8 +945,8 @@ void rt_structures_submitted() {
     }
     g_rt.dropped.count = kept;
     collect_retired();
-    InterlockedExchange(&g_rt_pending_count,
-                        (long)(g_rt.dropped.count + g_rt.retiring.count + g_rt.retiring_node_own.count));
+    InterlockedExchange(&g_rt_pending_count, (long)(g_rt.dropped.count + g_rt.retiring.count +
+                                                    g_rt.retiring_node_own.count + g_rt.moved_out.count));
     ReleaseSRWLockExclusive(&g_rt.lock);
 }
 

@@ -156,6 +156,7 @@ struct ConsoleCommandAllocator {
     u32 chunk_used;    // bytes of it handed out
     AllocatorScratch* scratch;
     u32 scratch_count;
+    Array<RtMove> moves; // compaction of acceleration structures its recordings do (gpu/rt_structures.h)
     AllocatorUpload* upload;
     u32 upload_count;
     u32 upload_current; // as current_chunk / chunk_used, for `upload`
@@ -447,7 +448,8 @@ struct ListRecording {
     struct BuiltStructure {
         u64 address;  // the title's
         u64 location; // the desktop structure (0: dropped)
-        u64 nodes;    // bottom-level: its stand-in nodes' title GPU address (0: none)
+        u64 nodes;    // bottom-level: its stand-in nodes' title GPU address (0: none); top-level: the title
+                      // address it is a copy of (0: built)
         u32 old_view; // top-level: the view its entry named before (0: none, or released)
         bool top;
         RtLease lease;        // destination ranges (none: dropped top)
