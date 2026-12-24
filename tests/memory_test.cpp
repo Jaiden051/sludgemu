@@ -1101,6 +1101,18 @@ static void test_backed_release() {
     CHECK(log_error_count() == errors);
     CHECK(range_is_free(base, 8 * PAGE));
     CHECK(mem_physical_used_pages() == used);
+
+    // So does a range only reserved at first, once it is told to.
+    base = (u8*)mem_reserve_placeholder(8 * PAGE, limits, 0, PAGE_READWRITE, 0);
+    CHECK(base != nullptr);
+    if (!base)
+        return;
+    u64 pfn;
+    mem_set_range_owns_pages(base + PAGE);
+    CHECK(mem_physical_alloc(1, &pfn));
+    CHECK(mem_map_physical(base + 2 * PAGE, 1, &pfn));
+    CHECK(mem_release(base));
+    CHECK(mem_physical_used_pages() == used);
 }
 
 // Recycled frames come back zeroed and with a new lifetime generation. With every other frame taken,
@@ -3252,6 +3264,67 @@ static void test_nonmonotonic_frame_watch() {
     mem_remove_write_listener(on_write);
 }
 
+// The same frames at two addresses a page (4 KiB) apart in alignment: both see the same bytes, and a write
+// through the shifted one ends a watch armed at the other.
+static void test_shifted_view() {
+    mem_add_write_listener(on_write);
+    u64 frames[4];
+    CHECK(mem_physical_alloc(4, frames));
+    u8* a = (u8*)mem_reserve_placeholder(4 * PAGE, {}, MEM_RANGE_CPU_ACCESS, PAGE_READWRITE, 0);
+    u8* v = (u8*)VirtualAlloc(nullptr, 4 * PAGE, MEM_RESERVE, PAGE_NOACCESS); // an address that is free
+    CHECK(a && v && VirtualFree(v, 0, MEM_RELEASE));
+    u64 split[4] = {frames[0], frames[1], frames[3], frames[2]}; // several views
+    CHECK(mem_map_physical(a, 4, split));
+    CHECK(mem_map_shifted(v, a + 0x1000, 4 * PAGE - 0x1000));
+    for (u64 at = 0x1000; at < 4 * PAGE; at += 0x1000)
+        *(volatile u64*)(a + at) = at;
+    bool same = true;
+    for (u64 at = 0x1000; at < 4 * PAGE; at += 0x1000)
+        same &= *(volatile u64*)(v + at - 0x1000) == at;
+    CHECK(same);
+    g_write_reports = 0;
+    mem_watch_writes(a + PAGE, 2 * PAGE);
+    CHECK(page_readonly(a + PAGE) && page_readonly(v + PAGE - 0x1000) &&
+          page_readonly(v + 3 * PAGE - 0x2000));
+    CHECK(page_writable(v + PAGE - 0x2000) && page_writable(v + 3 * PAGE - 0x1000));
+    ((volatile u8*)v)[2 * PAGE] = 7;
+    CHECK(g_write_reports == 1 && a[2 * PAGE + 0x1000] == 7);
+    CHECK(page_writable(a + PAGE) && page_writable(v + PAGE - 0x1000) &&
+          page_writable(v + 3 * PAGE - 0x2000));
+    // What listeners hear of is the address in the range it shows.
+    static const void* s_taken;
+    static u64 s_device;
+    MemWriteListener on_device = [](u64 base, u64, MemWriteKind kind) {
+        if (kind == MEM_DEVICE_WROTE)
+            s_device = base;
+    };
+    mem_set_taken_listener([](const void* addr) {
+        s_taken = addr;
+        mem_give_pages((const void*)ALIGN_DOWN((u64)addr, (u64)PAGE), PAGE);
+    });
+    CHECK(mem_take_pages(a + PAGE, PAGE));
+    CHECK(((volatile u8*)v)[PAGE + 8] == a[PAGE + 0x1008] && s_taken == a + PAGE + 0x1008);
+    CHECK(mem_take_pages(a + PAGE, PAGE));
+    ((volatile u8*)v)[PAGE + 16] = 1;
+    CHECK(s_taken == a + PAGE + 0x1010);
+    CHECK(mem_take_pages(a + PAGE, PAGE));
+    mem_end_write_watches(v + PAGE, 1);
+    CHECK(s_taken == a + PAGE + 0x1000);
+    CHECK(mem_take_pages(a + PAGE, PAGE));
+    s_taken = nullptr;
+    mem_flush_taken_pages(v + PAGE, 1);
+    CHECK(s_taken == a + PAGE + 0x1000);
+    mem_set_taken_listener(nullptr);
+    mem_add_write_listener(on_device);
+    HANDLE done = CreateEventW(nullptr, TRUE, TRUE, nullptr);
+    MemSpan span = {(u64)v + PAGE, 0x1000};
+    mem_expect_device_writes(done, &span, 1);
+    mem_poll_device_writes();
+    CHECK(s_device == (u64)a + PAGE + 0x1000);
+    mem_remove_write_listener(on_device);
+    mem_remove_write_listener(on_write);
+}
+
 static void test_backing_host_ptr() {
     MemAddressLimits limits = {};
 
@@ -4099,6 +4172,70 @@ static DWORD WINAPI coalesce_race_thread(void* ctx) {
     return 0;
 }
 
+struct RangeChurnArg {
+    MemAddressLimits below;
+    const void* read;
+    volatile long stop;
+};
+
+// Holds the range lock shared now and then: the batch then queues behind a change waiting for the lock.
+static DWORD WINAPI range_read_thread(void* ctx) {
+    RangeChurnArg* a = (RangeChurnArg*)ctx;
+    MemRange range;
+    while (!a->stop)
+        mem_query_range(a->read, &range);
+    return 0;
+}
+
+static DWORD WINAPI range_churn_thread(void* ctx) {
+    RangeChurnArg* a = (RangeChurnArg*)ctx;
+    while (!a->stop) {
+        void* p = mem_alloc_virtual(nullptr, PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, a->below,
+                                    MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+        if (p)
+            mem_release(p);
+    }
+    return 0;
+}
+
+// Ranges added and released before a watched one move it in the range table while a long batch has let go
+// of the range lock: its pages are protected all the same.
+static void test_batch_while_ranges_move() {
+    const u32 kClient = 0x4D4F5645u;
+    const u32 host_page = 4096, count = 2048;
+    MemAddressLimits limits = {};
+    u8* buf = (u8*)mem_alloc_virtual(nullptr, (u64)count * 2 * host_page, MEM_RESERVE | MEM_COMMIT,
+                                     PAGE_READWRITE, limits, MEM_RANGE_GPU | MEM_RANGE_CPU_ACCESS, 0);
+    MemWatchTakeOp* ops = (MemWatchTakeOp*)calloc(count, sizeof(MemWatchTakeOp));
+    CHECK(buf && ops);
+    if (!buf || !ops)
+        return;
+    memset(buf, 0, (u64)count * 2 * host_page);
+    for (u32 i = 0; i < count; i++) // every other page: a protection call each
+        ops[i] = {buf + (u64)i * 2 * host_page, host_page, true, false};
+    RangeChurnArg arg = {};
+    arg.below.highest = (u64)buf - 1;
+    arg.read = buf;
+    HANDLE threads[] = {CreateThread(nullptr, 0, range_churn_thread, &arg, 0, nullptr),
+                        CreateThread(nullptr, 0, range_read_thread, &arg, 0, nullptr),
+                        CreateThread(nullptr, 0, range_read_thread, &arg, 0, nullptr)};
+    u32 unprotected = 0;
+    for (u32 round = 0; round < 40; round++) {
+        mem_watch_and_take_batch(ops, count, kClient, nullptr);
+        for (u32 i = 0; i < count; i++)
+            unprotected += page_writable((u8*)ops[i].base);
+        mem_end_write_watches(buf, (u64)count * 2 * host_page);
+    }
+    CHECK(unprotected == 0);
+    InterlockedExchange(&arg.stop, 1);
+    for (HANDLE thread : threads) {
+        CHECK(thread && WaitForSingleObject(thread, INFINITE) == WAIT_OBJECT_0);
+        CloseHandle(thread);
+    }
+    free(ops);
+    CHECK(mem_release(buf));
+}
+
 // Verifies cross-stripe VirtualProtect coalescing (ascending lock hierarchy), O(1) doubly-linked
 // watch index removal across hash rehashes, sharded fault-audit counts, and 64 KiB word-batch
 // count/sync fast paths including mixed taken/watched sub-pages.
@@ -4808,6 +4945,7 @@ void test_table_layout();
 void test_pixel_link();
 void test_launch();
 void test_pad_script();
+void test_thread_parking();
 void test_task_queue();
 void test_hid_pad();
 void test_user();
@@ -4866,6 +5004,7 @@ int main(int argc, char** argv) {
     test_tile_pool_compaction();
     test_tile_find_run();
     test_nonmonotonic_frame_watch();
+    test_shifted_view();
     test_backing_host_ptr();
     test_frame_aliases_many();
     test_watch_hash_and_va_index();
@@ -4876,6 +5015,7 @@ int main(int argc, char** argv) {
     test_concurrent_write_watches();
     test_directional_in_flight_stripes();
     test_tracking_coalesce_and_index();
+    test_batch_while_ranges_move();
     test_tracking_race_fastpath();
     test_served_stores();
     test_served_stores_race();
@@ -4945,6 +5085,7 @@ int main(int argc, char** argv) {
     test_pixel_link();
     test_launch();
     test_pad_script();
+    test_thread_parking();
     test_task_queue();
     test_hid_pad();
     test_user();

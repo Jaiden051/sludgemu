@@ -2,10 +2,10 @@
 
 #include "gpu/console_layout.h"
 
-// Texture layouts of the Xbox One X's GPU: tile modes instead of swizzle modes
+// Texture layouts of the Xbox Ones' GPUs: tile modes instead of swizzle modes
 // (ConsoleMipLayout::swizzle_mode holds one). Every mip is a surface of its own, largest first, with all its
 // array slices or depth slices one after another, and small mips fall back to a simpler tile mode.
-// gpu/console_layout calls these when it is set up for an Xbox One X; everything else goes through it.
+// gpu/console_layout calls these when it is set up for an Xbox One; everything else goes through it.
 
 enum ConsoleTileMode : u32 {
     TILE_MODE_DEPTH_SPLIT_64 = 0, // depth, by the bytes of a tile kept together
@@ -23,7 +23,7 @@ enum ConsoleTileMode : u32 {
     TILE_MODE_COUNT = 32,
 };
 
-bool tile_mode_layout_init();
+bool tile_mode_layout_init(bool one_x); // or as all models before the X
 
 // Whether a tile mode is one of reserved resources.
 bool tile_mode_reserved(u32 mode);

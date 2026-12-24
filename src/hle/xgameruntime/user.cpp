@@ -1088,6 +1088,8 @@ static HRESULT WINAPI XUserFindForDevice(RuntimeSelf self, const u8* device_id, 
     for (u32 n = 2; !id && n <= g_local_play.players; ++n)
         if (g_seats[n - 2].connected && !memcmp(device_id, g_seats[n - 2].device, 32))
             id = n;
+    if (!id && g_local_play.kbm)
+        id = g_pad_user; // the keyboard and mouse belong to player one
     ReleaseSRWLockShared(&g_change_lock);
     return id ? XUserFindUserByLocalId(self, {id}, user) : E_GAMEUSER_USER_NOT_FOUND;
 }

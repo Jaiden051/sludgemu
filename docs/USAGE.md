@@ -19,6 +19,7 @@ otherwise (override with `--model=`).
 | Option | Description |
 |---|---|
 | `--model=series-x` \| `--model=series-s` | Force the emulated console profile |
+| `--kbm` | Give the title the keyboard and mouse, for titles that support them (see [Keyboard and mouse](#keyboard-and-mouse)) |
 | `--console` | Open a live log console window |
 | `--log-level=LEVEL` | `trace`, `debug`, `info` (default), `warn`, or `error` |
 | `--frame-stats` | Log presents per second and the longest frame interval, every second |
@@ -40,6 +41,23 @@ otherwise (override with `--model=`).
 | `--watch-write=SPEC` | Log every write to an 8-byte-aligned location: `module.dll+0xRVA`, `0xADDRESS`, or `ldrentry:N` (the Nth, 1-based, entry of the native loader's load-order module list) |
 | `--trace-exec=SPEC[,SPEC...]` | Log registers when up to 3 code locations execute; each is `module.dll+0xRVA` or `0xADDRESS` |
 | `--xbox-sign-in` | Opt in, for this launch only, to the official Windows Xbox sign-in (see [Xbox sign-in](#xbox-sign-in)) |
+
+## Keyboard and mouse
+
+By default the keyboard plays the controller and the title sees neither a
+keyboard nor a mouse. With `--kbm` the title gets both as such, and the
+keyboard no longer plays the controller: use it with titles that support
+keyboard or mouse on the console. Controllers keep working.
+
+When a title opens the console's on-screen keyboard, sludgemu shows a text box:
+type, then press Enter to accept or Esc to cancel. This needs `--kbm` too.
+
+The mouse is hidden and held inside the window while the title has the focus.
+`Alt+Tab` or the settings panel (`Home`) releases it. sludgemu keeps its own
+shortcuts (`F11`, `F12`, `Alt+Enter` and the overlay keys).
+
+Titles of the first Xbox One system get the keyboard through their window;
+mouse input isn't available to them yet.
 
 ## Xbox sign-in
 

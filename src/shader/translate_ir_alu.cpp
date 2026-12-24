@@ -405,6 +405,14 @@ static bool emit_scalar(IrTranslator& x, const RdnaInst& in) {
 static bool emit_scalar_op(IrTranslator& x, const RdnaInst& in) {
     Translator& t = x.t;
     const RdnaOperand& d = in.dst[0];
+    if (descriptor_edit(t, t.tags, in)) {
+        IrVal set = x.kbool(true); // SCC: the result isn't 0
+        if (in.op == OP_S_AND_B32)
+            set = x.ne(x.band(ti_src_u32(x, in, 0), x.k(GFX7_IMAGE_UNORM_MASK)), x.k(0));
+        ti_write_sgpr(x, d, 0, ti_sgpr(x, in.src[0].reg));
+        ti_set_scc(x, set);
+        return true;
+    }
     IrVal r = IR_NONE; // the cases that break out compute r, written to d (and maybe SCC)
     switch (in.op) {
     case OP_S_MOV_B32:
@@ -1241,6 +1249,12 @@ static IrVal f64_source(IrTranslator& x, const RdnaInst& in, u32 j) {
     return ir_cast(x.m, IR_BITCAST, IR_F64, x.wide(lo, hi));
 }
 
+static void write_f64(IrTranslator& x, const RdnaInst& in, IrVal v) {
+    IrVal bits = ir_cast(x.m, IR_BITCAST, IR_I64, v);
+    ti_write_vgpr(x, in, in.dst[0].reg, x.trunc(bits));
+    ti_write_vgpr(x, in, in.dst[0].reg + 1, x.hi32(bits));
+}
+
 static IrVal narrow_f64(IrTranslator& x, const RdnaInst& in) {
     const RdnaOperand& src = in.src[0];
     IrVal lo = src.kind == OPND_LITERAL ? x.k(0) : ti_src_u32(x, in, 0, TYPE_64, 0);
@@ -1309,6 +1323,9 @@ static IrVal lanes_enabled(IrTranslator& x) {
 // Whether a float is NaN, tested on its bits: drivers fold float NaN tests (x != x, unordered compares)
 // as if NaNs never occur, which the console's hardware doesn't assume.
 static IrVal is_nan(IrTranslator& x, IrVal v) {
+    if (ir_type(x.m, v) == IR_F64)
+        return x.icmp(IR_ICMP_UGT, x.band(ir_cast(x.m, IR_BITCAST, IR_I64, v), x.k64(0x7FFFFFFFFFFFFFFFull)),
+                      x.k64(0x7FF0000000000000ull));
     return x.icmp(IR_ICMP_UGT, x.band(x.as_u(v), x.k(0x7FFFFFFFu)), x.k(0x7F800000u));
 }
 
@@ -1639,6 +1656,13 @@ static IrVal cube(IrTranslator& x, CubeFn fn, IrVal v0, IrVal v1, IrVal v2) {
 
 // --- compares ----------------------------------------------------------------------------------------
 
+// Infinities as the largest finite values (GFX7's _CLAMP instructions); NaN stays.
+static IrVal finite(IrTranslator& x, IrVal v) {
+    IrVal largest = x.kf(f32_from_bits(0x7F7FFFFFu));
+    v = x.sel(x.fcmp(IR_FCMP_OGT, v, largest), largest, v);
+    return x.sel(x.fcmp(IR_FCMP_OLT, v, x.fneg(largest)), x.fneg(largest), v);
+}
+
 // Compares write EXEC && condition to the destination mask (or EXEC itself for CMPX).
 static void emit_compare_result(IrTranslator& x, const RdnaInst& in, IrVal condition) {
     bool cmpx = strstr(rdna_op_name(in.op), "_cmpx_") != nullptr;
@@ -1658,6 +1682,8 @@ static void emit_compare_result(IrTranslator& x, const RdnaInst& in, IrVal condi
     } else {
         write_lane_mask(x, in.dst[0], m);
     }
+    if (in.dst[1].kind != OPND_NONE)
+        write_lane_mask(x, in.dst[1], m);
 }
 
 enum CompareKind : u8 { CMP_FLOAT, CMP_SIGNED, CMP_UNSIGNED };
@@ -1706,6 +1732,10 @@ static bool emit_compare(IrTranslator& x, const RdnaInst& in) {
     } else if (strcmp(type, "f16") == 0) {
         a = h(x, in, 0);
         b = h(x, in, 1);
+        kind = CMP_FLOAT;
+    } else if (strcmp(type, "f64") == 0) {
+        a = f64_source(x, in, 0);
+        b = f64_source(x, in, 1);
         kind = CMP_FLOAT;
     } else if (strcmp(type, "i32") == 0 || strcmp(type, "u32") == 0) {
         a = u(x, in, 0);
@@ -2055,6 +2085,12 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
     case OP_V_MUL_LEGACY_F32:
         vfloat(x, in, mul_legacy(x, f(x, in, 0), f(x, in, 1)));
         return true;
+    case OP_V_MIN_LEGACY_F32: // the second source where either is NaN
+        vfloat(x, in, x.sel(x.fcmp(IR_FCMP_OLT, f(x, in, 0), f(x, in, 1)), f(x, in, 0), f(x, in, 1)));
+        return true;
+    case OP_V_MAX_LEGACY_F32:
+        vfloat(x, in, x.sel(x.fcmp(IR_FCMP_OGE, f(x, in, 0), f(x, in, 1)), f(x, in, 0), f(x, in, 1)));
+        return true;
     case OP_V_MIN_F32:
         vfloat(x, in, min_max(x, false, f(x, in, 0), f(x, in, 1)));
         return true;
@@ -2120,6 +2156,15 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         return true;
     case OP_V_RSQ_F32:
         vfloat(x, in, x.funary(DXOP_Rsqrt, f(x, in, 0)));
+        return true;
+    case OP_V_LOG_CLAMP_F32:
+        vfloat(x, in, finite(x, x.funary(DXOP_Log, f(x, in, 0))));
+        return true;
+    case OP_V_RCP_CLAMP_F32:
+        vfloat(x, in, finite(x, x.fdiv(x.kf(1.0f), f(x, in, 0))));
+        return true;
+    case OP_V_RSQ_CLAMP_F32:
+        vfloat(x, in, finite(x, x.funary(DXOP_Rsqrt, f(x, in, 0))));
         return true;
     case OP_V_SQRT_F32:
         vfloat(x, in, x.funary(DXOP_Sqrt, f(x, in, 0)));
@@ -2187,15 +2232,31 @@ static bool emit_vector(IrTranslator& x, const RdnaInst& in) {
         }
         vwrite(x, in, narrow_f64(x, in));
         return true;
-    case OP_V_ADD_F64: {
-        // The desktop's double add rounds to nearest even (MODE's double rounding isn't followed).
+    case OP_V_ADD_F64:
+    case OP_V_MUL_F64:
+    case OP_V_CVT_F64_F32:
+    case OP_V_CVT_F64_U32:
+    case OP_V_CVT_U32_F64: {
+        // The desktop's doubles round to nearest even (MODE's double rounding isn't followed).
         if (in.has_dpp || in.has_sdwa || in.omod || in.clamp || in.op_sel) {
             translator_fail(t, "%s with unsupported modifiers", rdna_op_name(in.op));
             return false;
         }
-        IrVal r = ir_cast(x.m, IR_BITCAST, IR_I64, x.fadd(f64_source(x, in, 0), f64_source(x, in, 1)));
-        ti_write_vgpr(x, in, in.dst[0].reg, x.trunc(r));
-        ti_write_vgpr(x, in, in.dst[0].reg + 1, x.hi32(r));
+        if (in.op == OP_V_CVT_F64_F32) {
+            write_f64(x, in, ir_cast(x.m, IR_FPEXT, IR_F64, f(x, in, 0)));
+        } else if (in.op == OP_V_CVT_F64_U32) {
+            write_f64(x, in, ir_cast(x.m, IR_UITOFP, IR_F64, u(x, in, 0)));
+        } else if (in.op == OP_V_CVT_U32_F64) {
+            // Clamped to what the integer holds, NaN to 0, as for 32-bit floats.
+            IrVal v = f64_source(x, in, 0), zero = ir_const_f64(x.m, 0);
+            v = x.sel(x.fcmp(IR_FCMP_OGT, v, zero), v, zero);
+            vwrite(x, in,
+                   x.sel(x.fcmp(IR_FCMP_OGE, v, ir_const_f64(x.m, 0x41F0000000000000ull)), // 2^32
+                         x.k(0xFFFFFFFFu), ir_cast(x.m, IR_FPTOUI, IR_I32, v)));
+        } else {
+            IrVal a = f64_source(x, in, 0), b = f64_source(x, in, 1);
+            write_f64(x, in, in.op == OP_V_ADD_F64 ? x.fadd(a, b) : x.fmul(a, b));
+        }
         return true;
     }
     case OP_V_CVT_PKRTZ_F16_F32:

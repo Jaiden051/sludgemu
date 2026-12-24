@@ -50,6 +50,9 @@ pub fn build_args(p: &Profile, title_path: &str) -> Vec<String> {
     if p.log_level != "info" {
         args.push(format!("--log-level={}", p.log_level));
     }
+    if p.kbm {
+        args.push("--kbm".to_string());
+    }
     if p.console {
         args.push("--console".to_string());
     }
@@ -187,12 +190,13 @@ pub fn sludgemu_exe() -> Result<PathBuf, String> {
 /// executable are resolved fresh (executable path inside the package,
 /// MAX_PATH). A package is launched by its folder: the native side reads
 /// MicrosoftGame.Config beside the path it is given, and the executable may
-/// sit in a subfolder of the package.
+/// sit in a subfolder of the package. First-generation Xbox One packages have
+/// no such file and are launched by their executable.
 fn resolve_launch_target(entry: &TitleEntry) -> Result<PathBuf, String> {
     let resolved = crate::title::resolve_for_add(Path::new(&entry.path_label))?;
     check_max_path(&resolved.dir, "Title")?;
     check_max_path(&resolved.exe_path, "Title executable")?;
-    Ok(if resolved.kind == "package" {
+    Ok(if resolved.kind == "package" && crate::title::has_config(&resolved.dir) {
         resolved.dir
     } else {
         resolved.exe_path
@@ -356,6 +360,7 @@ mod tests {
         p.model = "series-s".to_string();
         p.upscaler = "dlss".to_string();
         p.log_level = "debug".to_string();
+        p.kbm = true;
         p.console = true;
         p.gpu_debug = true;
         p.frame_dump_at = 30;
@@ -369,6 +374,7 @@ mod tests {
                 "--model=series-s",
                 "--upscaler=dlss",
                 "--log-level=debug",
+                "--kbm",
                 "--console",
                 "--gpu-debug",
                 "--frame-dump-at=30",

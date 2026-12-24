@@ -464,9 +464,9 @@ u64 list_translate_address(ConsoleCommandList* self, u64 address, u64 size, GpuA
 // of its memory range (gpu_translate_reach stops there, at the end of the segment, at windowed pages and
 // at pages windows would serve), capped so a view at the start of a large pool doesn't route all of it.
 // The cap is a few MiB: every page in reach gets a tile (and, for unordered views, is written back to the
-// CPU when it touches the page), so a larger one waits for measured tile and copy-back counts.
-#define ROOT_CBV_REACH  KiB(64)
-#define ROOT_VIEW_REACH MiB(4)
+// CPU when it touches the page), so a larger one waits for measured tile and copy-back counts:
+// ROOT_VIEW_REACH.
+#define ROOT_CBV_REACH KiB(64)
 
 // Root views resolved lately. Once resolved, pages stay served while pinned, so a later binding in the
 // same bucket epoch avoids walking mem_query_range / prefers_window: the entry records the exact page count
@@ -604,6 +604,10 @@ static u64 root_address(ConsoleCommandList* self, u64 address, u64 reach, GpuAcc
     if (!a.permanent && a.buffer)
         a.buffer->Release(); // lease consumed; the escaped baseline keeps the window mapped
     return result;
+}
+
+u64 list_root_view_address(ConsoleCommandList* self, u64 address, GpuAccess access, bool constants) {
+    return root_address(self, address, constants ? ROOT_CBV_REACH : ROOT_VIEW_REACH, access);
 }
 
 // --- state -------------------------------------------------------------------------------------------
@@ -1513,7 +1517,7 @@ static D3D12_COMMAND_LIST_TYPE WINAPI dma_list_get_type(ConsoleCommandList*) {
     return CONSOLE_COMMAND_LIST_TYPE_DMA;
 }
 
-static HRESULT WINAPI list_close(ConsoleCommandList* self) {
+HRESULT WINAPI list_close(ConsoleCommandList* self) {
     if (!self->recording)
         return E_FAIL;
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
@@ -1704,8 +1708,7 @@ static HRESULT WINAPI list_reset_x(ConsoleCommandList* self, ConsoleCommandAlloc
     return hr;
 }
 
-static HRESULT WINAPI list_reset(ConsoleCommandList* self, ConsoleCommandAllocator* allocator,
-                                 void* initial_state) {
+HRESULT WINAPI list_reset(ConsoleCommandList* self, ConsoleCommandAllocator* allocator, void* initial_state) {
     return list_reset_x(self, allocator, initial_state, 0);
 }
 
@@ -2076,9 +2079,9 @@ static void WINAPI list_om_set_depth_bounds(ConsoleCommandList* self, FLOAT min,
     self->desktop->OMSetDepthBounds(min, max);
 }
 
-static void WINAPI list_om_set_render_targets(ConsoleCommandList* self, UINT count,
-                                              const D3D12_CPU_DESCRIPTOR_HANDLE* targets, BOOL single_range,
-                                              const D3D12_CPU_DESCRIPTOR_HANDLE* depth) {
+void WINAPI list_om_set_render_targets(ConsoleCommandList* self, UINT count,
+                                       const D3D12_CPU_DESCRIPTOR_HANDLE* targets, BOOL single_range,
+                                       const D3D12_CPU_DESCRIPTOR_HANDLE* depth) {
     u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
     ListState& s = self->state;
     if (count > ARRAY_COUNT(s.render_targets))

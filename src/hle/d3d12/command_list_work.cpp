@@ -827,9 +827,9 @@ static bool copy_location(ConsoleCommandList* self, const D3D12_TEXTURE_COPY_LOC
     return true;
 }
 
-static void WINAPI list_copy_texture_region(ConsoleCommandList* self, const D3D12_TEXTURE_COPY_LOCATION* dst,
-                                            UINT x, UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION* src,
-                                            const D3D12_BOX* box) {
+void WINAPI list_copy_texture_region(ConsoleCommandList* self, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x,
+                                     UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION* src,
+                                     const D3D12_BOX* box) {
     ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     D3D12_TEXTURE_COPY_LOCATION d, s;
     list_end_indirect_batch(self);
@@ -850,7 +850,49 @@ static void WINAPI list_copy_texture_region(ConsoleCommandList* self, const D3D1
     }
 }
 
-static void WINAPI list_copy_resource(ConsoleCommandList* self, void* dst, void* src) {
+void list_update_texture(ConsoleCommandList* self, ConsoleResource* dst, u32 subresource,
+                         const D3D12_BOX* box, const void* data, u32 row_pitch, u32 slice_pitch) {
+    list_end_indirect_batch(self);
+    const D3D12_RESOURCE_DESC1& r = dst->desc;
+    bool volume = r.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    u32 mip = subresource % r.MipLevels;
+    auto mip_size = [mip](u64 size) { return size >> mip ? (u32)(size >> mip) : 1; };
+    D3D12_BOX all = {
+        0, 0, 0, mip_size(r.Width), mip_size(r.Height), volume ? mip_size(r.DepthOrArraySize) : 1};
+    const D3D12_BOX& b = box ? *box : all;
+    if (b.right <= b.left || b.bottom <= b.top || b.back <= b.front)
+        return;
+    u64 base;
+    ID3D12Resource* texture = list_resource(dst, &base, GPU_WRITE);
+    FormatInfo fi = format_info(r.Format);
+    if (!texture || format_has_stand_in(r.Format) || fi.kind != FORMAT_KIND_COLOR) {
+        LOG_W_ONCE("d3d12", "updating a texture of format %d isn't supported", r.Format);
+        return;
+    }
+    u32 columns = (b.right - b.left + fi.block_width - 1) / fi.block_width;
+    u32 rows = (b.bottom - b.top + fi.block_height - 1) / fi.block_height;
+    u32 row_bytes = columns * fi.bytes_per_element;
+    u32 pitch = ALIGN_UP(row_bytes, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT);
+    u8* cpu;
+    D3D12_TEXTURE_COPY_LOCATION from = {nullptr, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+    if (!console_allocator_upload(self->allocator, pitch * rows * (b.back - b.front),
+                                  D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, &cpu, &from.pResource,
+                                  &from.PlacedFootprint.Offset))
+        return;
+    for (u32 z = 0; z < b.back - b.front; z++)
+        for (u32 y = 0; y < rows; y++, cpu += pitch)
+            memcpy(cpu, (const u8*)data + (u64)z * slice_pitch + (u64)y * row_pitch, row_bytes);
+    from.PlacedFootprint.Footprint = {format_desktop(r.Format), columns * fi.block_width,
+                                      rows * fi.block_height, b.back - b.front, pitch};
+    target_tiles_touch(dst);
+    D3D12_TEXTURE_COPY_LOCATION to = {texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    to.SubresourceIndex = subresource;
+    self->desktop->CopyTextureRegion(&to, b.left, b.top, b.front, &from, nullptr);
+    copy_to_placed_views(self, dst,
+                         {PLACED_COPY_REGION, subresource, b.left, b.top, b.front, &from, nullptr});
+}
+
+void WINAPI list_copy_resource(ConsoleCommandList* self, void* dst, void* src) {
     ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     list_end_indirect_batch(self);
     ConsoleResource* dr = (ConsoleResource*)dst;
@@ -899,8 +941,8 @@ static void WINAPI list_copy_resource_x(ConsoleCommandList* self, void* dst, voi
         list_copy_resource(self, dst, src);
 }
 
-static void WINAPI list_resolve_subresource(ConsoleCommandList* self, void* dst, UINT dst_subresource,
-                                            void* src, UINT src_subresource, DXGI_FORMAT format) {
+void WINAPI list_resolve_subresource(ConsoleCommandList* self, void* dst, UINT dst_subresource, void* src,
+                                     UINT src_subresource, DXGI_FORMAT format) {
     list_end_indirect_batch(self);
     u64 base;
     ID3D12Resource* d = list_resource(dst, &base, GPU_WRITE);
@@ -908,7 +950,12 @@ static void WINAPI list_resolve_subresource(ConsoleCommandList* self, void* dst,
     if (d && s && format_desktop(format) != DXGI_FORMAT_UNKNOWN) {
         target_tiles_touch((const ConsoleResource*)src);
         target_tiles_touch((const ConsoleResource*)dst);
+        bool tracked = ((const ConsoleResource*)dst)->sync_tracks;
+        if (tracked)
+            placed_copy_barrier(self->desktop, d, true, true);
         self->desktop->ResolveSubresource(d, dst_subresource, s, src_subresource, format_desktop(format));
+        if (tracked)
+            placed_copy_barrier(self->desktop, d, true, false);
         PlacedCopy c = {PLACED_RESOLVE, dst_subresource};
         c.source = s;
         c.source_subresource = src_subresource;
@@ -931,8 +978,13 @@ static void WINAPI list_resolve_subresource_region(ConsoleCommandList* self, voi
     }
     target_tiles_touch((const ConsoleResource*)src);
     target_tiles_touch((const ConsoleResource*)dst);
+    bool tracked = ((const ConsoleResource*)dst)->sync_tracks;
+    if (tracked)
+        placed_copy_barrier(self->desktop, d, true, true);
     self->desktop->ResolveSubresourceRegion(d, dst_subresource, x, y, s, src_subresource, rect,
                                             format_desktop(format), mode);
+    if (tracked)
+        placed_copy_barrier(self->desktop, d, true, false);
     PlacedCopy c = {PLACED_RESOLVE_REGION, dst_subresource, x, y};
     c.source = s;
     c.source_subresource = src_subresource;
@@ -991,9 +1043,8 @@ static void WINAPI list_atomic_copy_buffer_uint64(ConsoleCommandList* self, void
     atomic_copy(self, true, dst, dst_offset, src, src_offset, count, dependents, ranges);
 }
 
-
-static void WINAPI list_copy_memory_to_memory_x(ConsoleCommandList* self, UINT64 dst, UINT64 src, UINT64 size,
-                                                UINT) {
+void WINAPI list_copy_memory_to_memory_x(ConsoleCommandList* self, UINT64 dst, UINT64 src, UINT64 size,
+                                         UINT) {
     ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     list_end_indirect_batch(self);
     GpuAddress d, s;
@@ -1030,9 +1081,9 @@ static void WINAPI list_copy_memory_to_memory_x(ConsoleCommandList* self, UINT64
 
 // --- clears ------------------------------------------------------------------------------------------
 
-static void WINAPI list_clear_depth_stencil_view(ConsoleCommandList* self, D3D12_CPU_DESCRIPTOR_HANDLE view,
-                                                 D3D12_CLEAR_FLAGS flags, FLOAT depth, UINT8 stencil,
-                                                 UINT count, const D3D12_RECT* rects) {
+void WINAPI list_clear_depth_stencil_view(ConsoleCommandList* self, D3D12_CPU_DESCRIPTOR_HANDLE view,
+                                          D3D12_CLEAR_FLAGS flags, FLOAT depth, UINT8 stencil, UINT count,
+                                          const D3D12_RECT* rects) {
     ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     D3D12_CLEAR_FLAGS desktop_flags = console_clear_flags((u32)flags);
     if (!desktop_flags)
@@ -1044,8 +1095,8 @@ static void WINAPI list_clear_depth_stencil_view(ConsoleCommandList* self, D3D12
     }
 }
 
-static void WINAPI list_clear_render_target_view(ConsoleCommandList* self, D3D12_CPU_DESCRIPTOR_HANDLE view,
-                                                 const FLOAT color[4], UINT count, const D3D12_RECT* rects) {
+void WINAPI list_clear_render_target_view(ConsoleCommandList* self, D3D12_CPU_DESCRIPTOR_HANDLE view,
+                                          const FLOAT color[4], UINT count, const D3D12_RECT* rects) {
     ClBucketScope prof_scope(self, CL_PROF_OTHER_CMD);
     D3D12_CPU_DESCRIPTOR_HANDLE d;
     if (list_cpu_descriptor(view.ptr, 1, &d)) {
@@ -1230,10 +1281,7 @@ static void write_bottom_of_pipe(ConsoleCommandList* self, u64 dst, u64 value, u
         self->work->segments[self->work->segment_count - 2].signal_only = signal_only;
 }
 
-// Flags of 64-bit value writes asking for a clock value in place of the immediate one (which titles
-// pass as 0): bottom-of-pipe writes and top-of-pipe writes have their own bits.
-#define WRITE_BOTTOM_GPU_TIMESTAMP    0x1u
-#define WRITE_BOTTOM_SYSTEM_TIMESTAMP 0x2u
+// Top-of-pipe writes have their own bits for clock values (bottom-of-pipe ones: WRITE_BOTTOM_*).
 #define WRITE_TOP_GPU_TIMESTAMP       0x4u
 #define WRITE_TOP_SYSTEM_TIMESTAMP    0x8u
 
@@ -1290,8 +1338,8 @@ static bool write_timestamp(ConsoleCommandList* self, u64 dst, bool system) {
     return true;
 }
 
-static void WINAPI list_write_32bit_bottom_of_pipe_x(ConsoleCommandList* self, UINT64 dst, UINT value, UINT,
-                                                     UINT) {
+void WINAPI list_write_32bit_bottom_of_pipe_x(ConsoleCommandList* self, UINT64 dst, UINT value, UINT,
+                                              UINT) {
     write_bottom_of_pipe(self, dst, value, 1);
 }
 
@@ -1302,8 +1350,8 @@ static void write_64bit_bottom_of_pipe(ConsoleCommandList* self, u64 dst, u64 va
     write_bottom_of_pipe(self, dst, value, 2);
 }
 
-static void WINAPI list_write_64bit_bottom_of_pipe_x(ConsoleCommandList* self, UINT64 dst, UINT64 value, UINT,
-                                                     UINT flags) {
+void WINAPI list_write_64bit_bottom_of_pipe_x(ConsoleCommandList* self, UINT64 dst, UINT64 value, UINT,
+                                              UINT flags) {
     write_64bit_bottom_of_pipe(self, dst, value, flags);
 }
 
@@ -1385,7 +1433,7 @@ static void fill(ConsoleCommandList* self, u64 dst, u64 size, const u32* pattern
         d.buffer->Release(); // lease consumed; the escaped baseline keeps the window mapped
 }
 
-static void WINAPI list_fill_32bit_x(ConsoleCommandList* self, UINT64 dst, UINT64 size, UINT value, UINT) {
+void WINAPI list_fill_32bit_x(ConsoleCommandList* self, UINT64 dst, UINT64 size, UINT value, UINT) {
     fill(self, dst, size, &value, 1);
 }
 

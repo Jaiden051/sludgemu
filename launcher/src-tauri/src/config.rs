@@ -42,6 +42,7 @@ pub struct Profile {
     pub model: String,
     pub upscaler: String,
     pub log_level: String,
+    pub kbm: bool,
     pub console: bool,
     pub gpu_debug: bool,
     pub gpu_dred: bool,
@@ -73,6 +74,7 @@ impl Default for Profile {
             // where the GPU supports it and falls back to FidelityFX.
             upscaler: "auto".to_string(),
             log_level: "info".to_string(),
+            kbm: false,
             console: false,
             gpu_debug: false,
             gpu_dred: false,

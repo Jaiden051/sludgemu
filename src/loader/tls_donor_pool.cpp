@@ -64,14 +64,18 @@ void TlsDonorPool::init(const wchar_t* exe_dir) {
                      "title DLLs with implicit TLS cannot load");
         return;
     }
-    LOG_I("tls", "%u TLS donor slot(s) ready, 0x%x bytes each", m_count, m_donors[0].capacity);
+    LOG_I("tls", "%u TLS donor slot(s) ready, of up to 0x%x bytes", m_count, m_donors[m_count - 1].capacity);
 }
 
-bool TlsDonorPool::acquire(u32* slot, u32* capacity) {
-    if (m_next >= m_count)
-        return false;
-    const Donor& d = m_donors[m_next++];
-    *slot = d.slot;
-    *capacity = d.capacity;
-    return true;
+bool TlsDonorPool::acquire(u32 tmpl_size, u32 zero_fill, u32* slot, u32* capacity) {
+    for (u32 i = 0; i < m_count; i++) {
+        Donor& d = m_donors[i];
+        if (d.taken || !tls_template_fits(tmpl_size, zero_fill, d.capacity))
+            continue;
+        d.taken = true;
+        *slot = d.slot;
+        *capacity = d.capacity;
+        return true;
+    }
+    return false;
 }

@@ -43,6 +43,7 @@ add_executable(sludgemu_tests
     placed_targets_test.cpp
     launch_test.cpp
     pad_script_test.cpp
+    thread_parking_test.cpp
     task_queue_test.cpp
     hid_pad_test.cpp
     user_test.cpp
@@ -71,7 +72,9 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/common/str.cpp
     ${PROJECT_SOURCE_DIR}/src/core/memory.cpp
     ${PROJECT_SOURCE_DIR}/src/core/memory_tracking.cpp
+    ${PROJECT_SOURCE_DIR}/src/core/thread_parking.cpp
     ${PROJECT_SOURCE_DIR}/src/core/title.cpp
+    ${PROJECT_SOURCE_DIR}/src/core/vfs.cpp
     ${PROJECT_SOURCE_DIR}/src/core/store_patch.cpp
     ${PROJECT_SOURCE_DIR}/src/core/x86_length.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/console_layout.cpp
@@ -107,6 +110,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/gpu/depth_plane_pass.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/command_args.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/command_fixups.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/d3d11/d3d11_tables.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/d3d12_tables.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/console_object.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/d3d12/root_deserializer.cpp
@@ -124,6 +128,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/package.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/launcher_profile.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xapu.cpp
+    ${PROJECT_SOURCE_DIR}/src/hle/audio/shape.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xdsp.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xma.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/audio/xma_decoder.cpp
@@ -133,6 +138,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/game_save_store.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/launch.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/xgameruntime/display_timeout.cpp
+    ${PROJECT_SOURCE_DIR}/src/loader/pe_image.cpp
     ${PROJECT_SOURCE_DIR}/src/loader/tls_donor_pool.cpp
 )
 sludge_shader(sludgemu_tests ../src/gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_cs)

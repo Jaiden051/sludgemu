@@ -214,6 +214,9 @@ static u32 stage_slot(ShaderStage stage) {
 #define PART_DXIL 0x4C495844u // "DXIL"
 #define PART_ISG1 0x31475349u // "ISG1": input signature
 #define PART_OSG1 0x3147534Fu // "OSG1": output signature
+#define PART_ISGN 0x4E475349u // "ISGN" and "OSGN": the signatures of Direct3D 11 containers
+#define PART_OSGN 0x4E47534Fu
+#define PART_SHEX 0x58454853u // "SHEX": their bytecode
 #define PART_PSV0 0x30565350u // "PSV0": pipeline state validation (the geometry shader's state)
 
 // A part of a DXBC container, or nullptr.
@@ -242,15 +245,18 @@ static const u8* container_part(const u8* b, usize size, u32 fourcc, u32* part_s
 // offset, semantic index, system value, component type, register, mask byte, read mask byte, minimum
 // precision); names are NUL terminated, at offsets from the part's start.
 #define SIGNATURE_ELEMENT_SIZE 32
+#define SIGNATURE_SHORT_SIZE   24 // Direct3D 11's elements have no stream and minimum precision
 
-static bool read_signature(const u8* isg, u32 size, ContainerInput* list, u8* list_count) {
+static bool read_signature(const u8* isg, u32 size, ContainerInput* list, u8* list_count,
+                           u32 element_size = SIGNATURE_ELEMENT_SIZE) {
     if (size < 8)
         return false;
     u32 count = read_u32(isg), at = read_u32(isg + 4);
-    if (at > size || count > (size - at) / SIGNATURE_ELEMENT_SIZE)
+    if (at > size || count > (size - at) / element_size)
         return false;
     for (u32 i = 0; i < count; i++) {
-        const u8* e = isg + at + i * SIGNATURE_ELEMENT_SIZE;
+        // From where the stream is, or would be.
+        const u8* e = isg + at + i * element_size - (element_size == SIGNATURE_SHORT_SIZE ? 4 : 0);
         u32 name = read_u32(e + 4);
         if (name >= size || !memchr(isg + name, 0, size - name))
             return false;
@@ -547,6 +553,160 @@ static bool list_gfx7_images(const u8* psv, u32 psv_size, u32 code_end, ConsoleC
     return true;
 }
 
+// Direct3D 11 containers hold the object, without a DXIL part, in a custom data block of their bytecode: 8
+// bytes, the low half of the first dword GFX7_BLOCK and its bit 18 set where the object follows as it is,
+// the upper 24 bits of the second the decompressed size, then zlib data. Before the machine code the block is
+// of, the bytecode has at least the declarations of all registers.
+//
+// Descriptors are packed in one table in these: +0x1F0 of the object is the count and +0x1F8 the offset of
+// the user data's entries, 5 dwords each: a kind (low byte), the count of user SGPRs (second byte) and the
+// first one. In the entries of the resources used, the first dword's low byte can be 1 for a sampler and 2
+// for a constant buffer too.
+#define GFX7_USER_DATA       0x1F0
+#define GFX7_USER_DATA_AT    0x1F8
+#define GFX7_USER_DATA_TABLE 0x19
+#define GFX7_BLOCK           0x17
+#define GFX7_BLOCK_STORED    (1u << 18)
+#define TOKEN_OPCODE(t)      ((t) & 0x7FF)
+#define TOKEN_CUSTOM_DATA    53
+#define TOKEN_DCL_RESOURCE   88
+#define TOKEN_DCL_UAV_TYPED  156
+#define TOKEN_DIMENSION(t)   ((t) >> 11 & 0x1F) // buffers 1, then D3D12's resource kinds from 1
+
+// The tokens from `*at` on: the next one's, nullptr at the end. `*length` is in dwords.
+static const u8* next_token(const u8* shex, u32 size, u32* at, u32* length) {
+    if (*at > size || size - *at < 8)
+        return nullptr;
+    const u8* token = shex + *at;
+    u32 t = read_u32(token);
+    *length = TOKEN_OPCODE(t) == TOKEN_CUSTOM_DATA ? read_u32(token + 4) : t >> 24 & 0x7F;
+    if (!*length || *length > (size - *at) / 4)
+        return nullptr;
+    *at += *length * 4;
+    return token;
+}
+
+static bool open_token_object(const u8* shex, u32 size, u32 hardware_stage, ConsoleContainerShader* out) {
+    u32 at = 8, length;
+    while (const u8* token = next_token(shex, size, &at, &length)) {
+        const u8* block = token + 8;
+        u32 bytes = length * 4 - 8;
+        if (TOKEN_OPCODE(read_u32(token)) != TOKEN_CUSTOM_DATA || length < 4 ||
+            (read_u32(block) & 0xFFFF) != GFX7_BLOCK)
+            continue;
+        if (read_u32(block) & GFX7_BLOCK_STORED) {
+            out->object = checkout_object_buffer(bytes - 8);
+            if (!out->object)
+                return false;
+            memcpy(out->object, block + 8, bytes - 8);
+            out->object_size = bytes - 8;
+        } else if (!inflate_object(block + 8, bytes - 8, read_u32(block + 4) >> 8, out)) {
+            return false;
+        }
+        return out->object_size >= GFX7_CS_THREADS + 12 &&
+               read_u32(out->object + GFX7_STAGE) == hardware_stage;
+    }
+    return false;
+}
+
+// Lists the descriptors the code uses and its images' dimensions (ShaderInfo::gfx7_uses and gfx7_images),
+// over the object's resource list as list_gfx7_images does.
+// Which dwords of the descriptor table the program loads. False if it doesn't decode.
+static bool list_table_loads(const ConsoleContainerShader* shader, u32 code_end, bool loaded[256]) {
+    memset(loaded, 0, 256 * sizeof(bool));
+    u32 dwords = (u32)(shader->object + code_end - (const u8*)shader->code) / 4;
+    RdnaInst in;
+    for (u32 at = 0; at < dwords; at += in.dwords) {
+        if (!rdna_decode((const u32*)shader->code, dwords, at * 4, &in, true))
+            return false;
+        if (in.op == OP_S_ENDPGM)
+            break; // data may follow
+        if (in.op >= OP_S_LOAD_DWORD && in.op <= OP_S_LOAD_DWORDX16 && in.src[0].reg == shader->table_sgpr)
+            for (u32 i = 0; i < in.dst[0].count; i++)
+                loaded[(u32)in.mem.offset / 4 + i & 255] = true;
+    }
+    return true;
+}
+
+static bool list_gfx7_uses(const u8* shex, u32 shex_size, u32 code_end, ConsoleContainerShader* out) {
+    u32 room = out->object_size - GFX7_POINTERS;
+    u32 count = read_u32(out->object + GFX7_USES), uses_at = read_u32(out->object + GFX7_USES_AT);
+    u32 entries = read_u32(out->object + GFX7_USER_DATA),
+        entries_at = read_u32(out->object + GFX7_USER_DATA_AT);
+    if (count > CONTAINER_MAX_USES || uses_at > room || count > (room - uses_at) / GFX7_USE_BYTES ||
+        entries_at > room || entries > (room - entries_at) / GFX7_USE_BYTES)
+        return false;
+    bool table = false;
+    for (u32 i = 0; i < entries && !table; i++) {
+        const u8* e = out->object + GFX7_POINTERS + entries_at + i * GFX7_USE_BYTES;
+        table = e[0] == GFX7_USER_DATA_TABLE;
+        out->table_sgpr = e[8];
+    }
+    if (count && !table)
+        return false;
+    bool loaded[256];
+    if (!list_table_loads(out, code_end, loaded))
+        return false;
+    Gfx7Image images[CONTAINER_MAX_USES];
+    Gfx7Use list[CONTAINER_MAX_USES];
+    u32 resources = 0;
+    for (u32 samplers = 0; samplers < 2; samplers++) {
+        for (u32 i = 0; i < count; i++) {
+            const u8* e = out->object + GFX7_POINTERS + uses_at + i * GFX7_USE_BYTES;
+            u32 reg = read_u32(e) >> 8, place = read_u32(e + 8) & 0xFFFF;
+            if ((e[0] == CONTAINER_SAMPLER) != (samplers != 0))
+                continue;
+            if (e[0] > CONTAINER_UNORDERED_VIEW || reg > 255 || place > 255)
+                return false;
+            u32 n = out->gfx7_uses;
+            ContainerUse& use = out->uses[n];
+            use = {(ContainerUseKind)e[0],
+                   (u8)reg,
+                   0,
+                   false,
+                   false,
+                   false,
+                   !samplers && e[5] == GFX7_IMAGE_DESCRIPTOR};
+            u32 slot = samplers ? 0 : out->table_slots;
+            list[n] = {(u8)place, e[5], (u8)(samplers ? n - resources + 1 : 0), (u8)slot};
+            out->gfx7_uses++;
+            resources += !samplers;
+            out->table_slots += samplers ? 0 : e[5] == GFX7_IMAGE_DESCRIPTOR ? 2 : 1;
+            if (samplers)
+                continue;
+            u32 dcl = e[0] == CONTAINER_VIEW ? TOKEN_DCL_RESOURCE : TOKEN_DCL_UAV_TYPED;
+            u32 at = 8, length, kind = ~0u;
+            while (const u8* token = next_token(shex, shex_size, &at, &length))
+                if (TOKEN_OPCODE(read_u32(token)) == dcl && length > 2 && read_u32(token + 8) == reg)
+                    kind = TOKEN_DIMENSION(read_u32(token)) - 1;
+            // Vertex shaders fetch from their longer descriptors by formats of their own.
+            use.typed = !kind && e[5] != GFX7_IMAGE_DESCRIPTOR && e[0] != CONTAINER_CONSTANTS;
+            RdnaImageDim dim;
+            if (!kind || e[5] != GFX7_IMAGE_DESCRIPTOR)
+                continue; // a buffer
+            bool whole = false;
+            for (u32 k = 2; k < GFX7_IMAGE_DESCRIPTOR; k++)
+                whole |= loaded[place + k & 255];
+            if (!whole) {
+                use.address = true;
+                continue;
+            }
+            if (!image_dimension(kind, &dim))
+                return false;
+            use.image = true;
+            use.dim = (u8)dim;
+            images[out->gfx7_images++] = {0, (u8)dim, (u16)slot};
+        }
+    }
+    u32 image_bytes = out->gfx7_images * (u32)sizeof(Gfx7Image),
+        use_bytes = out->gfx7_uses * (u32)sizeof(Gfx7Use);
+    if (image_bytes + use_bytes > out->object_size - code_end)
+        return false;
+    memcpy(out->object + code_end, images, image_bytes);
+    memcpy(out->object + code_end + image_bytes, list, use_bytes);
+    return true;
+}
+
 // The slots of an Xbox One object's stage data: `count_at` holds the count, the entries follow.
 static bool read_gfx7_slots(const u8* object, u32 count_at, bool pixel, ConsoleContainerShader* out) {
     u32 count = read_u32(object + count_at);
@@ -560,8 +720,10 @@ static bool read_gfx7_slots(const u8* object, u32 count_at, bool pixel, ConsoleC
     return true;
 }
 
-static bool open_gfx7_container(const u8* bytecode, usize size, const u8* dxil, u32 dxil_size,
-                                ShaderStage stage, ConsoleContainerShader* out, const char** error) {
+// `shex`: the bytecode of a Direct3D 11 container, which has no DXIL part.
+static bool open_gfx7_container(const u8* bytecode, usize size, const u8* dxil, u32 dxil_size, const u8* shex,
+                                u32 shex_size, ShaderStage stage, ConsoleContainerShader* out,
+                                const char** error) {
     // shortcut: geometry shaders, whose rings are in memory, aren't translated; add when a title draws with
     // one.
     u32 hardware_stage = stage == SHADER_VERTEX    ? 4
@@ -572,7 +734,8 @@ static bool open_gfx7_container(const u8* bytecode, usize size, const u8* dxil, 
         *error = "Xbox One containers are read for vertex, pixel and compute shaders only";
         return false;
     }
-    if (!open_gfx7_object(dxil, dxil_size, hardware_stage, out)) {
+    if (!(shex ? open_token_object(shex, shex_size, hardware_stage, out)
+               : open_gfx7_object(dxil, dxil_size, hardware_stage, out))) {
         *error = "no Xbox One program for the stage in the container";
         return false;
     }
@@ -594,21 +757,22 @@ static bool open_gfx7_container(const u8* bytecode, usize size, const u8* dxil, 
         out->vgpr_count = (u16)ALIGN_UP(vgprs, 4u);
     out->float_mode = (u8)read_u32(object + GFX7_FLOAT_MODE);
     u32 isg_size = 0, osg_size = 0, psv_size = 0;
-    const u8* isg = container_part(bytecode, size, PART_ISG1, &isg_size);
-    const u8* osg = container_part(bytecode, size, PART_OSG1, &osg_size);
+    const u8* isg = container_part(bytecode, size, shex ? PART_ISGN : PART_ISG1, &isg_size);
+    const u8* osg = container_part(bytecode, size, shex ? PART_OSGN : PART_OSG1, &osg_size);
     const u8* psv = container_part(bytecode, size, PART_PSV0, &psv_size);
+    u32 element = shex ? SIGNATURE_SHORT_SIZE : SIGNATURE_ELEMENT_SIZE;
     bool ok = true;
     if (stage == SHADER_VERTEX) {
         out->user_sgprs = (u8)((read_u32(object + GFX7_VS_RSRC2) >> 1) & 31);
         out->vs_out_cntl = read_u32(object + GFX7_VS_OUT_CNTL);
-        ok = isg && read_signature(isg, isg_size, out->inputs, &out->input_count) && osg &&
-             read_signature(osg, osg_size, out->outputs, &out->output_count) &&
+        ok = isg && read_signature(isg, isg_size, out->inputs, &out->input_count, element) && osg &&
+             read_signature(osg, osg_size, out->outputs, &out->output_count, element) &&
              read_gfx7_slots(object, GFX7_VS_SLOT_COUNT, false, out);
     } else if (stage == SHADER_PIXEL) {
         out->user_sgprs = (u8)((read_u32(object + GFX7_PS_RSRC2) >> 1) & 31);
         out->ps_input_addr = read_u32(object + GFX7_PS_INPUT_ADDR);
         out->db_shader_control = read_u32(object + GFX7_PS_DB_CONTROL);
-        ok = isg && read_signature(isg, isg_size, out->inputs, &out->input_count) &&
+        ok = isg && read_signature(isg, isg_size, out->inputs, &out->input_count, element) &&
              read_gfx7_slots(object, GFX7_PS_SLOT_COUNT, true, out) &&
              patch_exports(object + GFX7_PS_PATCHES, out->object_size - GFX7_PS_PATCHES,
                            read_u32(object + GFX7_PS_TARGET_MASK), read_u32(object + GFX7_PS_PATCH_DWORDS),
@@ -619,11 +783,16 @@ static bool open_gfx7_container(const u8* bytecode, usize size, const u8* dxil, 
         for (u32 i = 0; i < 3; i++)
             ok &= (out->threads[i] = read_u32(object + GFX7_CS_THREADS + 4 * i)) != 0;
     }
-    if (!ok || !psv || !list_gfx7_images(psv, psv_size, (u32)(code_at + code_size), out)) {
+    u32 code_end = (u32)(code_at + code_size);
+    ok = ok && (shex  ? list_gfx7_uses(shex, shex_size, code_end, out)
+                : psv ? list_gfx7_images(psv, psv_size, code_end, out)
+                      : false);
+    if (!ok) {
         *error = "Xbox One shader container whose stage data doesn't read";
         return false;
     }
-    out->code_size = (u32)code_size + out->gfx7_images * (u32)sizeof(Gfx7Image);
+    out->code_size =
+        (u32)code_size + out->gfx7_images * (u32)sizeof(Gfx7Image) + out->gfx7_uses * (u32)sizeof(Gfx7Use);
     return true;
 }
 
@@ -632,6 +801,15 @@ bool console_container_open(const void* bytecode, usize size, ShaderStage stage,
     memset(out, 0, sizeof(*out));
     u32 dxil_size = 0;
     const u8* dxil = bytecode ? container_part((const u8*)bytecode, size, PART_DXIL, &dxil_size) : nullptr;
+    u32 shex_size = 0;
+    const u8* shex =
+        bytecode && !dxil ? container_part((const u8*)bytecode, size, PART_SHEX, &shex_size) : nullptr;
+    if (shex) {
+        if (open_gfx7_container((const u8*)bytecode, size, nullptr, 0, shex, shex_size, stage, out, error))
+            return true;
+        console_container_close(out);
+        return false;
+    }
     if (!dxil) {
         *error = "not a shader container with a DXIL part";
         return false;
@@ -640,7 +818,7 @@ bool console_container_open(const void* bytecode, usize size, ShaderStage stage,
     const u8* packed = find_object(dxil, dxil_size, &compressed, &decompressed);
     // Xbox Series containers can have the sections too, around their object.
     if (!packed && dxil_size >= 36 && read_u32(dxil + 24) == PART_XDAT) {
-        if (open_gfx7_container((const u8*)bytecode, size, dxil, dxil_size, stage, out, error))
+        if (open_gfx7_container((const u8*)bytecode, size, dxil, dxil_size, nullptr, 0, stage, out, error))
             return true;
         console_container_close(out);
         return false;

@@ -67,6 +67,7 @@ set(SLUDGE_RUNTIME_SOURCES
     common/array.h
 
     core/title.h
+    core/thread_parking.cpp
     core/title.cpp
     core/memory.h
     core/memory.cpp
@@ -100,12 +101,14 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/xbox_modules.cpp
     hle/audio/apu.h
     hle/audio/acphal.cpp
+    hle/audio/shape.cpp
     hle/audio/xma.cpp
     hle/audio/xma_decoder.h
     hle/audio/xma_decoder.cpp
     hle/audio/xma_tables.h
     hle/audio/xapu.cpp
     hle/audio/xaudio2.cpp
+    hle/audio/mmdevice.cpp
     hle/audio/xdsp.cpp
     hle/input/gameinput.h
     hle/input/gameinput.cpp
@@ -114,6 +117,19 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/input/pad_script.h
     hle/input/pad_script.cpp
     hle/kernel/overrides.h
+    hle/kernel/kernelx.cpp
+    hle/winrt/winrt.h
+    hle/winrt/winrt.cpp
+    hle/winrt/core_application.cpp
+    hle/winrt/user.cpp
+    hle/winrt/input.cpp
+    hle/winrt/network.cpp
+    hle/winrt/package.cpp
+    hle/winrt/application_data.cpp
+    hle/winrt/chat.cpp
+    hle/winrt/smart_glass.cpp
+    hle/winrt/connected_storage.cpp
+    hle/winrt/party.cpp
     hle/kernel/module_overrides.cpp
     hle/kernel/memory_overrides.cpp
     hle/kernel/cpu_overrides.cpp
@@ -219,6 +235,8 @@ set(SLUDGE_RUNTIME_SOURCES
     gpu/list_pool.cpp
     gpu/texture_untile.h
     gpu/texture_untile.cpp
+    gpu/x360_texture.h
+    gpu/x360_texture.cpp
     gpu/rt_structures.h
     gpu/rt_structures.cpp
     gpu/depth_plane_pass.cpp
@@ -282,6 +300,21 @@ set(SLUDGE_RUNTIME_SOURCES
     gpu/tile_mode_layout.h
     gpu/tile_mode_layout.cpp
     hle/xg/xg_xs.cpp
+    hle/xg/xg_xs.h
+    hle/d3d11/d3d11_context.cpp
+    hle/d3d11/d3d11_draw.cpp
+    hle/d3d11/d3d11_dxgi.cpp
+    hle/d3d11/d3d11_media.cpp
+    hle/d3d11/d3d11_private.cpp
+    hle/d3d11/d3d11_objects.cpp
+    hle/d3d11/d3d11_objects.h
+    hle/d3d11/d3d11_resource.cpp
+    hle/d3d11/d3d11_state.cpp
+    hle/d3d11/d3d11_tables.cpp
+    hle/d3d11/d3d11_tables.h
+    hle/d3d11/d3d11_translated.cpp
+    hle/d3d11/d3d11_translated.h
+    hle/d3d11/d3d11_x.cpp
     hle/xfrontpaneldisplay/xfrontpaneldisplay.cpp
     hle/xgameruntime/runtime_api.h
     hle/xgameruntime/xgameruntime.h
@@ -311,6 +344,8 @@ set(SLUDGE_RUNTIME_SOURCES
     hle/xgameruntime/package.cpp
     hle/xgameruntime/store.cpp
     hle/xgameruntime/services.cpp
+    hle/xgameruntime/text_entry.h
+    hle/xgameruntime/text_entry.cpp
 
     platform/window.h
     platform/window.cpp
@@ -321,10 +356,15 @@ target_include_directories(sludgemu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 # Native TLS slot donor for hand-mapped title DLLs (see loader/tls_donor.cpp): an ordinary MSVC DLL
 # loaded natively once per title DLL that needs implicit TLS. /Zc:threadSafeInit- keeps the CRT's
 # own thread_local out of its TLS block, leaving the reserve at the block's start.
-add_library(sludgemu_tls_donor SHARED loader/tls_donor.cpp)
-target_include_directories(sludgemu_tls_donor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_compile_options(sludgemu_tls_donor PRIVATE /Zc:threadSafeInit-)
-target_link_options(sludgemu_tls_donor PRIVATE /EXPORT:_tls_index)
+# Every thread has a block of each donor, so only one copy is of the kind that holds large templates.
+foreach(_tls_donor sludgemu_tls_donor sludgemu_tls_donor_large)
+    add_library(${_tls_donor} SHARED loader/tls_donor.cpp)
+    target_include_directories(${_tls_donor} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_options(${_tls_donor} PRIVATE /Zc:threadSafeInit-)
+    target_link_options(${_tls_donor} PRIVATE /EXPORT:_tls_index)
+endforeach()
+target_compile_definitions(sludgemu_tls_donor PRIVATE TLS_DONOR_RESERVE=0x4000)
+target_compile_definitions(sludgemu_tls_donor_large PRIVATE TLS_DONOR_RESERVE=0x14000)
 
 # The Windows loader keys modules by path, so each staged copy of the donor is a separate module
 # with its own static TLS slot. The copies are staged beside sludgemu.exe (and the tests) at build
@@ -337,7 +377,11 @@ foreach(_tls_donor_slot RANGE 0 ${_tls_donor_last})
         $<TARGET_FILE:sludgemu_tls_donor>
         $<TARGET_FILE_DIR:sludgemu_tls_donor>/sludgemu_tls_donor_${_tls_donor_slot}.dll)
 endforeach()
-add_custom_target(stage_tls_donors ALL ${_tls_donor_stage} DEPENDS sludgemu_tls_donor VERBATIM)
+list(APPEND _tls_donor_stage COMMAND ${CMAKE_COMMAND} -E copy_if_different
+    $<TARGET_FILE:sludgemu_tls_donor_large>
+    $<TARGET_FILE_DIR:sludgemu_tls_donor>/sludgemu_tls_donor_${SLUDGE_TLS_DONOR_SLOTS}.dll)
+add_custom_target(stage_tls_donors ALL ${_tls_donor_stage}
+    DEPENDS sludgemu_tls_donor sludgemu_tls_donor_large VERBATIM)
 
 # Absolute paths, for subdirectories that build their own targets from these sources (the integration
 # tests in tests/CMakeLists.txt compile the runtime itself).
@@ -362,10 +406,18 @@ function(sludge_shader target hlsl entry profile name)
 endfunction()
 sludge_shader(sludgemu gpu/shaders/present.hlsl vs_main vs_6_0 present_vs)
 sludge_shader(sludgemu gpu/shaders/present.hlsl ps_main ps_6_0 present_ps)
+sludge_shader(sludgemu gpu/shaders/mip.hlsl vs_main vs_6_0 mip_vs)
+sludge_shader(sludgemu gpu/shaders/mip.hlsl ps_main ps_6_0 mip_ps)
+sludge_shader(sludgemu gpu/shaders/float_10.hlsl ps_main ps_6_0 float_10_pack_ps PACK)
+sludge_shader(sludgemu gpu/shaders/float_10.hlsl ps_main ps_6_0 float_10_pack_samples_ps PACK SAMPLES)
+sludge_shader(sludgemu gpu/shaders/float_10.hlsl ps_main ps_6_0 float_10_unpack_ps)
+sludge_shader(sludgemu gpu/shaders/float_10.hlsl ps_main ps_6_0 float_10_unpack_samples_ps SAMPLES)
 sludge_shader(sludgemu gpu/shaders/untile.hlsl cs_main cs_6_0 untile_cs)
 sludge_shader(sludgemu gpu/shaders/untile.hlsl cs_main cs_6_0 untile_mixed_cs UNTILE_MIXED)
 sludge_shader(sludgemu gpu/shaders/untile.hlsl cs_retile cs_6_0 retile_uint_cs RETILE_UINT)
 sludge_shader(sludgemu gpu/shaders/untile.hlsl cs_retile cs_6_0 retile_float_cs RETILE_FLOAT)
+sludge_shader(sludgemu gpu/shaders/untile_x360.hlsl cs_main cs_6_0 untile_x360_cs)
+sludge_shader(sludgemu gpu/shaders/sample_count.hlsl cs_main cs_6_0 sample_count_cs)
 sludge_shader(sludgemu gpu/shaders/indirect_check.hlsl cs_main cs_6_0 indirect_check_cs)
 # As SHADER_EAGER_* in shader/translate.h (gpu/eager_units.cpp checks them).
 set(EAGER_DEFINES EAGER_GRANULES=4096 EAGER_BLOCKS=8192 EAGER_BLOCK_BYTES=131072 EAGER_SUMMARY=1056768

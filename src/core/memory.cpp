@@ -13,6 +13,7 @@
 #include "common/profile.h"
 #include "common/thread_slot.h"
 #include "core/memory_internal.h"
+#include "core/thread_parking.h"
 
 MemoryState g_mem;
 
@@ -2638,6 +2639,14 @@ void mem_set_range_protect(const void* addr, u32 protect) {
     ReleaseSRWLockExclusive(&g_mem.range_lock);
 }
 
+void mem_set_range_owns_pages(const void* addr) {
+    AcquireSRWLockExclusive(&g_mem.range_lock);
+    RangeSlot* s = find_range_locked(addr);
+    if (s && (s->info.flags & MEM_RANGE_PLACEHOLDER))
+        s->info.flags |= MEM_RANGE_OWNS_PAGES;
+    ReleaseSRWLockExclusive(&g_mem.range_lock);
+}
+
 // Marks host pages in [lo_va, hi_va) committed in `s->committed`. Range lock held exclusively.
 static void range_mark_committed(RangeSlot* s, u64 lo_va, u64 hi_va) {
     if (s->all_committed || (s->info.flags & MEM_RANGE_PLACEHOLDER))
@@ -2753,6 +2762,7 @@ static void add_range(u8* base, u64 size, u32 flags, u32 protect, u64 xflags, Me
     s.gpu_read_only = nullptr;
     s.committed = nullptr;
     s.all_committed = all_committed;
+    s.shift = 0;
     s.custom_protect = false;
     if (!all_committed && initial_committed_bytes)
         range_mark_committed(&s, (u64)base, (u64)base + initial_committed_bytes);
@@ -3347,7 +3357,11 @@ static LONG access_fault(EXCEPTION_POINTERS* ep) {
 // The faulting thread's last error is the title's: whatever handling the fault takes, it stays.
 static LONG CALLBACK on_access_fault(EXCEPTION_POINTERS* ep) {
     DWORD error = GetLastError();
-    LONG result = access_fault(ep);
+    LONG result;
+    {
+        ParkingDelay delay;
+        result = access_fault(ep);
+    }
     SetLastError(error);
     return result;
 }
@@ -3486,6 +3500,43 @@ bool mem_map_physical_scatter(void* const* vas, u64 count, const u64* pfns) {
     if (changes != local)
         free(changes);
     return ok;
+}
+
+bool mem_map_shifted(void* va, const void* source, u64 size) {
+    mem_prepare(source, size);
+    u8* base = (u8*)g_mem.virtual_alloc2(GetCurrentProcess(), va, size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                                         PAGE_NOACCESS, nullptr, 0);
+    if (base != va)
+        return false;
+    s64 shift = (const u8*)source - base;
+    AcquireSRWLockExclusive(&g_mem.range_lock);
+    const RangeSlot* s = find_range_locked(source);
+    u64 start = (u64)((const u8*)source - s->info.base);
+    for (u64 done = 0; done < size;) {
+        u32 r = region_find(s, (u32)((start + done) >> MEM_PAGE_SHIFT));
+        u64 left = ((u64)region_end(s, r) << MEM_PAGE_SHIFT) - (start + done);
+        u64 run = left < size - done ? left : size - done;
+        u32 real = s->regions[r].pfn;
+        u64 offset = ((u64)(real % MEM_CHUNK_PAGES) << MEM_PAGE_SHIFT) + start + done -
+                     ((u64)s->regions[r].first_page << MEM_PAGE_SHIFT);
+        if (run < size - done)
+            win_split(base + done, run);
+        if (!g_mem.map_view3(g_mem.chunks[real / MEM_CHUNK_PAGES], GetCurrentProcess(), base + done, offset,
+                             run, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0))
+            FATAL("mapping a shifted view at %p failed (%lu)", base + done, GetLastError());
+        done += run;
+    }
+    AcquireSRWLockShared(&g_mem.phys_lock);
+    for (u64 at = ALIGN_UP(start, MEM_PAGE_SIZE); at + MEM_PAGE_SIZE <= start + size; at += MEM_PAGE_SIZE)
+        note_mapped(frame_at_locked(s, (u32)(at >> MEM_PAGE_SHIFT)), (u64)s->info.base + at - shift);
+    ReleaseSRWLockShared(&g_mem.phys_lock);
+    ReleaseSRWLockExclusive(&g_mem.range_lock);
+    add_range(base, size, MEM_RANGE_CPU_ACCESS | MEM_RANGE_SHIFTED, PAGE_READWRITE, 0, nullptr, nullptr,
+              nullptr, nullptr, true);
+    AcquireSRWLockExclusive(&g_mem.range_lock);
+    find_range_locked(base)->shift = shift;
+    ReleaseSRWLockExclusive(&g_mem.range_lock);
+    return true;
 }
 
 void* mem_alloc_physical_backed(u64 size, const MemAddressLimits& limits, u32 range_flags, u32 protect,

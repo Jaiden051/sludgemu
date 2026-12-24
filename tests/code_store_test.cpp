@@ -23,6 +23,7 @@ static void make_info(ShaderInfo* info, u32 seed) {
     info->threads[2] = 1;
     info->lds_bytes = 4096;
     info->ps_input_param[31] = 9;
+    info->gfx7_uses = 1; // the last field: the whole structure is stored
 }
 
 static void make_code(u8* code, u32 size, u32 seed) {

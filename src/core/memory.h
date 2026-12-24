@@ -41,6 +41,7 @@ enum MemRangeFlags : u32 {
     MEM_RANGE_GPU_LOCAL = 1u << 6,
     // Some pages of the range are GPU read-only (see mem_set_gpu_protection); never cleared once set.
     MEM_RANGE_GPU_READ_ONLY = 1u << 7,
+    MEM_RANGE_SHIFTED = 1u << 8, // shows frames of a placeholder range (see mem_map_shifted)
 };
 
 // Lazily-committed ranges commit one granule at a time when touched (the GPU window granule over them
@@ -379,6 +380,12 @@ void* mem_alloc_virtual(void* base, u64 size, u32 alloc_type, u32 protect, const
 bool mem_map_physical(void* va, u64 count, const u64* pfns);
 bool mem_map_physical_scatter(void* const* vas, u64 count, const u64* pfns);
 
+// Reserves [va, va + size) and shows the memory mapped at `source` (in a placeholder range) there too, at any
+// distance that is a multiple of 4 KiB. The frames are backed at once and must stay mapped at `source`.
+// Writes to a frame that shows only in part (the first, when `source` isn't on a page frame) aren't tracked
+// here. Never released.
+bool mem_map_shifted(void* va, const void* source, u64 size);
+
 // Backs anything committed or mapped by the title but not backed yet under [addr, addr + size) (see
 // mem_alloc_virtual and mem_map_physical).
 void mem_prepare(const void* addr, u64 size);
@@ -651,6 +658,10 @@ void mem_set_gpu_protection_listener(MemProtectionListener listener);
 // Changes the host protection used for future mappings in the range containing `addr`. A range given
 // CPU access this way is CPU-accessible from then on (MEM_RANGE_CPU_ACCESS).
 void mem_set_range_protect(const void* addr, u32 protect);
+
+// The placeholder range containing `addr` owns the pages mapped in it from now on (MEM_RANGE_OWNS_PAGES).
+// Nothing may be mapped there yet.
+void mem_set_range_owns_pages(const void* addr);
 bool mem_is_tracked(const void* addr);
 
 // Graphics address window reported to the title (D3D12 virtual memory configuration).

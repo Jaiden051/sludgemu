@@ -22,7 +22,7 @@
     ((pipes_log2) | ((frags_log2) << 6) | ((packers_log2) << 8))
 
 static ADDR_HANDLE g_addrlib = nullptr;
-static bool g_tile_modes; // an Xbox One X: layouts come from gpu/tile_mode_layout
+static bool g_tile_modes; // an Xbox One: layouts come from gpu/tile_mode_layout
 static volatile long g_layout_gen = 0;
 
 static void reset_swizzle_patterns();
@@ -40,9 +40,9 @@ static ADDR_E_RETURNCODE ADDR_API addrlib_free(const ADDR_FREESYSMEM_INPUT* in) 
     return ADDR_OK;
 }
 
-bool console_layout_init(ConsoleModel model) {
+bool console_layout_init(ConsoleModel model, bool first_system_layer) {
     g_tile_modes = model == CONSOLE_ONE_X;
-    if (g_tile_modes && !tile_mode_layout_init()) {
+    if (g_tile_modes && !tile_mode_layout_init(!first_system_layer)) {
         LOG_E("gpu", "cannot set up tile mode layout computation");
         return false;
     }

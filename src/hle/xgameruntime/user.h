@@ -29,6 +29,9 @@ HRESULT xuser_sign_in(const wchar_t* exe_dir, const char* title_id, u64 selected
 struct LocalPlay {
     u32 players = 1;
     u16 port = 0; // zero delegates to the host preference
+    // --kbm: the title gets the keyboard and mouse as such. Otherwise it sees neither, and the keyboard plays
+    // the gamepad.
+    bool kbm = false;
 };
 extern LocalPlay g_local_play;
 bool local_play_configure();

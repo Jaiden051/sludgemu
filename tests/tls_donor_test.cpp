@@ -33,8 +33,8 @@ static void test_staged_donors() {
     TlsDonorPool pool;
     pool.init(g_exe_dir);
     u32 slot_a = 0, slot_b = 0, capacity_a = 0, capacity_b = 0;
-    CHECK(pool.acquire(&slot_a, &capacity_a));
-    CHECK(pool.acquire(&slot_b, &capacity_b));
+    CHECK(pool.acquire(0, 0, &slot_a, &capacity_a));
+    CHECK(pool.acquire(0, 0, &slot_b, &capacity_b));
     if (!capacity_a || !capacity_b)
         return; // nothing loaded: the CHECKs above already failed
     CHECK(capacity_a == capacity_b);
@@ -62,6 +62,12 @@ static void test_staged_donors() {
 
     // A template larger than the reserve is refused instead of overrunning the block.
     CHECK(!TlsDonorPool::copy_template(slot_a, capacity_a, tmpl, sizeof(tmpl), capacity_a));
+
+    // It gets the larger donor instead, once.
+    u32 slot_large = 0, capacity_large = 0;
+    CHECK(pool.acquire(sizeof(tmpl), capacity_a, &slot_large, &capacity_large));
+    CHECK(TlsDonorPool::copy_template(slot_large, capacity_large, tmpl, sizeof(tmpl), capacity_a));
+    CHECK(!pool.acquire(sizeof(tmpl), capacity_a, &slot_large, &capacity_large));
 }
 
 struct ThreadCheck {
@@ -96,7 +102,7 @@ static DWORD WINAPI thread_check(void* param) {
 
 static void test_new_thread_blocks(TlsDonorPool& pool) {
     u32 slot = 0, capacity = 0;
-    CHECK(pool.acquire(&slot, &capacity));
+    CHECK(pool.acquire(0, 0, &slot, &capacity));
     if (!capacity)
         return; // no donor: already reported
 
@@ -149,12 +155,13 @@ void test_tls_donor() {
     test_new_thread_blocks(pool);
     u32 slots[16];
     u32 capacity = 0, count = 0;
-    while (count < ARRAY_COUNT(slots) && pool.acquire(&slots[count], &capacity))
+    while (count < ARRAY_COUNT(slots) && pool.acquire(0, 0, &slots[count], &capacity))
         count++;
     CHECK(count > 0 && count < ARRAY_COUNT(slots));
     CHECK(capacity > 0);
     for (u32 i = 0; i < count; i++)
         for (u32 j = i + 1; j < count; j++)
             CHECK(slots[i] != slots[j]);
-    printf("tls donors: %u staged slots (0x%x bytes each), distinct and filled per thread\n", count, capacity);
+    printf("tls donors: %u staged slots (up to 0x%x bytes), distinct and filled per thread\n", count,
+           capacity);
 }

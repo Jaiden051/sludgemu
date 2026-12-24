@@ -856,11 +856,13 @@ static void queue_destroy(void* object) {
 // filled yet. Left pending, the next submission on a queue holding nothing takes them first. Queue lock
 // held.
 static void upload_textures(ConsoleCommandQueue* self) {
-    if (self->type == D3D12_COMMAND_LIST_TYPE_COPY || !texture_sync_pending())
+    if (!texture_sync_pending())
         return;
     // Not held back with the queue's work: the tile queue waits for none of it.
     if (run_uploads_on_tile_queue(false, nullptr, nullptr, true))
         return;
+    if (self->type == D3D12_COMMAND_LIST_TYPE_COPY)
+        return; // its lists can't detile
     if (self->backlog.count) {
         if (backlog_back(&self->backlog)->kind == BACKLOG_UPLOAD)
             return; // that one takes whatever is pending when it runs
@@ -1166,29 +1168,30 @@ static GroupPreparation prepare_group(const QueueCall* calls, u32 count) {
     for (u32 i = 0; i < count; i++)
         reads_descriptors |=
             calls[i].kind == QUEUE_CALL_EXECUTE && calls[i].queue->type != D3D12_COMMAND_LIST_TYPE_COPY;
-    if (!reads_descriptors)
-        return group;
-    t0 = prof_enabled() ? prof_now_qpc() : 0;
-    console_descriptor_sync_written();
-    if (t0)
-        prof_record(PROF_DESC_SYNC_WRITTEN, prof_qpc_to_us(prof_now_qpc() - t0), 0, "d3d12",
-                    "DescSyncWritten");
-    if (gpu_tile_queue()) {
-        // Before the uploads: showing a table may wake textures, which go up with the others.
-        for (u32 i = 0; i < count; i++) {
-            for (u32 k = 0; calls[i].kind == QUEUE_CALL_EXECUTE && k < calls[i].count; k++) {
-                const ListRecording* list = calls[i].lists[k];
-                if (!list || !list->table_count)
-                    continue;
-                t0 = prof_enabled() ? prof_now_qpc() : 0;
-                console_descriptor_mirror_tables(list->tables, list->table_count);
-                if (t0)
-                    prof_record(PROF_DESC_MIRROR, prof_qpc_to_us(prof_now_qpc() - t0), list->table_count,
-                                "d3d12", "DescMirror");
+    if (reads_descriptors) {
+        t0 = prof_enabled() ? prof_now_qpc() : 0;
+        console_descriptor_sync_written();
+        if (t0)
+            prof_record(PROF_DESC_SYNC_WRITTEN, prof_qpc_to_us(prof_now_qpc() - t0), 0, "d3d12",
+                        "DescSyncWritten");
+        if (gpu_tile_queue()) {
+            // Before the uploads: showing a table may wake textures, which go up with the others.
+            for (u32 i = 0; i < count; i++) {
+                for (u32 k = 0; calls[i].kind == QUEUE_CALL_EXECUTE && k < calls[i].count; k++) {
+                    const ListRecording* list = calls[i].lists[k];
+                    if (!list || !list->table_count)
+                        continue;
+                    t0 = prof_enabled() ? prof_now_qpc() : 0;
+                    console_descriptor_mirror_tables(list->tables, list->table_count);
+                    if (t0)
+                        prof_record(PROF_DESC_MIRROR, prof_qpc_to_us(prof_now_qpc() - t0), list->table_count,
+                                    "d3d12", "DescMirror");
+                }
             }
+            group.tables_mirrored = true;
         }
-        group.tables_mirrored = true;
     }
+    // Copy queues too: a load left waiting would run after their copies into its texture, and undo them.
     group.upload_gen = texture_sync_release_gen();
     if (run_uploads_on_tile_queue(false, nullptr, &group.uploads_drained)) {
         group.uploads_done = true;
@@ -1210,8 +1213,8 @@ static GroupPreparation prepare_group(const QueueCall* calls, u32 count) {
     return group;
 }
 
-static void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT count,
-                                               ConsoleCommandList* const* lists) {
+void WINAPI queue_execute_command_lists(ConsoleCommandQueue* self, UINT count,
+                                        ConsoleCommandList* const* lists) {
     cpu_steer_render_thread();
     QueueCall call = {};
     call.kind = QUEUE_CALL_EXECUTE;
@@ -1320,7 +1323,7 @@ static void hold_fence_call(ConsoleCommandQueue* self, QueueCallKind kind, Conso
     submit_group_hold(call);
 }
 
-static HRESULT WINAPI queue_signal(ConsoleCommandQueue* self, ConsoleFence* fence, UINT64 value) {
+HRESULT WINAPI queue_signal(ConsoleCommandQueue* self, ConsoleFence* fence, UINT64 value) {
     if (!fence)
         return E_INVALIDARG;
     hold_fence_call(self, QUEUE_CALL_SIGNAL, fence, value);
@@ -1333,7 +1336,7 @@ static HRESULT WINAPI queue_signal_x(ConsoleCommandQueue* self, ConsoleFence* fe
     return queue_signal(self, fence, value);
 }
 
-static HRESULT WINAPI queue_wait(ConsoleCommandQueue* self, ConsoleFence* fence, UINT64 value) {
+HRESULT WINAPI queue_wait(ConsoleCommandQueue* self, ConsoleFence* fence, UINT64 value) {
     if (!fence)
         return E_INVALIDARG;
     u64 comp = fence->desktop->GetCompletedValue();
@@ -1398,22 +1401,6 @@ static void WINAPI queue_end_event(ConsoleCommandQueue* self) {
 
 // --- presentation ------------------------------------------------------------------------------------
 
-// One plane of a console present: the views' resources (one per view; stereo has two), the part of
-// each to show and where it goes on the display (normalized).
-struct ConsolePresentPlane {
-    FrameToken token;
-    u32 resource_count;
-    ConsoleResource** resources;
-    const D3D12_RECT* source_rects; // optional
-    const f32 (*dest_rects)[4];     // optional: left, top, right, bottom
-    DXGI_COLOR_SPACE_TYPE color_space;
-    u32 scale_filter;
-    u32 extended_count;
-    const void* extended;
-    u32 flags;
-};
-static_assert(sizeof(ConsolePresentPlane) == 72, "console present plane layout");
-
 // Present intervals are binned to floored whole milliseconds: bins 0..999 hold floor(exact ms), and
 // one overflow bin holds intervals of at least 1000 ms. Every printed value is a floor; the overflow
 // bin, and any percentile landing in it, is reported as a lower bound.
@@ -1474,8 +1461,8 @@ static void count_frame() {
     }
 }
 
-static HRESULT WINAPI queue_present_x(ConsoleCommandQueue* self, UINT plane_count,
-                                      const ConsolePresentPlane* planes, const void* parameters) {
+HRESULT WINAPI queue_present_x(ConsoleCommandQueue* self, UINT plane_count, const ConsolePresentPlane* planes,
+                               const void* parameters) {
     cpu_steer_render_thread();
     submit_group_finish(); // the frame's work goes first
     (void)parameters; // immediate flips, tearing and VRR preferences

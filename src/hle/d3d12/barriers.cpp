@@ -112,6 +112,8 @@ D3D12_BARRIER_LAYOUT console_texture_layout(const ConsoleResource* r, D3D12_BARR
 static inline D3D12_BARRIER_ACCESS texture_access(const ConsoleResource* r, u32 access) {
     if (r->loses_uav)
         access &= ~(u32)D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+    if (r->sync_tracks) // stays in the common layout: resolves into it change that themselves
+        access &= ~(u32)(D3D12_BARRIER_ACCESS_RESOLVE_DEST | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE);
     return (D3D12_BARRIER_ACCESS)access;
 }
 

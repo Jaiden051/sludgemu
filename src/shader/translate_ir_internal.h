@@ -296,6 +296,8 @@ struct IrTranslator {
     IrVar geometry_emitted;
     IrVar out_target[8][4];
     IrVar out_depth;
+    // Pixel shaders: the title address (low, high) and stride of what ti_direct_read reads.
+    IrVar direct[3];
 
     // --- value helpers -------------------------------------------------------------------------------
     // Short names for the IR builder calls the emitters make all the time. Integer ops take i32 (or i64)
@@ -560,6 +562,8 @@ void ti_raw_store(IrTranslator& x, IrVal handle, IrVal offset, const IrVal value
 
 bool ti_emit_alu(IrTranslator& x, const RdnaInst& in);    // translate_ir_alu.cpp
 bool ti_emit_memory(IrTranslator& x, const RdnaInst& in); // translate_ir_memory.cpp
+// The dword at m0 of the parameter memory a pixel shader filled (see emit_direct_load).
+IrVal ti_direct_read(IrTranslator& x);
 // Reads through a heap descriptor whose view the shadow's kind decides (VIEW_BY_SHADOW) branch on the
 // kind. Where program instruction `first` is one, this emits it and the reads through the same descriptor
 // right after it (up to `block_end`) under one such branch, each arm reading through its view, and sets

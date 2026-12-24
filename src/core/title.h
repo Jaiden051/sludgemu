@@ -23,8 +23,10 @@ struct TitleInfo {
     u16 version_minor;
     u16 version_build;
     u16 version_revision;
-    u64 pls_quota;                  // persistent local storage size in bytes (0 if none declared)
-    bool xbox_one;                 // built for the Xbox One family (default Xbox Series)
+    u64 pls_quota; // persistent local storage size in bytes (0 if none declared)
+    bool xbox_one; // built for the Xbox One family (default Xbox Series)
+    bool kernelx;  // ... for its first system layer (kernelx.dll, Direct3D 11)
+    bool fission;  // runs an earlier console's title: gets a 32-bit address space for it
     bool advanced_memory_one_x;
     bool advanced_memory_series_x; // title memory mode "Advanced" (default Standard)
     bool advanced_memory_series_s;

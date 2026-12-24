@@ -13,13 +13,68 @@
 #define ADDR_FAMILY_VI          0x82
 #define ADDR_REVISION_POLARIS10 0x50
 
-// The GPU's address configuration, matched against the console's layouts: 8 pipes in 32x32 pixel
-// quadrants, 256-byte pipe interleave, 2 KiB rows, up to 16 banks.
-#define PIPE_CONFIG    ADDR_PIPECFG_P8_32x32_16x16
-#define PIPES          8u
+// The GPUs' address configurations, matched against the console's layouts: 256-byte pipe interleave, 2 KiB
+// rows, up to 16 banks.
 #define BANKS          16u
-#define SPLIT_SAMPLES  2u              // samples of a multisampled colour tile kept together
-#define GB_ADDR_CONFIG (3u | 1u << 28) // log2 pipes in bits 0-2, row size in bits 28-29
+#define SPLIT_SAMPLES  2u         // samples of a multisampled colour tile kept together
+#define GB_ADDR_CONFIG (1u << 28) // log2 pipes in bits 0-2, row size in bits 28-29
+
+// GB_MACROTILE_MODE register values: log2 bank height and macro tile aspect, log2 banks, log2 bank width.
+static constexpr u32 macro_tile_register(u32 bank_height, u32 aspect, u32 banks, u32 bank_width = 0) {
+    return bank_width | bank_height << 2 | aspect << 4 | (banks - 1) << 6;
+}
+
+struct TileModeGpu {
+    AddrPipeCfg pipe_config;
+    u32 pipes;
+    u32 macro_tile_modes[16]; // by the bytes of a tile, from 64 on; the second half is for reserved resources
+};
+
+static const TileModeGpu k_xbox_one_x = {
+    ADDR_PIPECFG_P8_32x32_16x16,
+    8,
+    {
+        macro_tile_register(2, 2, 4),
+        macro_tile_register(2, 1, 4),
+        macro_tile_register(1, 1, 4),
+        macro_tile_register(1, 1, 4),
+        macro_tile_register(0, 1, 4),
+        macro_tile_register(0, 1, 3),
+        macro_tile_register(0, 1, 3),
+        macro_tile_register(0, 1, 3),
+        macro_tile_register(3, 2, 4),
+        macro_tile_register(2, 2, 4),
+        macro_tile_register(1, 1, 4),
+        macro_tile_register(0, 1, 4),
+        macro_tile_register(0, 0, 3),
+        macro_tile_register(0, 0, 2),
+        macro_tile_register(0, 0, 2),
+        macro_tile_register(0, 0, 2),
+    },
+};
+static const TileModeGpu k_xbox_one = {
+    ADDR_PIPECFG_P4_16x16,
+    4,
+    {
+        macro_tile_register(2, 2, 3),
+        macro_tile_register(1, 1, 3),
+        macro_tile_register(0, 1, 3),
+        macro_tile_register(0, 1, 3),
+        macro_tile_register(0, 1, 3),
+        macro_tile_register(0, 1, 3),
+        macro_tile_register(0, 1, 3),
+        macro_tile_register(0, 1, 3),
+        macro_tile_register(3, 2, 4, 1),
+        macro_tile_register(2, 2, 4, 1),
+        macro_tile_register(2, 2, 4),
+        macro_tile_register(1, 2, 4),
+        macro_tile_register(0, 1, 4),
+        macro_tile_register(0, 1, 3),
+        macro_tile_register(0, 1, 3),
+        macro_tile_register(0, 1, 3),
+    },
+};
+static const TileModeGpu* g_gpu;
 
 // GB_TILE_MODE register values: how a tile mode arranges tiles (array mode), the order of texels in a
 // tile (micro mode), and the bytes (depth, 64 << split) or samples (colour, 1 << split) of a tile kept
@@ -32,28 +87,19 @@
 #define MICRO_THIN     1u
 #define MICRO_DEPTH    2u
 
-static constexpr u32 tile_mode_register(u32 array, u32 micro, u32 split) {
+static u32 tile_mode_register(u32 array, u32 micro, u32 split) {
     u32 split_shift = micro == MICRO_DEPTH ? 11 : 25;
-    return array << 2 | (u32)(PIPE_CONFIG - 1) << 6 | micro << 22 | split << split_shift;
+    return array << 2 | (u32)(g_gpu->pipe_config - 1) << 6 | micro << 22 | split << split_shift;
 }
-
-// GB_MACROTILE_MODE register values: log2 bank height and macro tile aspect, log2 banks. The bank
-// width is always 1.
-static constexpr u32 macro_tile_register(u32 bank_height, u32 aspect, u32 banks) {
-    return bank_height << 2 | aspect << 4 | (banks - 1) << 6;
-}
-
-// By the bytes of a tile, from 64 on; the second half is for reserved resources.
-static const u32 k_macro_tile_modes[16] = {
-    macro_tile_register(2, 2, 4), macro_tile_register(2, 1, 4), macro_tile_register(1, 1, 4),
-    macro_tile_register(1, 1, 4), macro_tile_register(0, 1, 4), macro_tile_register(0, 1, 3),
-    macro_tile_register(0, 1, 3), macro_tile_register(0, 1, 3), macro_tile_register(3, 2, 4),
-    macro_tile_register(2, 2, 4), macro_tile_register(1, 1, 4), macro_tile_register(0, 1, 4),
-    macro_tile_register(0, 0, 3), macro_tile_register(0, 0, 2), macro_tile_register(0, 0, 2),
-    macro_tile_register(0, 0, 2),
-};
 
 static ADDR_HANDLE g_tile_addrlib = nullptr;
+
+static u32 log2_ceil(u32 v) {
+    u32 n = 0;
+    while ((1u << n) < v)
+        n++;
+    return n;
+}
 
 static VOID* ADDR_API addrlib_alloc(const ADDR_ALLOCSYSMEM_INPUT* in) {
     return malloc(in->sizeInBytes);
@@ -80,9 +126,13 @@ bool tile_mode_reserved(u32 mode) {
            mode == TILE_MODE_RESERVED_THIN_2D;
 }
 
-bool tile_mode_layout_init() {
-    if (g_tile_addrlib)
+bool tile_mode_layout_init(bool one_x) {
+    const TileModeGpu* gpu = one_x ? &k_xbox_one_x : &k_xbox_one;
+    if (g_gpu == gpu)
         return true;
+    if (g_tile_addrlib)
+        AddrDestroy(g_tile_addrlib);
+    g_gpu = gpu;
     u32 modes[TILE_MODE_COUNT];
     for (u32& m : modes)
         m = tile_mode_register(ARRAY_LINEAR, MICRO_DISPLAY, 0);
@@ -106,12 +156,12 @@ bool tile_mode_layout_init() {
     in.callbacks.allocSysMem = addrlib_alloc;
     in.callbacks.freeSysMem = addrlib_free;
     in.createFlags.useTileIndex = 1;
-    in.regValue.gbAddrConfig = GB_ADDR_CONFIG;
+    in.regValue.gbAddrConfig = GB_ADDR_CONFIG | log2_ceil(gpu->pipes);
     in.regValue.noOfBanks = 2; // 16
     in.regValue.pTileConfig = modes;
     in.regValue.noOfEntries = TILE_MODE_COUNT;
-    in.regValue.pMacroTileConfig = k_macro_tile_modes;
-    in.regValue.noOfMacroEntries = ARRAY_COUNT(k_macro_tile_modes);
+    in.regValue.pMacroTileConfig = gpu->macro_tile_modes;
+    in.regValue.noOfMacroEntries = ARRAY_COUNT(gpu->macro_tile_modes);
     if (AddrCreate(&in, &out) != ADDR_OK)
         return false;
     g_tile_addrlib = out.hLib;
@@ -138,13 +188,6 @@ u32 tile_mode_suggest(const ConsoleTextureDesc& d) {
 
 static u32 at_least_1(u32 v) {
     return v ? v : 1;
-}
-
-static u32 log2_ceil(u32 v) {
-    u32 n = 0;
-    while ((1u << n) < v)
-        n++;
-    return n;
 }
 
 static u32 next_pow2(u32 v) {
@@ -202,11 +245,11 @@ static bool macro_tiled(u32 mode) {
 // Array and depth slices of macro tiled surfaces start in different banks: the address bits a slice's
 // bank rotation can change, and how much it adds from one slice to the next.
 static u32 bank_rotation_mask(const ADDR_TILEINFO& t) {
-    return (t.banks - 1) * PIPES * 256;
+    return (t.banks - 1) * g_gpu->pipes * 256;
 }
 
 static u32 bank_rotation_step(const ADDR_TILEINFO& t) {
-    return (t.banks / 2 - 1) * PIPES * 256;
+    return (t.banks / 2 - 1) * g_gpu->pipes * 256;
 }
 
 // The bank of a tile in bank-sized units: x's bits against y's in reverse, y's top one counting twice.
@@ -315,7 +358,7 @@ static bool fmask_plane(const ConsoleTextureDesc& d, const ConsoleMipLayout& ima
 // lines.
 static void cmask_plane(const ConsoleTextureDesc& d, const ConsoleMipLayout& image, ConsolePlaneLayout* p) {
     u64 slice_size = align_up(image.padded_width, 1024) * align_up(image.padded_height, 512) / 128;
-    metadata_plane(CONSOLE_PLANE_COLOR_MASK, slice_size * d.depth_or_array_size, PIPES * 256, p);
+    metadata_plane(CONSOLE_PLANE_COLOR_MASK, slice_size * d.depth_or_array_size, g_gpu->pipes * 256, p);
 }
 
 // DCC: delta colour compression keys, a byte for every 256 of the image's samples that share a tile split,
@@ -325,7 +368,7 @@ static void dcc_plane(const ConsoleTextureDesc& d, const ConsolePlaneLayout& ima
     const ConsoleMipLayout& color = image.mips[0];
     u64 sample_size = color.slice_2d_size / color.sample_count;
     u32 samples = color.sample_count < SPLIT_SAMPLES ? color.sample_count : SPLIT_SAMPLES;
-    u32 banks_size = tile.banks * PIPES * 256;
+    u32 banks_size = tile.banks * g_gpu->pipes * 256;
     u64 slice_size = align_up(sample_size * samples / 256, banks_size * tile.bankHeight / 4);
     metadata_plane(CONSOLE_PLANE_DCC, slice_size * d.depth_or_array_size,
                    banks_size > image.base_alignment ? banks_size : image.base_alignment, p);
@@ -341,7 +384,7 @@ static void dcc_plane(const ConsoleTextureDesc& d, const ConsolePlaneLayout& ima
 // packed closer than others. For shaders to read it, it fills all the memory's banks.
 static void htile_plane(const ConsoleTextureDesc& d, const ConsoleMipLayout& depth, ConsolePlaneLayout* p) {
     bool shader_readable = (d.flags & CONSOLE_RESOURCE_FLAG_FORCE_TEXTURE_COMPATIBILITY) != 0;
-    u64 alignment = shader_readable ? BANKS * PIPES * 256 : PIPES * 256;
+    u64 alignment = shader_readable ? BANKS * g_gpu->pipes * 256 : g_gpu->pipes * 256;
     u64 slices = d.depth_or_array_size;
     bool packed = slices == 1 && d.width * d.height <= 2048 * 1024;
     u64 height_step = packed ? 64 : 512;
@@ -349,7 +392,7 @@ static void htile_plane(const ConsoleTextureDesc& d, const ConsoleMipLayout& dep
     u64 height = align_up(depth.padded_height, height_step);
     while (shader_readable && pitch * height * slices / 16 % alignment)
         height += height_step;
-    metadata_plane(CONSOLE_PLANE_HTILE, align_up(pitch * height * slices / 16, 2048 * PIPES), alignment, p);
+    metadata_plane(CONSOLE_PLANE_HTILE, align_up(pitch * height * slices / 16, KiB(16)), alignment, p);
 }
 
 static void place_plane(ConsoleTextureLayout* out, const ConsolePlaneLayout& plane) {
@@ -458,12 +501,12 @@ u64 tile_mode_texel_offset(const ConsoleTextureDesc& d, const ConsoleTextureLayo
         if (!mip_surface(d, format_info(d.format), m.swizzle_mode, p.bytes_per_element, 1, 0, 0, &surface,
                          &tile))
             return ~0ull;
-        u32 tile_width = 8 * tile.bankWidth * PIPES, tile_height = 8 * tile.bankHeight;
+        u32 tile_width = 8 * tile.bankWidth * g_gpu->pipes, tile_height = 8 * tile.bankHeight;
         u32 macro_width = tile_width * tile.macroAspectRatio;
         u32 macro_height = tile_height * tile.banks / tile.macroAspectRatio;
         u32 bank = tile_bank(tile, x / tile_width, y / tile_height) ^
                    tile_bank(tile, x % macro_width / tile_width, y % macro_height / tile_height);
-        out.addr ^= bank * PIPES * 256 ^ (z_or_slice * bank_rotation_step(tile) & bank_rotation_mask(tile));
+        out.addr ^= bank * g_gpu->pipes * 256 ^ (z_or_slice * bank_rotation_step(tile) & bank_rotation_mask(tile));
     }
     if (bit_position)
         *bit_position = out.bitPosition;
@@ -492,7 +535,7 @@ bool tile_mode_addressing(const ConsoleTextureDesc& d, const ConsoleTextureLayou
             return false;
         if (tile.tileSplitBytes < 64 * bpe)
             return false; // tiles split over several macro tiles
-        block_width *= tile.bankWidth * PIPES * tile.macroAspectRatio;
+        block_width *= tile.bankWidth * g_gpu->pipes * tile.macroAspectRatio;
         block_height *= tile.bankHeight * tile.banks / tile.macroAspectRatio;
         if (m.swizzle_mode != TILE_MODE_RESERVED_THIN_1D)
             out->slice_rotation = bank_rotation_step(tile) | bank_rotation_mask(tile) << 16;

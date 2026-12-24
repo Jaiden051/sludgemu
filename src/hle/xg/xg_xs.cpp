@@ -12,6 +12,7 @@
 #include "gpu/console_layout.h"
 #include "gpu/formats.h"
 #include "gpu/tile_mode_layout.h"
+#include "hle/d3d11/d3d11_objects.h"
 #include "hle/hle.h"
 
 // The texture computer is a C++ object: a virtual function table and the computed layout. Its
@@ -451,7 +452,7 @@ static_assert(sizeof(XboxOneTexture2DDesc) == 60, "Xbox One 2D texture descripti
 #define MISC_ENABLE_DCC                  0x400000u
 #define MISC_TILED                       0x8000000u
 
-static u32 resource_flags(u32 bind, u32 misc) {
+u32 xg_resource_flags(u32 bind, u32 misc) {
     static const struct {
         u32 from, to;
     } binds[] = {{BIND_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET},
@@ -476,22 +477,28 @@ static HRESULT __cdecl xbox_one_create_texture_computer(const D3D12_RESOURCE_DES
     return create_computer(desc_from_d3d12(*desc), k_xbox_one_computer_vtable, out);
 }
 
-static HRESULT __cdecl XGCreateTexture2DComputer(const XboxOneTexture2DDesc* desc, TextureComputer** out) {
-    if (!desc || !out || desc->tile_mode >= TILE_MODE_COUNT)
-        return E_INVALIDARG;
+static bool desc_from_2d(const XboxOneTexture2DDesc* desc, ConsoleTextureDesc* out) {
+    if (!desc || desc->tile_mode >= TILE_MODE_COUNT)
+        return false;
     if (desc->pitch)
-        LOG_W_ONCE("xg", "XGCreateTexture2DComputer: a pitch of the title's own (%u) is not supported",
-                   desc->pitch);
-    ConsoleTextureDesc d = {};
-    d.dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    d.width = desc->width;
-    d.height = desc->height;
-    d.depth_or_array_size = desc->array_size;
-    d.mip_levels = desc->mip_levels;
-    d.format = desc->format;
-    d.sample_count = desc->sample.Count ? desc->sample.Count : 1;
-    d.layout = CONSOLE_LAYOUT_SWIZZLE | desc->tile_mode;
-    d.flags = resource_flags(desc->bind_flags, desc->misc_flags);
+        LOG_W_ONCE("xg", "2D textures with a pitch of the title's own (%u) aren't supported", desc->pitch);
+    *out = {};
+    out->dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    out->width = desc->width;
+    out->height = desc->height;
+    out->depth_or_array_size = desc->array_size;
+    out->mip_levels = desc->mip_levels;
+    out->format = desc->format;
+    out->sample_count = desc->sample.Count ? desc->sample.Count : 1;
+    out->layout = CONSOLE_LAYOUT_SWIZZLE | desc->tile_mode;
+    out->flags = xg_resource_flags(desc->bind_flags, desc->misc_flags);
+    return true;
+}
+
+static HRESULT __cdecl XGCreateTexture2DComputer(const XboxOneTexture2DDesc* desc, TextureComputer** out) {
+    ConsoleTextureDesc d;
+    if (!out || !desc_from_2d(desc, &d))
+        return E_INVALIDARG;
     return create_computer(d, k_xbox_one_computer_vtable, out);
 }
 
@@ -502,7 +509,7 @@ static UINT32 __cdecl XGComputeOptimalTileMode(UINT32 dimension, DXGI_FORMAT, UI
     d.sample_count = sample_count;
     d.layout =
         misc_flags & MISC_TILED ? D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE : D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    d.flags = resource_flags(bind_flags, 0);
+    d.flags = xg_resource_flags(bind_flags, 0);
     return tile_mode_suggest(d);
 }
 
@@ -532,5 +539,209 @@ static const HleExport k_xbox_one_exports[] = {
     HLE_EXPORT(XGComputeOptimalDepthStencilTileModes),
 };
 
+// --- Xbox One, first system layer --------------------------------------------------------------------
+//
+// The library as its first titles (those of kernelx.dll) know it: smaller layout structs, fewer computer
+// methods and parameters, and functions that lay a texture out without a computer. Titles of the second
+// Direct3D 11 interface have those functions with the later structs and parameters.
+
+static bool later_structs() {
+    return d3d11_version() >> 16 == 2;
+}
+
+struct KernelxMipLayout {
+    u64 size;
+    u64 offset;
+    u64 slice_2d_size;
+    u32 pitch_pixels;
+    u32 pitch_bytes;
+    u32 alignment;
+    u32 padded_width;
+    u32 padded_height;
+    u32 padded_depth_or_array_size;
+    u32 width;
+    u32 height;
+    u32 depth_or_array_size;
+    u32 sample_count;
+    u32 tile_mode;
+};
+static_assert(sizeof(KernelxMipLayout) == 0x48, "first Xbox One mip layout");
+static_assert(offsetof(XboxOneMipLayout, tile_mode) == offsetof(KernelxMipLayout, tile_mode),
+              "mip layouts start the same");
+
+struct KernelxPlaneLayout {
+    u32 usage;
+    u64 size;
+    u64 base_offset;
+    u64 base_alignment;
+    u32 bytes_per_element;
+    KernelxMipLayout mips[CONSOLE_MAX_MIPS];
+};
+static_assert(sizeof(KernelxPlaneLayout) == 0x460, "first Xbox One plane layout");
+
+struct KernelxResourceLayout {
+    u64 size;
+    u64 base_alignment;
+    u32 mip_levels;
+    u32 plane_count;
+    KernelxPlaneLayout planes[3];
+    u32 dimension;
+};
+static_assert(sizeof(KernelxResourceLayout) == 0xD40, "first Xbox One resource layout");
+
+static HRESULT kernelx_get_resource_layout(TextureComputer* self, KernelxResourceLayout* out) {
+    XboxOneTextureLayout l;
+    if (!out)
+        return E_INVALIDARG;
+    xbox_one_get_resource_layout(self, &l);
+    *out = {};
+    out->size = l.size;
+    out->base_alignment = l.base_alignment;
+    out->mip_levels = l.mip_levels;
+    out->plane_count = l.plane_count < ARRAY_COUNT(out->planes) ? l.plane_count : ARRAY_COUNT(out->planes);
+    out->dimension = l.dimension;
+    for (u32 i = 0; i < out->plane_count; i++) {
+        const XboxOnePlaneLayout& p = l.planes[i];
+        KernelxPlaneLayout& o = out->planes[i];
+        o.usage = p.usage;
+        o.size = p.size;
+        o.base_offset = p.base_offset;
+        o.base_alignment = p.base_alignment;
+        o.bytes_per_element = p.bytes_per_element;
+        for (u32 m = 0; m < l.mip_levels; m++)
+            memcpy(&o.mips[m], &p.mips[m], sizeof(o.mips[m]));
+    }
+    return S_OK;
+}
+
+static const void* const k_kernelx_computer_vtable[] = {
+    (void*)&computer_add_ref,
+    (void*)&computer_release,
+    (void*)&kernelx_get_resource_layout,
+    (void*)&xbox_one_get_mip_level_offset_bytes,
+    (void*)&xbox_one_get_texel_element_offset_bytes,
+    (void*)&computer_copy_into_subresource,
+    (void*)&xbox_one_copy_from_subresource,
+    (void*)&computer_get_resource_tiling,
+};
+
+struct KernelxTexture3DDesc {
+    u32 width;
+    u32 height;
+    u32 depth;
+    u32 mip_levels;
+    DXGI_FORMAT format;
+    u32 usage;
+    u32 bind_flags;
+    u32 cpu_access_flags;
+    u32 misc_flags;
+    u32 esram_offset;
+    u32 esram_usage;
+    u32 tile_mode;
+    u32 pitch;
+};
+static_assert(sizeof(KernelxTexture3DDesc) == 0x34, "first Xbox One 3D texture description");
+
+static bool desc_from_3d(const KernelxTexture3DDesc* desc, ConsoleTextureDesc* out) {
+    if (!desc || desc->tile_mode >= TILE_MODE_COUNT)
+        return false;
+    if (desc->pitch)
+        LOG_W_ONCE("xg", "3D textures with a pitch of the title's own (%u) aren't supported", desc->pitch);
+    *out = {};
+    out->dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    out->width = desc->width;
+    out->height = desc->height;
+    out->depth_or_array_size = desc->depth;
+    out->mip_levels = desc->mip_levels;
+    out->format = desc->format;
+    out->sample_count = 1;
+    out->layout = CONSOLE_LAYOUT_SWIZZLE | desc->tile_mode;
+    out->flags = xg_resource_flags(desc->bind_flags, desc->misc_flags);
+    return true;
+}
+
+static HRESULT __cdecl kernelx_create_texture_2d_computer(const XboxOneTexture2DDesc* desc,
+                                                          TextureComputer** out) {
+    ConsoleTextureDesc d;
+    if (!out || !desc_from_2d(desc, &d))
+        return E_INVALIDARG;
+    return create_computer(d, later_structs() ? k_xbox_one_computer_vtable : k_kernelx_computer_vtable, out);
+}
+
+static HRESULT __cdecl kernelx_create_texture_3d_computer(const KernelxTexture3DDesc* desc,
+                                                          TextureComputer** out) {
+    ConsoleTextureDesc d;
+    if (!out || !desc_from_3d(desc, &d))
+        return E_INVALIDARG;
+    return create_computer(d, later_structs() ? k_xbox_one_computer_vtable : k_kernelx_computer_vtable, out);
+}
+
+static HRESULT compute_layout(const ConsoleTextureDesc& d, void* out) {
+    TextureComputer c = {};
+    c.desc = d;
+    if (!console_texture_layout(d, &c.layout))
+        return E_INVALIDARG;
+    return later_structs() ? xbox_one_get_resource_layout(&c, (XboxOneTextureLayout*)out)
+                           : kernelx_get_resource_layout(&c, (KernelxResourceLayout*)out);
+}
+
+static HRESULT __cdecl XGComputeTexture2DLayout(const XboxOneTexture2DDesc* desc, void* out) {
+    ConsoleTextureDesc d;
+    return desc_from_2d(desc, &d) ? compute_layout(d, out) : E_INVALIDARG;
+}
+
+static HRESULT __cdecl XGComputeTexture3DLayout(const KernelxTexture3DDesc* desc, void* out) {
+    ConsoleTextureDesc d;
+    return desc_from_3d(desc, &d) ? compute_layout(d, out) : E_INVALIDARG;
+}
+
+#define BUFFER_ALIGNMENT 256 // what the strictest use, as a constant buffer, needs
+
+template <typename Layout> static void buffer_layout(u32 byte_width, Layout* out) {
+    *out = {};
+    out->size = ALIGN_UP((u64)byte_width, (u64)BUFFER_ALIGNMENT);
+    out->base_alignment = BUFFER_ALIGNMENT;
+    out->mip_levels = 1;
+    out->plane_count = 1;
+    out->planes[0].size = out->size;
+    out->planes[0].base_alignment = BUFFER_ALIGNMENT;
+    out->dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+}
+
+static HRESULT __cdecl XGComputeBufferLayout(const u32* byte_width, void* out) {
+    if (!byte_width || !out) // the description's first member
+        return E_INVALIDARG;
+    if (later_structs())
+        buffer_layout(*byte_width, (XboxOneTextureLayout*)out);
+    else
+        buffer_layout(*byte_width, (KernelxResourceLayout*)out);
+    return S_OK;
+}
+
+// The later form has two flags ahead of the results, which the first one has in their place.
+static void __cdecl kernelx_optimal_depth_stencil_tile_modes(DXGI_FORMAT format, UINT32 width, UINT32 height,
+                                                             UINT32 array_size, UINT32 sample_count,
+                                                             BOOL compressed, UINT32* tiled_or_depth_mode,
+                                                             UINT32* compatible_or_stencil_mode,
+                                                             UINT32* depth_mode, UINT32* stencil_mode) {
+    bool later = later_structs();
+    XGComputeOptimalDepthStencilTileModes(
+        format, width, height, array_size, sample_count, compressed,
+        later && (UINT32)(uptr)tiled_or_depth_mode, later && (UINT32)(uptr)compatible_or_stencil_mode,
+        later ? depth_mode : tiled_or_depth_mode, later ? stencil_mode : compatible_or_stencil_mode);
+}
+
+static const HleExport k_kernelx_exports[] = {
+    HLE_EXPORT_AS(kernelx_create_texture_2d_computer, "XGCreateTexture2DComputer"),
+    HLE_EXPORT_AS(kernelx_create_texture_3d_computer, "XGCreateTexture3DComputer"),
+    HLE_EXPORT(XGComputeBufferLayout),
+    HLE_EXPORT(XGComputeTexture2DLayout),
+    HLE_EXPORT(XGComputeTexture3DLayout),
+    HLE_EXPORT(XGComputeOptimalTileMode),
+    HLE_EXPORT_AS(kernelx_optimal_depth_stencil_tile_modes, "XGComputeOptimalDepthStencilTileModes"),
+};
+
+extern const HleModule g_hle_module_xg_x_kernelx = {"xg_x.dll", k_kernelx_exports,
+                                                    ARRAY_COUNT(k_kernelx_exports)};
 extern const HleModule g_hle_module_xg_x = {"xg_x.dll", k_xbox_one_exports, ARRAY_COUNT(k_xbox_one_exports)};
 extern const HleModule g_hle_module_xg_xs = {"xg_xs.dll", k_exports, ARRAY_COUNT(k_exports)};

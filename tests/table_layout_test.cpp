@@ -4,6 +4,7 @@
 
 #include <string.h>
 
+#include "hle/d3d11/d3d11_tables.h"
 #include "hle/d3d12/command_abi.h"
 #include "hle/d3d12/console_object.h"
 #include "hle/d3d12/d3d12_tables.h"
@@ -129,7 +130,26 @@ static void test_private_data() {
     console_release(held);
 }
 
+// Version 2 of the Direct3D 11 runtime has entries of its own among those of version 1.
+static void test_d3d11_layouts() {
+    u16 order[ARRAY_COUNT(k_d3d11_context_entries)];
+    auto at = [&](u32 version, u32 place, const char* name) {
+        u32 n = d3d11_table_layout(k_d3d11_context_entries, ARRAY_COUNT(order), version, order);
+        return place < n && !strcmp(k_d3d11_context_entries[order[place]], name);
+    };
+    CHECK(at(0x10000, 14, "Draw") && at(0x10000, 256, "WriteQuery"));
+    CHECK(at(0x20000, 15, "Draw") && at(0x20000, 259, "WriteQuery"));
+    bool once[ARRAY_COUNT(order)] = {};
+    CHECK(d3d11_table_layout(k_d3d11_context_entries, ARRAY_COUNT(order), 0x20000, order) ==
+          ARRAY_COUNT(order));
+    for (u16 i : order) {
+        CHECK(!once[i]);
+        once[i] = true;
+    }
+}
+
 void test_table_layout() {
+    test_d3d11_layouts();
     test_private_data();
     test_current_layouts();
     test_xbox_one_layouts();

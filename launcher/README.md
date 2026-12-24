@@ -68,7 +68,9 @@ separate request. Graph consent does not grant Xbox service access.
   gear, manage); the gear opens the per-game settings page, and the
   manage action leads to technical information and removal. Titles are
   executable or package-folder based, resolved from
-  `MicrosoftGame.Config`. Title folders are read-only for the launcher:
+  `MicrosoftGame.Config`, or from `AppxManifest.xml` for first-generation
+  Xbox One packages, which have no config. An unpacked package that keeps
+  the title in a subfolder is found from its outer folder. Title folders are read-only for the launcher:
   metadata is parsed in memory, artwork is copied to the app cache, and
   nothing is written into the package. Empty and search-empty states
   offer the same single **Add game** picker (executable or folder).
@@ -124,7 +126,7 @@ separate request. Graph consent does not grant Xbox service access.
   prefix is stripped before the native 260 UTF-16 code-unit `MAX_PATH`
   limit is checked for both the title path and the executable path built
   from it.
-- `MicrosoftGame.Config` is read-only input. The executable name it lists
+- `MicrosoftGame.Config` and `AppxManifest.xml` are read-only input. The executable they list
   must be a plain file name, and the canonical executable must stay inside
   the package folder.
 - Artwork candidates are fixed file names in the package root (plus

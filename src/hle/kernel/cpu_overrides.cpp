@@ -8,12 +8,14 @@
 
 #include <windows.h>
 #include <intrin.h>
+#include <stdio.h>
 
 #include "common/log.h"
 #include "common/profile.h"
 #include "core/console_profile.h"
 #include "common/thread_slot.h"
 #include "core/memory.h"
+#include "core/thread_parking.h"
 #include "gpu/shader_programs.h"
 #include "hle/kernel/overrides.h"
 #include "loader/crash.h"
@@ -520,7 +522,101 @@ static DWORD WINAPI hk_WaitForMultipleObjects(DWORD count, const HANDLE* handles
     return rc;
 }
 
+#define CONSOLE_PROCESS_DISABLE_ANTI_STARVATION 60 // Windows has other information under this number
+
+static LONG set_base_priority(HANDLE thread, LONG priority);
+
+static HANDLE starvation_event(DWORD process) {
+    wchar_t name[64];
+    _snwprintf(name, ARRAY_COUNT(name), L"Local\\sludgemu-starvation-%lu", process);
+    return CreateEventW(nullptr, TRUE, FALSE, name);
+}
+
+static void CALLBACK on_starvation(void*, BOOLEAN) {
+    LOG_I("kernel", "a program of the title starves its threads: those of the lowest priority are parked");
+    thread_parking_enable(set_base_priority);
+}
+
+void watch_starvation(DWORD process) {
+    HANDLE wait;
+    RegisterWaitForSingleObject(&wait, starvation_event(process), on_starvation, nullptr, INFINITE,
+                                WT_EXECUTEONLYONCE);
+}
+
+// What a process asks for its own threads, they may starve those of the title's other process too.
+static LONG NTAPI hk_NtSetInformationProcess(HANDLE process, ULONG info_class, void* info, ULONG size) {
+    if (info_class == CONSOLE_PROCESS_DISABLE_ANTI_STARVATION) {
+        thread_parking_enable(set_base_priority);
+        SetEvent(starvation_event(GetCurrentProcessId()));
+        return 0;
+    }
+    using SetFn = LONG(NTAPI*)(HANDLE, ULONG, void*, ULONG);
+    static const SetFn s_set =
+        (SetFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetInformationProcess");
+    return s_set(process, info_class, info, size);
+}
+
+#define THREAD_ACTUAL_BASE_PRIORITY 25
+#define DYNAMIC_PRIORITY_MAX        15
+
+typedef LONG(NTAPI* SetInformationThreadFn)(HANDLE thread, ULONG info_class, void* info, ULONG size);
+static const SetInformationThreadFn g_set_information_thread =
+    (SetInformationThreadFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetInformationThread");
+
+// Titles may give their threads real-time priorities (16 to 31), which Windows refuses without a privilege.
+// Those that share a processor among threads by priority alone would then have two run in turns where one is
+// to run on its own, so the highest get the highest there are instead, in their order.
+// shortcut: 25 and below are all 9, among a title's own 9 to 15; tell them apart once one uses those as well.
+static LONG set_base_priority(HANDLE thread, LONG priority) {
+    if (priority > DYNAMIC_PRIORITY_MAX)
+        priority = priority > 25 ? priority - 16 : 9;
+    return g_set_information_thread(thread, THREAD_ACTUAL_BASE_PRIORITY, &priority, sizeof(priority));
+}
+
+// Assembly in titles calls this as the system call it is on the console: with the stack unaligned.
+__attribute__((force_align_arg_pointer)) static LONG NTAPI hk_NtSetInformationThread(HANDLE thread,
+                                                                                     ULONG info_class,
+                                                                                     void* info, ULONG size) {
+    if (info_class != THREAD_ACTUAL_BASE_PRIORITY || size != sizeof(LONG))
+        return g_set_information_thread(thread, info_class, info, size);
+    LONG priority, status;
+    memcpy(&priority, info, sizeof(priority));
+    return thread_set_priority(thread, priority, &status) ? status : set_base_priority(thread, priority);
+}
+
+__attribute__((force_align_arg_pointer)) static LONG NTAPI hk_NtQueryInformationThread(HANDLE thread,
+                                                                                       ULONG info_class,
+                                                                                       void* info, ULONG size,
+                                                                                       ULONG* returned) {
+    LONG priority;
+    if (info_class == THREAD_ACTUAL_BASE_PRIORITY && size == sizeof(LONG) &&
+        thread_parked_priority(thread, &priority)) {
+        memcpy(info, &priority, sizeof(priority));
+        if (returned)
+            *returned = sizeof(priority);
+        return 0;
+    }
+    using QueryFn = LONG(NTAPI*)(HANDLE, ULONG, void*, ULONG, ULONG*);
+    static const QueryFn s_query =
+        (QueryFn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread");
+    return s_query(thread, info_class, info, size, returned);
+}
+
+// Titles keep room for the registers a console processor has. Those of AVX-512 and later need more.
+static BOOL WINAPI hk_InitializeContext(void* buffer, DWORD flags, CONTEXT** context, DWORD* length) {
+    using InitializeFn = BOOL(WINAPI*)(void*, DWORD, CONTEXT**, DWORD*, ULONG64);
+    static const InitializeFn s_initialize =
+        (InitializeFn)GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "InitializeContext2");
+    if (!s_initialize) // before Windows 10 2004
+        return InitializeContext(buffer, flags, context, length);
+    return s_initialize(buffer, flags, context, length, XSTATE_MASK_LEGACY | XSTATE_MASK_AVX);
+}
+
 const HleExport g_cpu_overrides[] = {
+    HLE_EXPORT_AS(hk_InitializeContext, "InitializeContext"),
+    HLE_EXPORT_AS(hk_NtSetInformationThread, "NtSetInformationThread"),
+    HLE_EXPORT_AS(hk_NtQueryInformationThread, "NtQueryInformationThread"),
+    HLE_EXPORT_AS(hk_NtSetInformationProcess, "NtSetInformationProcess"),
     HLE_EXPORT_AS(hk_GetLogicalProcessorInformation, "GetLogicalProcessorInformation"),
     HLE_EXPORT_AS(hk_SetThreadGroupAffinity, "SetThreadGroupAffinity"),
     HLE_EXPORT_AS(hk_GetThreadGroupAffinity, "GetThreadGroupAffinity"),

@@ -48,7 +48,9 @@ enum TagKind : u16 {
 //              (see register_data), and the result is a plain value.
 //   bit 8      HEAP_MODIFIED: the register holds a loaded dword's address on some paths only (set only
 //              with HEAP_LOADED, by joins): neither a descriptor nor a value translated code can use
-//   bits 9-11  free
+//   bit 9      HEAP_EDITED: a loaded dword the program made an edit to that a view or sampler made for it can
+//              hold (see descriptor_edit)
+//   bits 10-11 free
 // The bits travel with the tag through moves, spills and swaps (see tags_merge for joins).
 enum : u16 {
     HEAP_RESOURCES = 0,
@@ -56,6 +58,7 @@ enum : u16 {
     HEAP_NO_TABLE = 0x3F, // the parameter field's value for no table
     HEAP_LOADED = 0x80,
     HEAP_MODIFIED = 0x100,
+    HEAP_EDITED = 0x200,
 };
 
 inline Tag make_tag(TagKind kind, u32 payload) {
@@ -146,6 +149,11 @@ struct TagState {
     bool vgpr_const[256];
     bool exec_full;   // EXEC is still the starting one (no instruction has written it)
     u32 exec_version; // which EXEC: 0 at the start, then where it was last written (see tags_transfer)
+    // The SGPR (pair) EXEC was last saved to, plus one (0: none), and which EXEC that was. exec_quads: EXEC
+    // is the whole quads of the saved one.
+    u32 exec_saved;
+    u32 exec_saved_version;
+    bool exec_quads;
     // Scalar tags and descriptors parked in lanes of spill VGPRs via v_writelane_b32.
     Tag spill_tag[SHADER_MAX_SPILL_VGPRS][64];
     u16 spill_desc[SHADER_MAX_SPILL_VGPRS][64];
@@ -207,6 +215,11 @@ inline bool sgpr_constant(const TagState& s, u32 reg, u32* value) {
 // One past the last user SGPR.
 inline u32 mesh_user_end(const ShaderInfo& info) {
     return info.user_sgpr_first + info.user_sgprs;
+}
+
+// The first user SGPR that root data can be in.
+inline u32 gfx7_first_root_sgpr(const ShaderInfo& info) {
+    return info.gfx7_uses ? 0 : CONSOLE_GFX7_FIRST_ROOT_SGPR;
 }
 
 // The dwords of the user data constant buffer. GFX7 root data can go on past the user SGPRs, and end before
@@ -423,6 +436,9 @@ enum OperandType : u8 {
     TYPE_64,
 };
 
+// The descriptor that dword `at` of a packed table is of (ShaderInfo::gfx7_uses), nullptr for none.
+const Gfx7Use* find_gfx7_use(const Translator& t, u32 at);
+
 void translator_fail(Translator& t, const char* format, ...);
 // Everything before emission, shared by the HLSL and IR front ends: decodes the program, builds its blocks,
 // picks the wave size and lanes, runs the tag, liveness and lane analyses and find_slot_uses. False with
@@ -439,6 +455,13 @@ void tags_transfer(const Translator& t, TagState& s, const RdnaInst& in, u32 ins
 // tags (moves, spills, recognized swaps). Everything else computes values: its sources are read as
 // values (register_data). tags_transfer and emission both decide by this.
 bool copies_tags(const Translator& t, const TagState& s, const RdnaInst& in, u32 inst_idx);
+// GFX7: whether the instruction edits a loaded descriptor dword in one of the ways translated code follows:
+// clearing the number format of an image's dword 1 (UNORM, to read stored values without their gamma), for
+// which the slot after the image's has a view, and setting a sampler's coordinate truncation in dword 0,
+// which desktop samplers have already where it changes anything. The register keeps the dword's address.
+#define GFX7_IMAGE_UNORM_MASK   0xC3FFFFFFu
+#define GFX7_SAMPLER_TRUNCATION 0x08000000u
+bool descriptor_edit(const Translator& t, const TagState& s, const RdnaInst& in);
 // Whether a scalar register holding a loaded descriptor dword on one path into a block only becomes a
 // value there: the path reads the dword from the descriptor shadow as it jumps (see tags_merge).
 bool join_converts(Tag tag);

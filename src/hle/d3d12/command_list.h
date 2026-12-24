@@ -93,6 +93,41 @@ void console_command_list_x_init();
 // to `list->desktop`.
 void list_restore_state(ConsoleCommandList* list);
 
+// Entries the Direct3D 11 layer (hle/d3d11) records with. Views are console descriptor handles.
+void WINAPI list_clear_depth_stencil_view(ConsoleCommandList* self, D3D12_CPU_DESCRIPTOR_HANDLE view,
+                                          D3D12_CLEAR_FLAGS flags, FLOAT depth, UINT8 stencil, UINT count,
+                                          const D3D12_RECT* rects);
+void WINAPI list_clear_render_target_view(ConsoleCommandList* self, D3D12_CPU_DESCRIPTOR_HANDLE view,
+                                          const FLOAT color[4], UINT count, const D3D12_RECT* rects);
+void WINAPI list_write_32bit_bottom_of_pipe_x(ConsoleCommandList* self, UINT64 dst, UINT value, UINT sync,
+                                              UINT flags);
+// Flags of 64-bit bottom-of-pipe writes asking for a clock value in place of the immediate one (which titles
+// pass as 0).
+#define WRITE_BOTTOM_GPU_TIMESTAMP    0x1u
+#define WRITE_BOTTOM_SYSTEM_TIMESTAMP 0x2u
+void WINAPI list_write_64bit_bottom_of_pipe_x(ConsoleCommandList* self, UINT64 dst, UINT64 value, UINT sync,
+                                              UINT flags);
+void WINAPI list_copy_memory_to_memory_x(ConsoleCommandList* self, UINT64 dst, UINT64 src, UINT64 size,
+                                         UINT flags);
+void WINAPI list_fill_32bit_x(ConsoleCommandList* self, UINT64 dst, UINT64 size, UINT value, UINT flags);
+void WINAPI list_om_set_render_targets(ConsoleCommandList* self, UINT count,
+                                       const D3D12_CPU_DESCRIPTOR_HANDLE* targets, BOOL single_range,
+                                       const D3D12_CPU_DESCRIPTOR_HANDLE* depth);
+void WINAPI list_copy_texture_region(ConsoleCommandList* self, const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x,
+                                     UINT y, UINT z, const D3D12_TEXTURE_COPY_LOCATION* src,
+                                     const D3D12_BOX* box);
+// Copies `data` into a region of a texture's subresource (`box`: all of it if null) when the list gets there.
+void list_update_texture(ConsoleCommandList* self, ConsoleResource* dst, u32 subresource,
+                         const D3D12_BOX* box, const void* data, u32 row_pitch, u32 slice_pitch);
+void WINAPI list_copy_resource(ConsoleCommandList* self, void* dst, void* src);
+void WINAPI list_resolve_subresource(ConsoleCommandList* self, void* dst, UINT dst_subresource, void* src,
+                                     UINT src_subresource, DXGI_FORMAT format);
+// The desktop address of title memory at `address` for a view that states no size, such as root descriptors:
+// it reaches as far as the title's memory goes, up to a constant buffer's largest size (`constants`) or
+// ROOT_VIEW_REACH. 0 (logged) outside of GPU-visible memory.
+#define ROOT_VIEW_REACH MiB(4)
+u64 list_root_view_address(ConsoleCommandList* self, u64 address, GpuAccess access, bool constants = false);
+
 extern const ConsoleEntry k_list_work_entries[];
 extern const u32 k_list_work_entry_count;
 extern const ConsoleEntry k_list_x_entries[];

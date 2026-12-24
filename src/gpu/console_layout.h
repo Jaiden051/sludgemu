@@ -117,7 +117,9 @@ struct ConsoleTextureDesc {
 };
 
 // Sets up layout computation for a console model. Call once, before any layout is computed.
-bool console_layout_init(ConsoleModel model);
+// Titles of the Xbox One's first system layer have the first model's layouts on all of them: their textures
+// come laid out for it.
+bool console_layout_init(ConsoleModel model, bool first_system_layer = false);
 // Monotonically incremented on each console_layout_init(); used to version layout-derived caches.
 u32 console_layout_generation();
 

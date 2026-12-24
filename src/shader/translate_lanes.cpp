@@ -378,6 +378,12 @@ static void exec_transfer(const Translator& t, ExecState& s, const RdnaInst& in,
     } else if (mask_op(t, in.op, OP_S_WQM_B64, OP_S_WQM_B32) && exec_a &&
                (s.chain.all || cur == ALL_VERSION)) {
         // Every lane is already active, so whole-quad mode leaves EXEC unchanged.
+    } else if (mask_op(t, in.op, OP_S_WQM_B64, OP_S_WQM_B32) && !exec_a) {
+        // A saved mask's whole quads: every lane for a copy of every lane, else a version the mask is inside.
+        if (held_a != ALL_VERSION || !set_exec_from(s, held_a, made, held_slots)) {
+            restart(s, made, held_slots);
+            set_held(t, s, a, inside(made));
+        }
     } else {
         restart(s, made, held_slots);
     }
@@ -675,6 +681,18 @@ static u32 live_on_edge(u32 v, u32 next, const ExecChain& c) {
     return chain_has(c, v) ? v : ANY_LANE;
 }
 
+// What the derivatives of samples under chain `c` see, the lanes of EXEC's quads: lanes within the innermost
+// version of whole quads (made by s_wqm) that EXEC is inside of.
+static u32 whole_quads(const Translator& t, const ExecChain& c) {
+    for (u32 k = c.all ? 0 : c.depth; k-- > 0;) {
+        u32 v = c.version[k];
+        if (v >= FIRST_MADE && v < JOIN_VERSION &&
+            mask_op(t, t.program.insts[v - FIRST_MADE].op, OP_S_WQM_B64, OP_S_WQM_B32))
+            return v;
+    }
+    return ANY_LANE;
+}
+
 // Moves liveness `live` backward over instruction `i`. With `decide`, records whether its vector write
 // may write every lane.
 static void live_transfer(Translator& t, const LaneAnalysis& a, u32 i, u32* live, bool decide) {
@@ -721,7 +739,9 @@ static void live_transfer(Translator& t, const LaneAnalysis& a, u32 i, u32* live
     }
     u8 regs[256] = {};
     vector_reads(in, write, regs);
-    u32 seen = reads_any_lane(t, in) || cur == NO_VERSION ? ANY_LANE : cur;
+    u32 seen = cur;
+    if (reads_any_lane(t, in) || cur == NO_VERSION)
+        seen = rdna_op_encoding(in.op) == ENC_MIMG ? whole_quads(t, before) : ANY_LANE;
     for (u32 r = 0; r < 256; r++)
         if (regs[r])
             live[r] = live_join(live[r], seen, before);

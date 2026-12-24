@@ -54,6 +54,7 @@
 #include "gpu/warm_pool.h"
 #include "hle/fidelityfx/fidelityfx.h"
 #include "hle/hle.h"
+#include "hle/kernel/overrides.h"
 #include "hle/xgameruntime/user.h"
 #include "hle/xmem/xmem.h"
 #include "loader/crash.h"
@@ -68,6 +69,7 @@ struct Options {
     bool selected_xbox_user;
     bool no_store_patches;
     bool break_on_stub;
+    bool kbm;
     bool gpu_debug;
     bool gpu_dred;
     bool gpu_serialize;
@@ -212,6 +214,8 @@ static bool parse_options(int argc, wchar_t** argv, Options* opt) {
             opt->no_warm_pipelines = true;
         } else if (wcscmp(a, L"--warm-all-pipelines") == 0) {
             opt->warm_all_pipelines = true;
+        } else if (wcscmp(a, L"--kbm") == 0) {
+            opt->kbm = true;
         } else if (wcscmp(a, L"--break-on-stub") == 0) {
             opt->break_on_stub = true;
         } else if (wcsncmp(a, L"--dump-threads-after=", 21) == 0) {
@@ -314,6 +318,31 @@ static int launcher_achievements(const wchar_t* id) {
            && written == response.size() ? 0 : 1;
 }
 
+// Another program a title starts (CreateProcessW in hle/kernel/module_overrides.cpp): with system calls, but
+// no window or graphics, and a log of its own.
+static int title_process(const wchar_t* path) {
+    wchar_t self_dir[MAX_PATH], log_path[MAX_PATH], dump_path[MAX_PATH], error[1024];
+    GetModuleFileNameW(nullptr, log_path, MAX_PATH);
+    path_dir_w(self_dir, MAX_PATH, log_path);
+    _snwprintf(log_path, MAX_PATH, L"%s\\sludgemu_program.log", self_dir);
+    _snwprintf(dump_path, MAX_PATH, L"%s\\sludgemu_program_crash.dmp", self_dir);
+    log_init(log_path, LOG_LEVEL_INFO);
+    if (!title_resolve(path, &g_title, error, ARRAY_COUNT(error)))
+        return 1;
+    host_timer_init();
+    crash_install(dump_path);
+    cpu_compat_init();
+    stubs_init(false);
+    console_profile_select(g_title.xbox_one ? CONSOLE_ONE_X : console_model_for_host());
+    xmem_init();
+    hle_init();
+    g_loader.init(g_title.dir);
+    if (!g_loader.load_main(path))
+        return 1;
+    g_loader.set_command_line(L"");
+    g_loader.run_main();
+}
+
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     host_full_speed();
     int argc = 0;
@@ -348,6 +377,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
             return code;
         }
     }
+
+    if (argc == 3 && wcscmp(argv[1], L"--title-process") == 0)
+        return title_process(argv[2]);
 
     if (argc == 1)
         return open_launcher() ? 0 : 1;
@@ -460,6 +492,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     crash_install(dump_path);
     cpu_compat_init();
     stubs_init(opt.break_on_stub);
+    g_local_play.kbm = opt.kbm;
     // The Xbox One models below the X have ESRAM, which isn't emulated.
     console_profile_select(title.xbox_one    ? CONSOLE_ONE_X
                            : opt.model_given ? opt.model
@@ -467,7 +500,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     LOG_I("main", "presenting as %s, title memory %llu MiB", console_profile().name,
           console_title_memory() >> 20);
     xmem_init();
-    if (!console_layout_init(console_profile().model))
+    if (title.fission && !reserve_32bit_space()) { // before any module takes addresses there
+        error_box(L"%s", L"The address space this title needs is taken by another module.");
+        return 1;
+    }
+    if (!console_layout_init(console_profile().model, title.kernelx))
         return 1;
     hle_init();
     GpuOptions gpu_options = {};

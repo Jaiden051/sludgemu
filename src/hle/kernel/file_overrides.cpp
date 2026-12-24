@@ -2,6 +2,7 @@
 // core/vfs.h). Opens are logged at debug level and failures at info, so missing files show up.
 
 #include <windows.h>
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -9,6 +10,7 @@
 #include "common/log.h"
 #include "common/str.h"
 #include "core/memory.h"
+#include "core/title.h"
 #include "core/vfs.h"
 #include "hle/kernel/overrides.h"
 
@@ -35,19 +37,64 @@ static void log_access(const char* fn, const wchar_t* path, bool ok) {
     SetLastError(error);
 }
 
+static bool in_package(const wchar_t* path) {
+    wchar_t full[PATH_CAP];
+    usize dir = wcslen(g_title.dir);
+    DWORD length = path ? GetFullPathNameW(path, PATH_CAP, full, nullptr) : 0;
+    return length > dir && length < PATH_CAP && _wcsnicmp(full, g_title.dir, dir) == 0 && full[dir] == L'\\';
+}
+
+// Whether `path` would be changed or made in the package, which is mounted read-only on the console: the
+// caller then fails with the error set here.
+static bool refuse_package_write(const wchar_t* path) {
+    if (!in_package(path))
+        return false;
+    LOG_I("file", "refused a write into the package: %ls", path);
+    SetLastError(ERROR_WRITE_PROTECT);
+    return true;
+}
+
+static bool opens_for_writing(DWORD access, DWORD disposition, const wchar_t* path) {
+    const DWORD k_write =
+        GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA | DELETE | WRITE_DAC | WRITE_OWNER;
+    return (access & k_write) || disposition == CREATE_ALWAYS || disposition == TRUNCATE_EXISTING ||
+           (disposition != OPEN_EXISTING && GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES);
+}
+
+// Refuses opens that would change the package. Those to read a file and change its attributes work on a
+// read-only volume, where only the change fails: they get no right to it.
+static bool refuse_package_open(const wchar_t* path, DWORD* access, DWORD disposition) {
+    if (path && opens_for_writing(*access, disposition, path))
+        return refuse_package_write(path);
+    if ((*access & (FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA)) && in_package(path))
+        *access &= ~(DWORD)(FILE_WRITE_ATTRIBUTES | FILE_WRITE_EA);
+    return false;
+}
+
 static HANDLE WINAPI hk_CreateFileW(LPCWSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa,
                                     DWORD disposition, DWORD flags, HANDLE template_file) {
     wchar_t buf[PATH_CAP];
     const wchar_t* p = host_path(path, buf);
+    if (refuse_package_open(p, &access, disposition))
+        return INVALID_HANDLE_VALUE;
     HANDLE h = CreateFileW(p, access, share, sa, disposition, flags, template_file);
     log_access("CreateFileW", p, h != INVALID_HANDLE_VALUE);
     return h;
+}
+
+static HANDLE WINAPI hk_CreateFileA(LPCSTR path, DWORD access, DWORD share, LPSECURITY_ATTRIBUTES sa,
+                                    DWORD disposition, DWORD flags, HANDLE template_file) {
+    wchar_t wide[PATH_CAP];
+    str_to_wide(wide, PATH_CAP, path);
+    return hk_CreateFileW(wide, access, share, sa, disposition, flags, template_file);
 }
 
 static HANDLE WINAPI hk_CreateFile2(LPCWSTR path, DWORD access, DWORD share, DWORD disposition,
                                     LPCREATEFILE2_EXTENDED_PARAMETERS params) {
     wchar_t buf[PATH_CAP];
     const wchar_t* p = host_path(path, buf);
+    if (refuse_package_open(p, &access, disposition))
+        return INVALID_HANDLE_VALUE;
     HANDLE h = CreateFile2(p, access, share, disposition, params);
     log_access("CreateFile2", p, h != INVALID_HANDLE_VALUE);
     return h;
@@ -77,11 +124,32 @@ static BOOL WINAPI hk_GetFileAttributesExW(LPCWSTR path, GET_FILEEX_INFO_LEVELS 
     return ok;
 }
 
+static BOOL WINAPI hk_GetFileAttributesExA(LPCSTR path, GET_FILEEX_INFO_LEVELS level, LPVOID info) {
+    wchar_t wide[PATH_CAP];
+    str_to_wide(wide, PATH_CAP, path);
+    return hk_GetFileAttributesExW(wide, level, info);
+}
+
 static HANDLE WINAPI hk_FindFirstFileW(LPCWSTR pattern, LPWIN32_FIND_DATAW data) {
     wchar_t buf[PATH_CAP];
     const wchar_t* p = host_path(pattern, buf);
     HANDLE h = FindFirstFileW(p, data);
     log_access("FindFirstFileW", p, h != INVALID_HANDLE_VALUE);
+    return h;
+}
+
+static HANDLE WINAPI hk_FindFirstFileA(LPCSTR pattern, LPWIN32_FIND_DATAA data) {
+    wchar_t wide[PATH_CAP];
+    str_to_wide(wide, PATH_CAP, pattern);
+    WIN32_FIND_DATAW found;
+    HANDLE h = hk_FindFirstFileW(wide, &found);
+    if (h == INVALID_HANDLE_VALUE)
+        return h;
+    memcpy(data, &found, offsetof(WIN32_FIND_DATAA, cFileName)); // the same up to the names
+    WideCharToMultiByte(CP_ACP, 0, found.cFileName, -1, data->cFileName, sizeof(data->cFileName), nullptr,
+                        nullptr);
+    WideCharToMultiByte(CP_ACP, 0, found.cAlternateFileName, -1, data->cAlternateFileName,
+                        sizeof(data->cAlternateFileName), nullptr, nullptr);
     return h;
 }
 
@@ -114,6 +182,10 @@ static FILE* __cdecl hk_wfsopen(const wchar_t* path, const wchar_t* mode, int sh
     typedef FILE*(__cdecl * Fn)(const wchar_t*, const wchar_t*, int);
     wchar_t buf[PATH_CAP];
     const wchar_t* p = host_path(path, buf);
+    if (wcspbrk(mode, L"wa+") && refuse_package_write(p)) {
+        *((int*(__cdecl*)())ucrt_fn("_errno"))() = EROFS;
+        return nullptr;
+    }
     FILE* f = ((Fn)ucrt_fn("_wfsopen"))(p, mode, share);
     log_access("_wfsopen", p, f != nullptr);
     return f;
@@ -123,6 +195,10 @@ static FILE* __cdecl hk_wfopen(const wchar_t* path, const wchar_t* mode) {
     typedef FILE*(__cdecl * Fn)(const wchar_t*, const wchar_t*);
     wchar_t buf[PATH_CAP];
     const wchar_t* p = host_path(path, buf);
+    if (wcspbrk(mode, L"wa+") && refuse_package_write(p)) {
+        *((int*(__cdecl*)())ucrt_fn("_errno"))() = EROFS;
+        return nullptr;
+    }
     FILE* f = ((Fn)ucrt_fn("_wfopen"))(p, mode);
     log_access("_wfopen", p, f != nullptr);
     return f;
@@ -132,9 +208,37 @@ static errno_t __cdecl hk_wfopen_s(FILE** file, const wchar_t* path, const wchar
     typedef errno_t(__cdecl * Fn)(FILE**, const wchar_t*, const wchar_t*);
     wchar_t buf[PATH_CAP];
     const wchar_t* p = host_path(path, buf);
+    if (wcspbrk(mode, L"wa+") && refuse_package_write(p)) {
+        *file = nullptr;
+        return EROFS;
+    }
     errno_t e = ((Fn)ucrt_fn("_wfopen_s"))(file, p, mode);
     log_access("_wfopen_s", p, e == 0);
     return e;
+}
+
+// What C++ file streams open their files with: std::_Fiopen of the title's C++ runtime.
+#define FIOPEN_NARROW "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z"
+#define FIOPEN_WIDE   "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z"
+static FILE* __cdecl hk_Fiopen_wide(const wchar_t* path, int mode, int share) {
+    typedef FILE*(__cdecl * Fn)(const wchar_t*, int, int);
+    HMODULE runtime = GetModuleHandleW(L"msvcp110.dll"); // only titles bring this one
+    if (!runtime)
+        runtime = GetModuleHandleW(L"msvcp140.dll");
+    wchar_t buf[PATH_CAP];
+    const wchar_t* p = host_path(path, buf);
+    const int k_write = 0x02 | 0x08 | 0x10; // std::ios_base's out, app and trunc
+    if ((mode & k_write) && refuse_package_write(p))
+        return nullptr;
+    FILE* f = ((Fn)GetProcAddress(runtime, FIOPEN_WIDE))(p, mode, share);
+    log_access("_Fiopen", p, f != nullptr);
+    return f;
+}
+
+static FILE* __cdecl hk_Fiopen_narrow(const char* path, int mode, int share) {
+    wchar_t wide[PATH_CAP];
+    str_to_wide(wide, PATH_CAP, path);
+    return hk_Fiopen_wide(wide, mode, share);
 }
 
 static int __cdecl hk_wstat64(const wchar_t* path, struct _stat64* st) {
@@ -145,28 +249,60 @@ static int __cdecl hk_wstat64(const wchar_t* path, struct _stat64* st) {
 
 static BOOL WINAPI hk_CreateDirectoryW(LPCWSTR path, LPSECURITY_ATTRIBUTES sa) {
     wchar_t buf[PATH_CAP];
-    return CreateDirectoryW(host_path(path, buf), sa);
+    const wchar_t* p = host_path(path, buf);
+    if (p && GetFileAttributesW(p) == INVALID_FILE_ATTRIBUTES && refuse_package_write(p))
+        return FALSE;
+    return CreateDirectoryW(p, sa);
 }
 
 static BOOL WINAPI hk_RemoveDirectoryW(LPCWSTR path) {
     wchar_t buf[PATH_CAP];
-    return RemoveDirectoryW(host_path(path, buf));
+    const wchar_t* p = host_path(path, buf);
+    return !refuse_package_write(p) && RemoveDirectoryW(p);
 }
 
 static BOOL WINAPI hk_DeleteFileW(LPCWSTR path) {
     wchar_t buf[PATH_CAP];
-    return DeleteFileW(host_path(path, buf));
+    const wchar_t* p = host_path(path, buf);
+    return !refuse_package_write(p) && DeleteFileW(p);
 }
 
 static BOOL WINAPI hk_SetFileAttributesW(LPCWSTR path, DWORD attributes) {
     wchar_t buf[PATH_CAP];
-    return SetFileAttributesW(host_path(path, buf), attributes);
+    const wchar_t* p = host_path(path, buf);
+    return !refuse_package_write(p) && SetFileAttributesW(p, attributes);
 }
 
 static BOOL WINAPI hk_MoveFileExW(LPCWSTR from, LPCWSTR to, DWORD flags) {
     wchar_t from_buf[PATH_CAP];
     wchar_t to_buf[PATH_CAP];
-    return MoveFileExW(host_path(from, from_buf), host_path(to, to_buf), flags);
+    const wchar_t* p_from = host_path(from, from_buf);
+    const wchar_t* p_to = host_path(to, to_buf);
+    return !refuse_package_write(p_from) && !refuse_package_write(p_to) && MoveFileExW(p_from, p_to, flags);
+}
+
+static BOOL WINAPI hk_CreateDirectoryA(LPCSTR path, LPSECURITY_ATTRIBUTES sa) {
+    wchar_t wide[PATH_CAP];
+    str_to_wide(wide, PATH_CAP, path);
+    return hk_CreateDirectoryW(wide, sa);
+}
+
+static BOOL WINAPI hk_RemoveDirectoryA(LPCSTR path) {
+    wchar_t wide[PATH_CAP];
+    str_to_wide(wide, PATH_CAP, path);
+    return hk_RemoveDirectoryW(wide);
+}
+
+static BOOL WINAPI hk_DeleteFileA(LPCSTR path) {
+    wchar_t wide[PATH_CAP];
+    str_to_wide(wide, PATH_CAP, path);
+    return hk_DeleteFileW(wide);
+}
+
+static BOOL WINAPI hk_SetFileAttributesA(LPCSTR path, DWORD attributes) {
+    wchar_t wide[PATH_CAP];
+    str_to_wide(wide, PATH_CAP, path);
+    return hk_SetFileAttributesW(wide, attributes);
 }
 
 struct FileIoStatus {
@@ -326,11 +462,20 @@ const HleExport g_file_overrides[] = {
     HLE_EXPORT_AS(hk_wfsopen, "_wfsopen"),
     HLE_EXPORT_AS(hk_wfopen, "_wfopen"),
     HLE_EXPORT_AS(hk_wfopen_s, "_wfopen_s"),
+    HLE_EXPORT_AS(hk_Fiopen_wide, FIOPEN_WIDE),
+    HLE_EXPORT_AS(hk_Fiopen_narrow, FIOPEN_NARROW),
     HLE_EXPORT_AS(hk_wstat64, "_wstat64"),
     HLE_EXPORT_AS(hk_CreateDirectoryW, "CreateDirectoryW"),
     HLE_EXPORT_AS(hk_RemoveDirectoryW, "RemoveDirectoryW"),
     HLE_EXPORT_AS(hk_DeleteFileW, "DeleteFileW"),
     HLE_EXPORT_AS(hk_SetFileAttributesW, "SetFileAttributesW"),
     HLE_EXPORT_AS(hk_MoveFileExW, "MoveFileExW"),
+    HLE_EXPORT_AS(hk_CreateFileA, "CreateFileA"),
+    HLE_EXPORT_AS(hk_GetFileAttributesExA, "GetFileAttributesExA"),
+    HLE_EXPORT_AS(hk_FindFirstFileA, "FindFirstFileA"),
+    HLE_EXPORT_AS(hk_CreateDirectoryA, "CreateDirectoryA"),
+    HLE_EXPORT_AS(hk_RemoveDirectoryA, "RemoveDirectoryA"),
+    HLE_EXPORT_AS(hk_DeleteFileA, "DeleteFileA"),
+    HLE_EXPORT_AS(hk_SetFileAttributesA, "SetFileAttributesA"),
 };
 const u32 g_file_override_count = ARRAY_COUNT(g_file_overrides);
