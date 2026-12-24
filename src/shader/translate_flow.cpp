@@ -652,7 +652,8 @@ static bool flow_children(Flow& f) {
 // Scalar registers whose form changes where block `next` starts, converted on the way there (t.tags holds
 // the state where the current block ends), where something may still read them:
 // - loaded descriptor dwords, held as heap addresses here but values there (another way in holds a
-//   value, see tags_merge): read from the shadow;
+//   value, see tags_merge): read from the shadow, unless only descriptor operands read them, which take
+//   the address (see tags_prepare);
 // - with exact lanes, masks here that are data there (see merge_tag): their bits.
 // With `emitting` false, only whether there are any.
 bool emit_join_conversions(Translator& t, s32 next, bool emitting) {
@@ -663,7 +664,8 @@ bool emit_join_conversions(Translator& t, s32 next, bool emitting) {
     for (u32 r = 0; r < 128; r++) {
         if (!sgpr_live_in(t, (u32)next, r))
             continue;
-        if (join_converts(t.tags.sgpr[r]) && !heap_loaded(entry.sgpr[r])) {
+        if (join_converts(t.tags.sgpr[r]) && !heap_loaded(entry.sgpr[r]) &&
+            sgpr_value_live_in(t, (u32)next, r)) {
             any = true;
             if (emitting) {
                 t.needs_descriptor_info = true;

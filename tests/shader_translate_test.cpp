@@ -598,6 +598,24 @@ static void test_changed_descriptors() {
         a.end();
         CHECK(translate(a, info));
     }
+    // An image descriptor loaded on one path only keeps its heap address where the paths join, for the
+    // sample to take. One of its dwords read as a value there comes from the shadow.
+    for (u32 value = 0; value < 2; value++) {
+        Asm a = {};
+        load_descriptors(a, true);
+        a.sopc(SOPC_CMP_EQ_U32, 0, ZERO);
+        a.sopp(SOPP_CBRANCH_SCC0, 8);
+        for (u32 i = 0; i < 8; i++)
+            a.sop2(SOP2_LSHL_B32, 8 + i, 0, ZERO + 1);
+        if (value)
+            a.sop2(SOP2_LSHL_B32, 30, 9, ZERO + 1);
+        else
+            sample(a, 16);
+        a.end();
+        CHECK(translate(a, info));
+        CHECK(hlsl_has("s9 = g_descriptor_info.Load(shadow_at(s9))") == (value != 0));
+        CHECK(!hlsl_has("s8 = g_descriptor_info.Load(shadow_at(s8))"));
+    }
     {
         Asm a = {};
         load_descriptors(a, true);

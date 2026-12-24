@@ -304,6 +304,8 @@ struct Translator {
     u8* xor_swap_role;     // per-instruction: a XorSwapRole
     // SGPRs each block may read before writing them (directly or in blocks after it).
     u64 (*live_in)[2];
+    // Those of them it may read as plain values (see analyze_liveness).
+    u64 (*value_live_in)[2];
     TagState tags;   // tags before the instruction being emitted
     u32 inst_offset; // the instruction being emitted, for messages
     u32 inst_index;  // and its index in the program
@@ -520,6 +522,7 @@ bool wave64_upper_read(const Translator& t, u32 index, UpperLaneRead* out);
 // `entry` as a mask converted to its bits (see merge_tag in translate.cpp).
 bool edge_converts(const Translator& t, Tag out, Tag entry);
 bool sgpr_live_in(const Translator& t, u32 block, u32 reg);
+bool sgpr_value_live_in(const Translator& t, u32 block, u32 reg);
 // Exact lanes: whether an SGPR holds data that reads the same as a mask (all bits clear or set).
 bool sgpr_neutral(const TagState& s, u32 reg);
 bool picks_registers_at_run_time(RdnaOp op);
