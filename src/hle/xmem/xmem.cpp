@@ -6,6 +6,7 @@
 #include "common/log.h"
 #include "core/console_profile.h"
 #include "core/memory.h"
+#include "core/title.h"
 #include "hle/hle.h"
 #include "hle/xmem/xmem.h"
 #include "hle/xmem/xmem_defs.h"
@@ -263,8 +264,9 @@ static BOOL WINAPI XMemTransferMemory(DWORD type, SIZE_T size) {
 // --- default allocator -------------------------------------------------------------------------
 //
 // Heap memory goes to the process heap with an alignment header. Graphics memory gets GPU-visible ranges of
-// its own, except smaller blocks, which share slabs: titles make thousands (a buffer of a few vertices each,
-// the textures and meshes of a scene).
+// its own, except smaller blocks of titles of the first Xbox One system layer, which share slabs: they make
+// thousands (a buffer of a few vertices each, the textures and meshes of a scene). Other titles have
+// allocators of their own over large ranges, and a range per block keeps what root views reach to the block.
 
 struct HeapBlockHeader {
     void* raw;
@@ -283,6 +285,7 @@ struct Slab {
     u32 free_count;
     bool gpu_32bit;
     u64 used[SLAB_BLOCKS_MAX / 64]; // a bit per block
+    u64 dirty[SLAB_BLOCKS_MAX / 64]; // and for those used before: new memory is zero, as ranges are
 };
 
 static SRWLOCK g_slab_lock = SRWLOCK_INIT;
@@ -322,6 +325,7 @@ static Slab* new_slab(u32 block_size, bool gpu_32bit) {
 
 static void* slab_alloc(u32 block_size, bool gpu_32bit) {
     void* p = nullptr;
+    bool dirty = false;
     AcquireSRWLockExclusive(&g_slab_lock);
     Slab* s = g_slabs;
     while (s && (!s->free_count || s->block_size != block_size || s->gpu_32bit != gpu_32bit))
@@ -332,10 +336,14 @@ static void* slab_alloc(u32 block_size, bool gpu_32bit) {
         while (!_BitScanForward64(&bit, ~s->used[word])) // a free one is there, below the block count
             word++;
         s->used[word] |= 1ull << bit;
+        dirty = s->dirty[word] >> bit & 1;
+        s->dirty[word] |= 1ull << bit;
         s->free_count--;
         p = s->memory + (usize)(word * 64 + bit) * s->block_size;
     }
     ReleaseSRWLockExclusive(&g_slab_lock);
+    if (dirty)
+        memset(p, 0, block_size);
     return p;
 }
 
@@ -380,7 +388,8 @@ static void* WINAPI XMemAllocDefault(SIZE_T size, ULONGLONG attributes) {
         return p;
     }
 
-    u32 block_size = xalloc_page_size_code(attributes) == XALLOC_PAGE_2M ? 0 : slab_block_size(size, align);
+    bool slabs = g_title.kernelx && xalloc_page_size_code(attributes) != XALLOC_PAGE_2M;
+    u32 block_size = slabs ? slab_block_size(size, align) : 0;
     if (block_size)
         return slab_alloc(block_size, xalloc_32bit_gpu(attributes));
 
