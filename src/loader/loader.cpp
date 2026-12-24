@@ -6,6 +6,7 @@
 #include "common/log.h"
 #include "common/str.h"
 #include "common/thread_slot.h"
+#include "core/title.h"
 #include "core/vfs.h"
 #include "hle/hle.h"
 #include "loader/crash.h"
@@ -50,7 +51,7 @@ void Loader::init(const wchar_t* title_dir) {
     if (GetModuleFileNameW(nullptr, self, ARRAY_COUNT(self))) {
         wchar_t exe_dir[MAX_PATH];
         path_dir_w(exe_dir, ARRAY_COUNT(exe_dir), self);
-        m_tls_donors.init(exe_dir);
+        m_tls_donors.init(exe_dir, g_title.kernelx);
     } else {
         LOG_E("loader", "cannot locate the executable directory for the TLS donors (error %lu)", GetLastError());
     }

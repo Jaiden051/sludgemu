@@ -31,7 +31,7 @@ static void test_fit_check() {
 static void test_staged_donors() {
     // Two slots prove the per-copy slots are distinct, which is what makes the pool work at all.
     TlsDonorPool pool;
-    pool.init(g_exe_dir);
+    pool.init(g_exe_dir, true);
     u32 slot_a = 0, slot_b = 0, capacity_a = 0, capacity_b = 0;
     CHECK(pool.acquire(0, 0, &slot_a, &capacity_a));
     CHECK(pool.acquire(0, 0, &slot_b, &capacity_b));
@@ -151,7 +151,7 @@ void test_tls_donor() {
     // A pool initialised once, like the loader's: slots come out in order, are all distinct, and
     // run out at the last staged copy instead of pretending there is a donor where there is none.
     TlsDonorPool pool;
-    pool.init(g_exe_dir);
+    pool.init(g_exe_dir, true);
     test_new_thread_blocks(pool);
     u32 slots[16];
     u32 capacity = 0, count = 0;

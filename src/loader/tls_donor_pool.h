@@ -23,7 +23,9 @@ public:
 
     // exe_dir: directory holding sludgemu.exe and the staged sludgemu_tls_donor_<n>.dll copies.
     // Loads the copies now, so later acquires never call the native loader.
-    void init(const wchar_t* exe_dir);
+    // Every thread has a block of each donor loaded, so the last, large one is only for titles that ask for
+    // it.
+    void init(const wchar_t* exe_dir, bool large);
 
     // The first free donor whose reserve holds a template of this size: its static TLS slot and the
     // reserve size the caller may fill.

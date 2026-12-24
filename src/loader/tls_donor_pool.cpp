@@ -24,12 +24,12 @@ bool TlsDonorPool::copy_template(u32 slot, u32 capacity, const u8* tmpl, u32 tmp
     return true;
 }
 
-void TlsDonorPool::init(const wchar_t* exe_dir) {
+void TlsDonorPool::init(const wchar_t* exe_dir, bool large) {
     if (m_dir[0] || !exe_dir || !exe_dir[0])
         return;
     str_copy_w(m_dir, MAX_PATH, exe_dir);
 
-    for (u32 i = 0; i < k_max_slots; i++) {
+    for (u32 i = 0; i < (large ? k_max_slots : k_max_slots - 1); i++) {
         wchar_t path[MAX_PATH];
         _snwprintf(path, MAX_PATH, L"%s\\sludgemu_tls_donor_%u.dll", m_dir, i);
         path[MAX_PATH - 1] = 0;

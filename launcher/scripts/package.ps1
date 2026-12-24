@@ -96,7 +96,8 @@ $requiredDlls = @(
     "sludgemu_tls_donor_4.dll",
     "sludgemu_tls_donor_5.dll",
     "sludgemu_tls_donor_6.dll",
-    "sludgemu_tls_donor_7.dll"
+    "sludgemu_tls_donor_7.dll",
+    "sludgemu_tls_donor_8.dll"
 )
 $requiredAgility = @(
     "D3D12Core.dll",
