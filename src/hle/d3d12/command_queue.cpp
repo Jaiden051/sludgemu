@@ -263,7 +263,7 @@ static bool run_uploads_on_tile_queue(bool try_only = false, bool* ran = nullptr
                         "TextureUpload");
         return true;
     }
-    g_uploads.lists.type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    g_uploads.lists.type = queue->GetDesc().Type;
     g_uploads.lists.name = "texture uploads";
     g_uploads.scratch.slot = g_uploads.staging.slot = slot;
     g_uploads.staging.upload = true;

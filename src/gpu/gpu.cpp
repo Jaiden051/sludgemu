@@ -640,10 +640,14 @@ static void watch_for_removal(ID3D12Device* device) {
 
 static u64 driver_fingerprint_locked();
 
+static bool is_nvidia(IDXGIAdapter* adapter) {
+    DXGI_ADAPTER_DESC desc;
+    return SUCCEEDED(adapter->GetDesc(&desc)) && desc.VendorId == 0x10DE;
+}
+
 // A device on a hardware adapter.
 static HRESULT make_device(IDXGIAdapter* adapter, ID3D12Device13** device) {
-    DXGI_ADAPTER_DESC desc;
-    if (SUCCEEDED(adapter->GetDesc(&desc)) && desc.VendorId == 0x10DE) // NVIDIA: reads its cache in here
+    if (is_nvidia(adapter)) // reads its cache in here
         driver_cache_pages_start();
     return D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_1, IID_PPV_ARGS(device));
 }
@@ -1452,7 +1456,8 @@ ID3D12Fence* gpu_queue_fence(u32 slot) {
 
 static BOOL CALLBACK create_tile_queue(PINIT_ONCE, void*, void**) {
     ID3D12Device13* device = gpu_device();
-    D3D12_COMMAND_QUEUE_DESC desc = {D3D12_COMMAND_LIST_TYPE_COMPUTE};
+    D3D12_COMMAND_QUEUE_DESC desc = {g_adapter && is_nvidia(g_adapter) ? D3D12_COMMAND_LIST_TYPE_COMPUTE
+                                                                       : D3D12_COMMAND_LIST_TYPE_DIRECT};
     ID3D12CommandQueue* queue = nullptr;
     if (!device || FAILED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue)))) {
         LOG_E("gpu", "cannot create the tile queue; textures can't have tiles of their own");

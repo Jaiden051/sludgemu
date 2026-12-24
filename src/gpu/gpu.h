@@ -137,8 +137,9 @@ ID3D12Fence* gpu_queue_fence(u32 slot);
 // exact: work is either counted before a tile queue submission (and so in every retire point taken after
 // it), or waits for it. A tile freed after the submission unmapping it (gpu_tiles_free) is then reused only
 // once the work counted before finished, and work counted later can't reach it through the old mapping.
-// The tile queue is a compute queue: on NVIDIA those run in the GPU context of the title's graphics, a direct
-// queue in one of its own, which the GPU stops the title's work to switch to.
+// On NVIDIA the tile queue is a compute queue: those run in the GPU context of the title's graphics, a direct
+// queue in one of its own, which the GPU stops the title's work to switch to. Elsewhere it is a direct queue:
+// on AMD, frames measured longer with it a compute queue. Its lists are of the type its description gives.
 ID3D12CommandQueue* gpu_tile_queue();
 u32 gpu_tile_queue_slot();
 void gpu_queue_follow_tiles(u32 slot);
