@@ -45,15 +45,14 @@ static volatile long g_deferred, g_oom_retries, g_oom_failed;
 static long g_reported[3];
 static volatile LONG64 g_report_ms;
 
-// The commit the system can still give: the driver's compilers commit far more than they touch, and a
-// system out of commit fails every allocation, the title's too. Free RAM isn't counted: Windows pages
-// rather than fails, and a title holding most of the RAM would leave too few compiles running for what it
-// waits on. Unlimited when Windows doesn't tell (every compile starts then, as before admission).
-static u64 available_memory() {
+// Commit protects against allocation failure. Physical room also matters: concurrent driver
+// compiles can page one another out even with many GiB of commit left. The gate still admits
+// one job and lets an older held dispatch pass it. OOM recovery specifically tests commit.
+static u64 available_memory(bool compiling) {
     MEMORYSTATUSEX m = {sizeof(m)};
     if (!GlobalMemoryStatusEx(&m))
         return ~0ull;
-    return m.ullAvailPageFile;
+    return compiling ? pipeline_compile_available(m.ullAvailPageFile, m.ullAvailPhys) : m.ullAvailPageFile;
 }
 
 // A low-rate line, only when a count moved: one thread reports, the others go on.
@@ -111,7 +110,7 @@ void pipeline_compile_begin(u64 reserve, u32 (*priority)(void* context, u64* ran
             counted = true;
         }
         u32 others = g_wanted_waiting - (counted ? 1 : 0);
-        u64 available = available_memory();
+        u64 available = available_memory(true);
         if (pipeline_compile_admissible(available, g_running, g_reserved, reserve, now, rank, others,
                                         oldest_held(), g_past_memory)) {
             past = g_running != 0 && !pipeline_compile_fits(available, g_reserved, reserve, now);
@@ -174,7 +173,7 @@ void pipeline_compile_wait_after_oom() {
         if (waited >= OOM_RETRY_MAX_MS)
             break;
         if (waited >= OOM_RETRY_DELAY_MS &&
-            (g_ended != ended || available_memory() >= PIPELINE_COMPILE_FLOOR + PIPELINE_COMPILE_RESERVE))
+            (g_ended != ended || available_memory(false) >= PIPELINE_COMPILE_FLOOR + PIPELINE_COMPILE_RESERVE))
             break;
         u64 left = (waited < OOM_RETRY_DELAY_MS ? OOM_RETRY_DELAY_MS : OOM_RETRY_MAX_MS) - waited;
         SleepConditionVariableSRW(&g_changed, &g_lock, (DWORD)(left < RECHECK_MS ? left : RECHECK_MS), 0);

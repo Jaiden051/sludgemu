@@ -4,7 +4,7 @@
 // are made on several worker threads at once (background builders, and burst workers while the title waits).
 // On a cold cache that ran the system down to about 2 GB of free RAM: pipeline creation then failed with
 // E_OUTOFMEMORY, and the driver itself crashed inside its compiler. So a compile starts only while the
-// commit left after a reserve for it and those already running stays above a floor; one that doesn't fit
+// commit and physical memory left after reserving for it and running jobs stay above a floor; one that doesn't fit
 // waits (it is deferred, never failed) until a running compile ends or memory frees up. One compile may
 // always run, so nothing starves; compiles something waits for (a draw, a dispatch) go before those made
 // ahead. Compiles queues hold work back for (deferred dispatches: the title's GPU work stands still until
@@ -20,7 +20,7 @@
 
 #include "common/types.h"
 
-// Commit kept free for everything else (the title, the system) while compiles run: less of it for what the
+// Memory kept free for everything else (the title, the system) while compiles run: less of it for what the
 // title waits for. A title in play may leave less than the floor for compiles made ahead all along: its
 // draws' compiles would run one at a time then, each draw given up on before its turn came.
 #define PIPELINE_COMPILE_FLOOR        GiB(2)
@@ -45,12 +45,16 @@ enum CompilePriority : u32 {
 // leaves room for others); compute ones' don't (small programs may take a gigabyte): the whole reserve.
 u64 pipeline_compile_reserve(bool compute, u64 dxil_bytes);
 
-// Whether `available` bytes of commit leave the floor for `priority` after `reserved` bytes for the compiles
+inline u64 pipeline_compile_available(u64 commit, u64 physical) {
+    return commit < physical ? commit : physical;
+}
+
+// Whether `available` bytes leave the floor for `priority` after `reserved` bytes for the compiles
 // running and `reserve` for one more.
 bool pipeline_compile_fits(u64 available, u64 reserved, u64 reserve, u32 priority);
 
 // The decision: whether a compile of `priority` (`rank`: for COMPILE_HELD, when its hold began; smaller is
-// older) taking `reserve` may start with `available` bytes of commit free, `running` compiles under way
+// older) taking `reserve` may start with `available` bytes free, `running` compiles under way
 // (`reserved` bytes for them together), `others_wanted`
 // other compiles something waits for deferred (those made ahead yield to them), `oldest_held` the rank of
 // the oldest COMPILE_HELD compile running (PIPELINE_NO_HELD_RANK if none) and `past_memory` compiles

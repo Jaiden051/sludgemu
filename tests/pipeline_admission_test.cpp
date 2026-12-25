@@ -10,6 +10,15 @@ void test_pipeline_admission() {
                                       PIPELINE_NO_HELD_RANK, 0));
     CHECK(pipeline_compile_admissible(MiB(100), 0, 0, reserve, COMPILE_WANTED, PIPELINE_NO_HELD_RANK, 0,
                                       PIPELINE_NO_HELD_RANK, 0));
+    // A large page file doesn't buy physical room for another driver compiler. A queue
+    // front can still pass a speculative job, but a second bypass must wait.
+    const u64 tight = pipeline_compile_available(GiB(23), MiB(651));
+    CHECK(!pipeline_compile_admissible(tight, 1, reserve, reserve, COMPILE_WANTED, PIPELINE_NO_HELD_RANK,
+                                       0, PIPELINE_NO_HELD_RANK, 0));
+    CHECK(pipeline_compile_admissible(tight, 1, reserve, reserve, COMPILE_HELD, 0, 0, PIPELINE_NO_HELD_RANK, 0));
+    CHECK(!pipeline_compile_admissible(tight, 2, 2 * reserve, reserve, COMPILE_HELD, 1, 0, 0, 1));
+    CHECK(!pipeline_compile_fits(pipeline_compile_available(GiB(2), GiB(16)), reserve, reserve, COMPILE_WANTED));
+    CHECK(pipeline_compile_fits(pipeline_compile_available(GiB(16), GiB(3)), reserve, reserve, COMPILE_WANTED));
     // A second needs the floor left after the first one's reserve.
     CHECK(pipeline_compile_admissible(GiB(4), 1, reserve, reserve, COMPILE_AHEAD, PIPELINE_NO_HELD_RANK, 0,
                                       PIPELINE_NO_HELD_RANK, 0));
