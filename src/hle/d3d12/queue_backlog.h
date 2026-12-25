@@ -55,6 +55,12 @@ struct BacklogOp {
     PresentPlane planes[PRESENT_MAX_PLANES]; // PRESENT: textures referenced
 };
 
+// Only translated work needs title page preparation and descriptor fills. A fence write or
+// count before it must be able to reach the queue without acquiring those dependencies.
+inline bool backlog_uses_title_resources(const BacklogOp& op) {
+    return op.kind == BACKLOG_DEFERRED || (op.kind == BACKLOG_EXECUTE && op.count && !op.internal);
+}
+
 // Whether a held-back op may depend on texture uploads that did not already run before it was
 // queued. The release-generation comparison is the fast hint (0 means unsynced: always upload);
 // pending_fn is the ground truth behind it (dirty or removed textures, due unmaps) and is only
@@ -62,9 +68,7 @@ struct BacklogOp {
 inline bool backlog_op_uploads_needed(const BacklogOp& op, bool copy_queue,
                                       bool device_writes_outstanding, u64 release_gen_now,
                                       bool (*pending_fn)(void*), void* pending_ctx) {
-    if (copy_queue || op.internal)
-        return false;
-    if (!((op.kind == BACKLOG_EXECUTE && op.count > 0) || op.kind == BACKLOG_DEFERRED))
+    if (copy_queue || !backlog_uses_title_resources(op))
         return false;
     if (device_writes_outstanding)
         return true;

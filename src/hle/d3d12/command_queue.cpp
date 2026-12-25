@@ -183,14 +183,11 @@ static struct {
 static volatile LONG64 g_uploads_trim_ms = 0;
 
 // Uploads what texture_sync holds on the tile queue. False if there is no tile queue (the caller uploads on
-// its own queue then). When `ran` is non-null, `*ran` is true if uploads were drained (or nothing was
-// pending). When `all_drained_out` is non-null, `*all_drained_out` is true only if all pending uploads were
+// its own queue then). When supplied, `*all_drained_out` is true only if all pending uploads were
 // completely drained (not waiting for device writes and not skipped due to `try_only` lock contention).
 // A caller that just polled can skip the initial probe, never the recheck under the lock.
-static bool run_uploads_on_tile_queue(bool try_only = false, bool* ran = nullptr,
-                                      bool* all_drained_out = nullptr, bool pending = false) {
-    if (ran)
-        *ran = false;
+static bool run_uploads_on_tile_queue(bool try_only = false, bool* all_drained_out = nullptr,
+                                      bool pending = false) {
     if (all_drained_out)
         *all_drained_out = false;
     ID3D12CommandQueue* queue = gpu_tile_queue();
@@ -213,8 +210,6 @@ static bool run_uploads_on_tile_queue(bool try_only = false, bool* ran = nullptr
                 ReleaseSRWLockExclusive(&g_uploads.lock);
             }
         }
-        if (ran)
-            *ran = true;
         if (all_drained_out)
             *all_drained_out = true;
         return true;
@@ -238,8 +233,6 @@ static bool run_uploads_on_tile_queue(bool try_only = false, bool* ran = nullptr
     // every texture write that happened-before our submission is already uploaded on the tile queue.
     if (g_uploads.done_gen >= my_req) {
         ReleaseSRWLockExclusive(&g_uploads.lock);
-        if (ran)
-            *ran = true;
         if (all_drained_out)
             *all_drained_out = true;
         if (tu0)
@@ -254,8 +247,6 @@ static bool run_uploads_on_tile_queue(bool try_only = false, bool* ran = nullptr
         if (batch_req > g_uploads.done_gen)
             g_uploads.done_gen = batch_req;
         ReleaseSRWLockExclusive(&g_uploads.lock);
-        if (ran)
-            *ran = true;
         if (all_drained_out)
             *all_drained_out = true;
         if (tu0)
@@ -302,8 +293,6 @@ static bool run_uploads_on_tile_queue(bool try_only = false, bool* ran = nullptr
     gpu_ring_trim(&g_uploads.staging);
     ReleaseSRWLockExclusive(&g_uploads.lock);
     console_memory_check(); // textures made meanwhile, tiles mapped now
-    if (ran)
-        *ran = true;
     if (tu0)
         prof_record(PROF_TEXTURE_UPLOAD, prof_qpc_to_us(prof_now_qpc() - tu0), source_count, "d3d12",
                     "TextureUpload");
@@ -357,7 +346,7 @@ static void drain_wake_uploads(PassFn pass) {
 // Queue lock held.
 static void follow_fills(ID3D12CommandQueue* desktop) {
     if (console_descriptor_fills_waiting() && texture_sync_pending())
-        run_uploads_on_tile_queue(false, nullptr, nullptr, true);
+        run_uploads_on_tile_queue(false, nullptr, true);
     console_descriptor_follow_fills(desktop);
 }
 
@@ -408,7 +397,7 @@ static void run_execute_batch(BacklogOp* const* ops, u32 op_count, void* ctx_ptr
     bool pt_epoch_known = true;
     for (u32 i = 0; i < op_count; i++) {
         const BacklogOp& op = *ops[i];
-        if (op.count && !op.internal) {
+        if (backlog_uses_title_resources(op)) {
             any_non_internal = true;
             if (!op.pt_epoch)
                 pt_epoch_known = false;
@@ -427,7 +416,7 @@ static void run_execute_batch(BacklogOp* const* ops, u32 op_count, void* ctx_ptr
         bool ran = false;
         drain_wake_uploads([&] { ran = run_uploads_on_tile_queue(false); });
         ctx->uploaded = ran;
-    } else if (texture_sync_wake_urgent_count()) {
+    } else if (any_non_internal && texture_sync_wake_urgent_count()) {
         drain_wake_uploads([&] { run_uploads_on_tile_queue(false); });
     }
     u64 final_number = ops[op_count - 1]->number;
@@ -475,7 +464,8 @@ static void run_op(BacklogOp& op, void* ctx_ptr) {
         bool ran = false;
         drain_wake_uploads([&] { ran = run_uploads_on_tile_queue(false); });
         ctx->uploaded = ran;
-    } else if (texture_sync_wake_urgent_count()) {
+    } else if ((op.kind == BACKLOG_DEFERRED || op.kind == BACKLOG_PRESENT) &&
+               texture_sync_wake_urgent_count()) {
         // An earlier capped pass (or the wakeup try-pass) left wake-urgent entries:
         // ctx->uploaded only proves a pass ran, not that it drained. This op must not
         // execute ahead of them.
@@ -621,24 +611,15 @@ static void backlog_run(ConsoleCommandQueue* self, bool uploads_done = false) {
         prof_record(PROF_BACKLOG_RUN, prof_qpc_to_us(prof_now_qpc() - t0), before, "d3d12", "BacklogRun");
 }
 
-// Checks under shared lock whether the queue's ready backlog prefix actually contains an execute/deferred
-// op that requires texture uploads, avoiding speculative upload lock contention for unready or signal/wait
-// ops.
+// Only pre-drain for the ready head. Looking ahead to a later consumer can strand a signal
+// needed by another queue behind unrelated streaming work. Recheck under the queue lock:
+// another drain can replace the head while the speculative upload runs.
 static bool backlog_needs_uploads_shared(ConsoleCommandQueue* self) {
     if (self->type == D3D12_COMMAND_LIST_TYPE_COPY || *(volatile u32*)&self->backlog.count == 0)
         return false;
-    bool need = false;
     AcquireSRWLockShared(&self->lock);
-    const QueueBacklog& b = self->backlog;
-    for (u32 i = 0; i < b.count; i++) {
-        const BacklogOp& op = b.ops[(b.first + i) % b.capacity];
-        if (!op_ready(op, self))
-            break;
-        if (backlog_op_needs_uploads(self, op)) {
-            need = true;
-            break;
-        }
-    }
+    const BacklogOp* head = backlog_front(&self->backlog);
+    bool need = head && op_ready(*head, self) && backlog_op_needs_uploads(self, *head);
     ReleaseSRWLockShared(&self->lock);
     return need;
 }
@@ -647,12 +628,11 @@ static bool backlog_needs_uploads_shared(ConsoleCommandQueue* self) {
 static void CALLBACK backlog_wakeup(void* context, BOOLEAN) {
     ConsoleCommandQueue* self = (ConsoleCommandQueue*)context;
     int own_priority = cpu_begin_work_for(self->submit_priority);
-    bool ran = false;
     if (backlog_needs_uploads_shared(self) && texture_sync_pending())
-        run_uploads_on_tile_queue(true, &ran, nullptr, true);
+        run_uploads_on_tile_queue(true, nullptr, true);
     AcquireSRWLockExclusive(&self->lock);
     disarm_if_fired(self->backlog);
-    backlog_run(self, ran);
+    backlog_run(self);
     ReleaseSRWLockExclusive(&self->lock);
     cpu_end_work_for(own_priority);
 }
@@ -873,7 +853,7 @@ static void upload_textures(ConsoleCommandQueue* self) {
     if (!texture_sync_pending())
         return;
     // Not held back with the queue's work: the tile queue waits for none of it.
-    if (run_uploads_on_tile_queue(false, nullptr, nullptr, true))
+    if (run_uploads_on_tile_queue(false, nullptr, true))
         return;
     if (self->type == D3D12_COMMAND_LIST_TYPE_COPY)
         return; // its lists can't detile
@@ -924,6 +904,7 @@ static HRESULT WINAPI queue_copy_page_mappings_batch_x(ConsoleCommandQueue*, UIN
 // The lists of the next desktop submission, and the run they wait for (after_slot GPU_NO_QUEUE: none).
 struct SubmitBatch {
     ID3D12CommandList* lists[SUBMIT_BATCH];
+    ListRecording* owners[SUBMIT_BATCH];
     u32 count;
     u32 after_slot;
     u32 after_generation;
@@ -937,6 +918,14 @@ static u64 flush(ConsoleCommandQueue* self, SubmitBatch* b, u64 last, bool* pt_s
         return last;
     u64 number = submit(self, b->count, b->lists, b->after_slot, b->after_generation, b->after, b->upload_gen,
                         false, pt_synced);
+    // Replay waits for the last batch containing this recording, not unrelated lists after
+    // a queue wait. A reserved batch counts too: its fence cannot pass until it is handed.
+    for (u32 i = 0; i < b->count; i++) {
+        ListRecording* owner = b->owners[i];
+        owner->submitted_slot = self->slot;
+        owner->submitted_generation = self->generation;
+        owner->submitted_number = number;
+    }
     b->count = 0;
     b->after_slot = GPU_NO_QUEUE;
     return number;
@@ -1031,14 +1020,12 @@ static void execute_lists(ConsoleCommandQueue* self, UINT count, ListRecording* 
         if (!list)
             continue;
         target_tiles_follow(list);
-        for (UINT k = 0; k < i; k++) {
-            if (lists[k] != list)
-                continue;
-            last = flush(self, &b, last, &pt_synced);
-            list->submitted_slot = self->slot;
-            list->submitted_generation = self->generation;
-            list->submitted_number = last;
-            break;
+        // A repeated recording still in the open batch needs its own completion point.
+        for (u32 k = 0; k < b.count; k++) {
+            if (b.owners[k] == list) {
+                last = flush(self, &b, last, &pt_synced);
+                break;
+            }
         }
         if (list->submitted_slot != GPU_NO_QUEUE &&
             !gpu_queue_reached(list->submitted_slot, list->submitted_generation, list->submitted_number)) {
@@ -1081,8 +1068,10 @@ static void execute_lists(ConsoleCommandQueue* self, UINT count, ListRecording* 
             if (b.count == SUBMIT_BATCH)
                 last = flush(self, &b, last, &pt_synced);
             // A part that didn't close would remove the device (logged at Close).
-            if (seg.closed && !seg.empty)
+            if (seg.closed && !seg.empty) {
+                b.owners[b.count] = list;
                 b.lists[b.count++] = seg.list;
+            }
             if (s + 1 == list->segment_count)
                 break;
             if (seg.sync == LIST_SYNC_WAIT) {
@@ -1132,9 +1121,7 @@ static void execute_lists(ConsoleCommandQueue* self, UINT count, ListRecording* 
                 gpu_directory_release_structure_view(bs.old_view);
                 bs.old_view = 0; // a list run again changes the entries to what they are already
             }
-            lists[i]->submitted_slot = self->slot;
-            lists[i]->submitted_generation = self->generation;
-            lists[i]->submitted_number = submission;
+            // Reset/parking still covers the full call, including deferred work.
             if (held_back) {
                 if (!lists[i]->held_back) {
                     lists[i]->held_back = true;
@@ -1208,14 +1195,14 @@ static GroupPreparation prepare_group(const QueueCall* calls, u32 count) {
     }
     // Copy queues too: a load left waiting would run after their copies into its texture, and undo them.
     group.upload_gen = texture_sync_release_gen();
-    if (run_uploads_on_tile_queue(false, nullptr, &group.uploads_drained)) {
+    if (run_uploads_on_tile_queue(false, &group.uploads_drained)) {
         group.uploads_done = true;
         // A pass uploads a budget's worth. What the title wrote before these submissions is in memory
         // for their work on console, whatever the GPU reads it through (bindless reads included, which
         // no table mirror wakes): passes go on while they make progress. What is still being written
         // (device writes) or written meanwhile stays for later submissions.
         for (u32 prev = texture_sync_dirty_count(); !group.uploads_drained && prev;) {
-            run_uploads_on_tile_queue(false, nullptr, &group.uploads_drained);
+            run_uploads_on_tile_queue(false, &group.uploads_drained);
             u32 now = texture_sync_dirty_count();
             if (now >= prev)
                 break;

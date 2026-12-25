@@ -45,6 +45,10 @@ u32 backlog_coalesce_execute_count(const QueueBacklog* b, bool (*ready)(const Ba
         const BacklogOp* op = backlog_peek(b, run);
         if (op->kind != BACKLOG_EXECUTE || !ready(*op, context))
             break;
+        // Don't pull a dependency backwards across an independent prefix. The reverse is
+        // fine: a trailing count or fence write already follows the translated work.
+        if (!backlog_uses_title_resources(*first) && backlog_uses_title_resources(*op))
+            break;
         if (op->number < last_number)
             break;
         if (total_lists + op->count > BACKLOG_LISTS)

@@ -941,6 +941,25 @@ static void test_backlog_coalesce_execute() {
         backlog_free(&b);
     }
 
+    // A held fence write and count can finish even when the next draw needs a page upload.
+    {
+        QueueBacklog b = {};
+        CoalesceFakeCtx c = {};
+        for (u32 i = 1; i <= 4; i++) {
+            BacklogOp* op = backlog_push(&b);
+            op->kind = BACKLOG_EXECUTE;
+            op->number = i;
+            op->internal = i == 1;
+            op->count = i == 2 ? 0 : 1;
+            op->lists[0] = fake_list_ptr(i);
+        }
+        CHECK(!backlog_run_ready_batched(&b, coalesce_fake_ready, coalesce_fake_exec_batch, coalesce_fake_run,
+                                         coalesce_fake_on_pop, &c));
+        CHECK(c.batch_calls == 2 && c.batch_final_numbers[0] == 2 && c.batch_final_numbers[1] == 4);
+        CHECK(c.batch_list_counts[0] == 1 && c.batch_list_counts[1] == 2 && c.popped_total == 4);
+        backlog_free(&b);
+    }
+
     // 2. Stops at unready BACKLOG_EXECUTE op and returns it; resumes once ready.
     {
         QueueBacklog b = {};

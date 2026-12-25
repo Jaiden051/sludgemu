@@ -65,6 +65,9 @@
 #include "gpu/page_tables.h"
 #include "gpu/texture_untile.h"
 #include "gpu/tile_pool.h"
+#include "hle/d3d12/d3d12_objects.h"
+#include "hle/d3d12/submit_group.h"
+#include "loader/stubs.h"
 #include "test.h"
 
 int g_failures = 0;
@@ -3050,6 +3053,71 @@ static void run_parallel_submissions(ID3D12Device* device) {
     }
 }
 
+// A and the first part of B run together. B's tail waits for a CPU signal. Replaying A
+// on a second queue must finish without that signal, even though both came in one call.
+static void test_replay_prefix(ID3D12Device13* device) {
+    stubs_init(false);
+    console_descriptor_heap_init();
+    console_command_queue_init();
+    ConsoleDevice console = {};
+    console.desktop = device;
+    D3D12_COMMAND_QUEUE_DESC desc = {D3D12_COMMAND_LIST_TYPE_DIRECT};
+    ConsoleCommandQueue* queues[2] = {};
+    for (auto& queue : queues) {
+        if (FAILED(console_create_command_queue(&console, &desc, __uuidof(ID3D12CommandQueue),
+                                                (void**)&queue)) || queue->slot == GPU_NO_QUEUE)
+            FATAL("cannot create replay queue");
+    }
+    ID3D12Fence* gate = nullptr;
+    if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate))))
+        FATAL("cannot create replay gate");
+    Recorder recordings[3] = {};
+    ListSegment segments[3] = {};
+    for (u32 i = 0; i < ARRAY_COUNT(segments); i++) {
+        if (!make_recorder(device, &recordings[i]) ||
+            FAILED(recordings[i].list->QueryInterface(IID_PPV_ARGS(&segments[i].list))))
+            FATAL("cannot record replay segment");
+        segments[i].closed = true;
+    }
+    segments[1].sync = LIST_SYNC_WAIT;
+    segments[1].fence = gate;
+    segments[1].value = 1;
+    ListRecording a = {}, b = {};
+    a.refs = 1;
+    b.refs = 1;
+    a.segments = segments;
+    a.segment_count = 1;
+    b.segments = segments + 1;
+    b.segment_count = 2;
+    a.submitted_slot = b.submitted_slot = GPU_NO_QUEUE;
+    ConsoleCommandList first = {}, second = {};
+    first.work = &a;
+    second.work = &b;
+    ConsoleCommandList* lists[] = {&first, &second};
+    using Execute = void(WINAPI*)(ConsoleCommandQueue*, UINT, ConsoleCommandList* const*);
+    auto execute = (Execute)queues[0]->header.function_table[10];
+    execute(queues[0], 2, lists);
+    execute(queues[1], 1, lists);
+    submit_group_finish();
+    CHECK(a.refs == 1 && b.refs == 1);
+    GpuRetirePoint all = {};
+    gpu_retire_point(&all);
+    GpuRetirePoint replay = all;
+    CHECK(!gpu_queue_executed(b.submitted_slot, b.submitted_generation, b.submitted_number));
+    replay.after[queues[0]->slot] = 0;
+    CHECK(replay.after[queues[1]->slot] != 0);
+    CHECK(gpu_retire_point_wait(replay, GetTickCount64() + WAIT_MS) == GpuWaitResult::Complete);
+    CHECK(SUCCEEDED(gate->Signal(1)));
+    CHECK(gpu_retire_point_wait(all, GetTickCount64() + WAIT_MS) == GpuWaitResult::Complete);
+    for (auto queue : queues)
+        console_release(queue);
+    for (u32 i = 0; i < ARRAY_COUNT(segments); i++) {
+        segments[i].list->Release();
+        free_recorder(&recordings[i]);
+    }
+    gate->Release();
+}
+
 int main(int argc, char** argv) {
     bool tile_reclaim = false;
     test_fail_page = argc == 2 && strcmp(argv[1], "--fail-page") == 0;
@@ -3462,6 +3530,8 @@ int main(int argc, char** argv) {
     if (!run_pt_burst(device, queue, limits, BURST_PAGES_MAX, true))
         return 1;
     CHECK(on_taken_test_pt_lists(nullptr) <= max_lists);
+
+    test_replay_prefix(device);
 
     // --- removal ------------------------------------------------------------------------------------
 
