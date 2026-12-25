@@ -637,8 +637,52 @@ u32 book_recipe_warm_order(const PipelineBook* book, const WarmSet* done, u32* o
     return recipe_warm_order(book, book->recipes, done, out);
 }
 
-u32 book_undrawn_warm_order(const PipelineBook* book, const WarmSet* done, u32* out) {
-    return recipe_warm_order(book, book->undrawn, done, out);
+#define UNDRAWN_NEAR 16 // places in the order recorded, to either side
+
+u32 book_undrawn_warm_order(const PipelineBook* book, const WarmSet* done, u32* out, bool near_drawn) {
+    u32 count = recipe_warm_order(book, book->undrawn, done, out);
+    if (!near_drawn || !count)
+        return count;
+    u32 total = book->undrawn.count;
+    u64* keys = (u64*)malloc((usize)count * sizeof(u64)); // the distance, then the index
+    u32* distance = (u32*)malloc((usize)total * sizeof(u32));
+    bool* used_up = (bool*)malloc(total); // draws used all its programs: their recipes make those
+    if (!keys || !distance || !used_up) {
+        free(keys);
+        free(distance);
+        free(used_up);
+        return 0;
+    }
+    PipelineBook drawn = {}; // only the pairs of the drawn recipes
+    for (u32 i = 0; i < book->recipes.count; i++)
+        add_stages(&drawn, book->recipes[i]);
+    u32 from = UNDRAWN_NEAR;
+    for (u32 i = 0; i < total; i++) {
+        const BookRecipe& r = book->undrawn[i];
+        u32 programs = 0, used = 0;
+        for (u32 k = 0; k < 2; k++) {
+            programs += r.programs[k] != 0;
+            used += r.programs[k] && book_has_stage(&drawn, r.programs[k], r.signature);
+        }
+        used_up[i] = used == programs;
+        distance[i] = from = used ? 0 : from + 1;
+    }
+    book_free(&drawn);
+    for (u32 i = total - 1; i-- > 0;)
+        if (distance[i + 1] + 1 < distance[i])
+            distance[i] = distance[i + 1] + 1;
+    u32 kept = 0;
+    for (u32 i = 0; i < count; i++)
+        if (!used_up[out[i]] && distance[out[i]] <= UNDRAWN_NEAR)
+            keys[kept++] = (u64)distance[out[i]] << 32 | out[i];
+    if (kept)
+        qsort(keys, kept, sizeof(u64), compare_u64);
+    for (u32 i = 0; i < kept; i++)
+        out[i] = (u32)keys[i];
+    free(keys);
+    free(distance);
+    free(used_up);
+    return kept;
 }
 
 struct WarmRecord {

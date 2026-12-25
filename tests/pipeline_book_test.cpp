@@ -628,7 +628,8 @@ static void test_undrawn_recipes() {
     WarmSet done = {};
     u32 order[8];
     u32 expected[] = {0, 2}; // 1: its signature isn't stored
-    CHECK(book_undrawn_warm_order(&b, &done, order) == 2 && memcmp(order, expected, sizeof(expected)) == 0);
+    CHECK(book_undrawn_warm_order(&b, &done, order, false) == 2 &&
+          memcmp(order, expected, sizeof(expected)) == 0);
     CHECK(book_recipe_warm_order(&b, &done, order) == 2);
 
     // Written and read back, then carried to another generation's book, but for what that one has.
@@ -656,6 +657,18 @@ static void test_undrawn_recipes() {
     for (u32 i = 0; i < 1500; i++)
         all &= book_has_stage(&b, 5000 + i, 10) && book_has_stage(&b, 9000 + i, 10);
     CHECK(all && !book_has_stage(&b, 5000 + 1500, 10));
+    // Next to drawn ones: 201's pair was drawn (index 0), so what follows it is near, the nearest first. One
+    // of two programs drawn at index 1000: itself, then those to either side. All drawn at 1200: not itself.
+    u32* near_drawn = (u32*)malloc(b.undrawn.count * sizeof(u32));
+    CHECK(book_undrawn_warm_order(&b, &done, near_drawn, true) == 15);
+    CHECK(near_drawn[0] == 2 && near_drawn[14] == 16);
+    const BookRecipe half = b.undrawn[1000], whole = b.undrawn[1200];
+    book_merge_recipe(&b, recipe(8001, 10, half.programs[0], 201, 28, 0));
+    CHECK(book_undrawn_warm_order(&b, &done, near_drawn, true) == 15 + 33);
+    CHECK(near_drawn[0] == 1000 && near_drawn[1] == 999 && near_drawn[2] == 1001);
+    book_merge_recipe(&b, recipe(8002, 10, whole.programs[0], whole.programs[1], 28, 0));
+    CHECK(book_undrawn_warm_order(&b, &done, near_drawn, true) == 15 + 33 + 32);
+    free(near_drawn);
     book_free(&b);
 }
 

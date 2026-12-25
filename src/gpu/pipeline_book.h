@@ -186,8 +186,10 @@ u32 book_warm_order(const PipelineBook* book, const WarmSet* done, u32* out, boo
 // program and a stored root signature that aren't in `done`, in recording order (the first drawn first:
 // what a title draws soon after it starts). `out` holds as many as the book has recipes.
 u32 book_recipe_warm_order(const PipelineBook* book, const WarmSet* done, u32* out);
-// The same for the undrawn recipes, for a warm-up asked to make everything: indices into `undrawn`.
-u32 book_undrawn_warm_order(const PipelineBook* book, const WarmSet* done, u32* out);
+// The same for the undrawn recipes: indices into `undrawn`. `near_drawn`: only those recorded next to one
+// with a program draws used, the nearest first. Titles create the pipelines of a pass or a material together,
+// so these are the likeliest to be drawn next.
+u32 book_undrawn_warm_order(const PipelineBook* book, const WarmSet* done, u32* out, bool near_drawn);
 
 // The warm log: a header naming the driver (its fingerprint), then fixed-size records of entry IDs with
 // what became of them. Only failures and refusals, and what is made after a failure, are recorded: a pipeline

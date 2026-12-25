@@ -173,8 +173,9 @@ Shaders and pipelines are built in the background and cached for later runs.
 A draw waits for its exact pipeline if compilation is still in progress.
 
 Before startup, sludgemu prepares previously drawn graphics pipelines and
-dispatched compute pipelines, then compute pipelines that were only created. Past
-the dispatched ones it stops after three minutes, and the next launch goes on.
+dispatched compute pipelines, then compute pipelines that were only created and
+graphics pipelines created next to drawn ones. Past the dispatched ones it stops
+after three minutes, and the next launch goes on.
 **Translating shaders** rebuilds shaders from cached title code. **Preparing
 shaders** compiles pipelines to populate the driver's cache. If the driver rejects a recorded pipeline during preparation,
 later launches with the same driver and shader generation leave it to the title
