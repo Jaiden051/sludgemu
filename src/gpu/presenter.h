@@ -28,6 +28,8 @@ struct PresentPlane {
 void presenter_set_output_height(u32 height);
 void presenter_set_vsync(bool enabled);
 bool presenter_tearing_supported();
+// The title draws every frame into the same buffer: its queue waits after a present until that is drawn.
+void presenter_set_single_buffer();
 
 // Whether the display the window is on shows HDR now, and then its luminance range in nits.
 struct DisplayLuminance {
@@ -38,16 +40,19 @@ bool presenter_display_hdr(DisplayLuminance* out);
 // Whether the display refreshes as frames arrive (variable refresh rate), as seen over the last presents.
 bool presenter_display_vrr();
 
-// Draws `count` planes (bottom first) on `queue` after its earlier work and presents. The swap chain
-// is created on the first call's queue, which must be a direct queue. The drawing is a submission of the
-// queue's slot `slot` (gpu/gpu.h), counted like the queue's other work: retire points taken after it cover
-// it (the planes' textures stay alive while it reads them), and it waits for tile mapping changes as title
-// work does. `number`: the submission number reserved for it (a present held back, gpu_queue_reserve),
-// which every path signals, or 0 for the slot's next. Returns the value presenter_completed() reaches once
-// the GPU is done with the present, 0 if nothing was drawn.
+// Queues a frame of `count` planes (bottom first), complete once the earlier work of `queue` is, for
+// presenter_flip to show; without vsync it shows at once. It is drawn on the presenter's own queue, one frame
+// ahead of the display, so that showing it waits for nothing. The planes' textures are kept until then, and
+// their contents are the title's to keep: like on console, titles leave a presented buffer alone until its
+// frame has flipped. `number`: the submission number of queue slot `slot` (gpu/gpu.h) reserved for the
+// present (one held back, gpu_queue_reserve), which every path signals, or 0. Returns the value
+// presenter_completed() reaches once the frame is drawn, 0 if frames can't be shown.
 u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const PresentPlane* planes, u32 count);
 
-// How far the GPU has got through presents (see presenter_present); UINT64_MAX before the first.
+// Puts the frame whose presenter_present returned `value` on the display, and any before it still queued.
+void presenter_flip(u64 value);
+
+// How far the GPU has got through drawing frames (see presenter_present); UINT64_MAX before the first.
 u64 presenter_completed();
 // Sets `event` once presenter_completed() reaches `value`, a value presenter_present returned.
 void presenter_signal_completed(u64 value, HANDLE event);

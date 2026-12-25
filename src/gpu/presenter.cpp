@@ -15,8 +15,19 @@
 #include "shaders/present_vs.h"
 
 #define FRAME_COUNT    3
+#define QUEUED_FRAMES  16 // presented frames waiting to flip; titles keep at most a few
 #define BACK_FORMAT    DXGI_FORMAT_R10G10B10A2_UNORM
 #define DISPLAY_ASPECT (16.0f / 9.0f)
+
+// A presented frame that hasn't flipped yet. Its planes' textures are held until it is drawn.
+struct QueuedFrame {
+    PresentPlane planes[PRESENT_MAX_PLANES];
+    u32 count;
+    u64 value;          // presenter_present returned it: `fence` reaches it once the frame is drawn
+    u64 present_us;     // when it was presented
+    ID3D12Fence* ready; // the source queue signals it after the work that produced the planes
+    u64 ready_value;
+};
 
 struct Presenter {
     SRWLOCK lock;
@@ -35,6 +46,7 @@ struct Presenter {
     u32 output_height;
     u32 failed_width, failed_height;
     bool unsynced;
+    bool single_buffer; // presenter_set_single_buffer
     ID3D12Resource* buffers[FRAME_COUNT];
 
     ID3D12DescriptorHeap* rtv_heap;
@@ -54,10 +66,19 @@ struct Presenter {
     // The swap chain's own direct queue: the presenter's lists run there, never on a title queue (a
     // back buffer may only be written by the queue its swap chain was created on).
     u32 slot;
-    // One incoming fence per back buffer: a source queue signals it after the work that produced the
-    // planes, the presentation queue waits for it before drawing. Reused once the frame completed.
-    ID3D12Fence* incoming[FRAME_COUNT];
-    u64 incoming_value[FRAME_COUNT];
+    // Frames show when they flip (presenter_flip). Only the current back buffer may be drawn to, so one
+    // frame, the front, is drawn ahead of its flip.
+    QueuedFrame queued[QUEUED_FRAMES];
+    u32 queued_first;
+    u32 queued_count;
+    bool front_shown;    // the front was drawn and not dropped
+    bool front_overlay;  // with the overlay on it
+    bool front_captured; // and copied for capture_write, as frame front_capture_index
+    u64 front_capture_index;
+    u64 drawn_value; // of the last frame drawn or dropped
+    // One incoming fence per queued frame (QueuedFrame::ready), reused once the frame flipped.
+    ID3D12Fence* incoming[QUEUED_FRAMES];
+    u64 incoming_value[QUEUED_FRAMES];
 };
 
 static Presenter g_presenter = {SRWLOCK_INIT};
@@ -68,6 +89,10 @@ void presenter_set_output_height(u32 height) {
 
 void presenter_set_vsync(bool enabled) {
     g_presenter.unsynced = !enabled;
+}
+
+void presenter_set_single_buffer() {
+    g_presenter.single_buffer = true;
 }
 
 bool presenter_tearing_supported() {
@@ -148,9 +173,11 @@ static void release_setup(Presenter* p) {
             p->allocators[i]->Release();
             p->allocators[i] = nullptr;
         }
-        if (p->incoming[i]) {
-            p->incoming[i]->Release();
-            p->incoming[i] = nullptr;
+    }
+    for (ID3D12Fence*& incoming : p->incoming) {
+        if (incoming) {
+            incoming->Release();
+            incoming = nullptr;
         }
     }
     if (p->list) {
@@ -218,7 +245,7 @@ static bool setup_resources(Presenter* p) {
         // The planes are reserved textures: the presentation work follows their tile mappings, as title
         // work does.
         gpu_queue_follow_tiles(p->slot);
-        for (u32 i = 0; i < FRAME_COUNT; i++)
+        for (u32 i = 0; i < QUEUED_FRAMES; i++)
             if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&p->incoming[i])))) {
                 LOG_E("present", "cannot create the present fences");
                 return false;
@@ -440,7 +467,7 @@ static bool fit_window(Presenter* p) {
     p->failed_width = p->failed_height = 0;
     if (w == p->width && h == p->height)
         return true;
-    if (p->fence->GetCompletedValue() < p->fence_value)
+    if (p->fence->GetCompletedValue() < p->drawn_value)
         return false;
     for (u32 i = 0; i < FRAME_COUNT; i++) {
         p->buffers[i]->Release();
@@ -825,6 +852,119 @@ const void* presenter_root_signature(usize* size) {
     return k_present_vs;
 }
 
+// Draws the oldest queued frame into the back buffer, which is the next to show: DXGI has only the current
+// one written. Lock held.
+static void draw_front(Presenter* p) {
+    QueuedFrame& f = p->queued[p->queued_first];
+    p->front_shown = p->front_overlay = p->front_captured = false;
+    // The presenter never waits for the GPU, which may be waiting for title work submitted after the frame.
+    // While the back buffer's allocator and descriptors are still in use, or a resize waits for the GPU,
+    // frames are dropped; the GPU catches up meanwhile.
+    u32 frame = p->swap_chain->GetCurrentBackBufferIndex();
+    HRESULT hr = E_FAIL;
+    if (!fit_window(p) || p->fence->GetCompletedValue() < p->frame_fence[frame]) {
+        LOG_W_ONCE("present", "the GPU is behind the presents; presents are dropped until it catches up");
+    } else {
+        frame = p->swap_chain->GetCurrentBackBufferIndex(); // resizing starts the buffers over
+        bool hdr = false;
+        for (u32 i = 0; i < f.count; i++)
+            hdr |= f.planes[i].texture && f.planes[i].hdr;
+        set_output_hdr(p, hdr);
+        p->allocators[frame]->Reset();
+        p->list->Reset(p->allocators[frame], nullptr);
+
+        ID3D12Resource* buffer = p->buffers[frame];
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv = p->rtv_heap->GetCPUDescriptorHandleForHeapStart();
+        rtv.ptr += frame * p->rtv_stride;
+        buffer_barrier(p->list, buffer, true);
+        plane_barriers(p->list, f.planes, f.count, true);
+        static const f32 k_black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        p->list->ClearRenderTargetView(rtv, k_black, 0, nullptr);
+        p->list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+        D3D12_VIEWPORT viewport = {0.0f, 0.0f, (f32)p->width, (f32)p->height, 0.0f, 1.0f};
+        D3D12_RECT scissor = {0, 0, (LONG)p->width, (LONG)p->height};
+        p->list->RSSetViewports(1, &viewport);
+        p->list->RSSetScissorRects(1, &scissor);
+        p->list->SetGraphicsRootSignature(p->root_signature);
+        p->list->SetDescriptorHeaps(1, &p->srv_heap);
+        p->list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+
+        // The display area: the largest 16:9 rectangle centered in the window.
+        f32 w = (f32)p->width, h = (f32)p->height;
+        f32 dw = w, dh = w / DISPLAY_ASPECT;
+        if (dh > h) {
+            dh = h;
+            dw = h * DISPLAY_ASPECT;
+        }
+        f32 display[4] = {(w - dw) * 0.5f, (h - dh) * 0.5f, (w + dw) * 0.5f, (h + dh) * 0.5f};
+        OverlayBackdrop panel = {};
+        p->front_overlay = overlay_active() && overlay_prepare(p->queue, BACK_FORMAT, p->hdr, p->width,
+                                                               p->height, f.present_us, panel);
+        for (u32 i = 0; i < f.count; i++)
+            if (f.planes[i].texture)
+                draw_plane(p, frame, i, f.planes[i], display, panel);
+        // On top of the planes, before the optional capture copy below (so captures show the HUD).
+        // Same list and queue slot: the presenter's fence signal after Close covers the overlay too.
+        if (p->front_overlay)
+            overlay_draw(p->list);
+        p->front_capture_index = g_capture.presented;
+        p->front_captured = capture_this_frame(buffer);
+        if (p->front_captured)
+            capture_record(p->list, buffer);
+
+        plane_barriers(p->list, f.planes, f.count, false);
+        buffer_barrier(p->list, buffer, false);
+        hr = p->list->Close();
+        if (FAILED(hr))
+            LOG_E("present", "presentation list failed to close (0x%08lx)", (unsigned long)hr);
+        p->frame_fence[frame] = f.value;
+    }
+    if (SUCCEEDED(hr)) {
+        gpu_queue_wait_on(p->queue, f.ready, f.ready_value);
+        ID3D12CommandList* lists[1] = {p->list};
+        gpu_queue_execute(p->queue, p->slot, 1, lists);
+        capture_frame(); // called under the presenter lock
+        p->front_shown = true;
+    }
+    gpu_queue_signal_on(p->queue, p->fence, f.value);
+    p->drawn_value = f.value;
+    for (u32 i = 0; i < f.count; i++)
+        if (f.planes[i].texture)
+            gpu_retire(f.planes[i].texture);
+}
+
+// Shows the queued frames up to `value`, and draws the one after them. Lock held.
+static void show_frames(Presenter* p, u64 value) {
+    while (p->queued_count && p->queued[p->queued_first].value <= value) {
+        const QueuedFrame& f = p->queued[p->queued_first];
+        if (p->front_shown) {
+            UINT flags = p->unsynced && p->tearing ? DXGI_PRESENT_ALLOW_TEARING : 0;
+            HRESULT hr = p->swap_chain->Present(p->unsynced ? 0 : 1, flags);
+            // DXGI_STATUS_OCCLUDED is not a displayed frame. Neither are failed closes or presents.
+            if (p->front_overlay && hr == S_OK)
+                overlay_presented(f.present_us);
+            if (FAILED(hr) && !gpu_device_lost(hr))
+                LOG_E("present", "Present failed (0x%08lx)", (unsigned long)hr);
+            watch_refresh(p);
+            if (p->front_captured) {
+                wait_frame(p, f.value);
+                capture_write(p->front_capture_index);
+            }
+        }
+        p->queued_first = (p->queued_first + 1) % QUEUED_FRAMES;
+        p->queued_count--;
+        if (p->queued_count)
+            draw_front(p);
+    }
+}
+
+void presenter_flip(u64 value) {
+    Presenter* p = &g_presenter;
+    AcquireSRWLockExclusive(&p->lock);
+    show_frames(p, value);
+    ReleaseSRWLockExclusive(&p->lock);
+}
+
 u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const PresentPlane* planes,
                       u32 count) {
     const u64 present_us = shader_wait_now_us();
@@ -841,107 +981,29 @@ u64 presenter_present(ID3D12CommandQueue* queue, u32 slot, u64 number, const Pre
         ReleaseSRWLockExclusive(&p->lock);
         return 0;
     }
-    // The presenter never waits for the GPU: the present comes from a title's submission path, and the
-    // GPU may be waiting for title work submitted after it. While the GPU is a whole swap chain of
-    // presents behind (the back buffer's allocator and descriptors still in use), or a resize waits for
-    // it, presents are dropped; the GPU catches up meanwhile.
-    u32 frame = p->swap_chain->GetCurrentBackBufferIndex();
-    if (!fit_window(p) || p->fence->GetCompletedValue() < p->frame_fence[frame]) {
-        LOG_W_ONCE("present", "the GPU is behind the presents; presents are dropped until it catches up");
-        submit_present(queue, slot, number);
-        ReleaseSRWLockExclusive(&p->lock);
-        return 0;
-    }
-    frame = p->swap_chain->GetCurrentBackBufferIndex(); // resizing starts the buffers over
-    bool hdr = false;
-    for (u32 i = 0; i < count && i < PRESENT_MAX_PLANES; i++)
-        hdr |= planes[i].texture && planes[i].hdr;
-    set_output_hdr(p, hdr);
-    p->allocators[frame]->Reset();
-    p->list->Reset(p->allocators[frame], nullptr);
-
-    ID3D12Resource* buffer = p->buffers[frame];
-    D3D12_CPU_DESCRIPTOR_HANDLE rtv = p->rtv_heap->GetCPUDescriptorHandleForHeapStart();
-    rtv.ptr += frame * p->rtv_stride;
-    buffer_barrier(p->list, buffer, true);
-    plane_barriers(p->list, planes, count, true);
-    static const f32 k_black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    p->list->ClearRenderTargetView(rtv, k_black, 0, nullptr);
-    p->list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
-    D3D12_VIEWPORT viewport = {0.0f, 0.0f, (f32)p->width, (f32)p->height, 0.0f, 1.0f};
-    D3D12_RECT scissor = {0, 0, (LONG)p->width, (LONG)p->height};
-    p->list->RSSetViewports(1, &viewport);
-    p->list->RSSetScissorRects(1, &scissor);
-    p->list->SetGraphicsRootSignature(p->root_signature);
-    p->list->SetDescriptorHeaps(1, &p->srv_heap);
-    p->list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-
-    // The display area: the largest 16:9 rectangle centered in the window.
-    f32 w = (f32)p->width, h = (f32)p->height;
-    f32 dw = w, dh = w / DISPLAY_ASPECT;
-    if (dh > h) {
-        dh = h;
-        dw = h * DISPLAY_ASPECT;
-    }
-    f32 display[4] = {(w - dw) * 0.5f, (h - dh) * 0.5f, (w + dw) * 0.5f, (h + dh) * 0.5f};
-    OverlayBackdrop panel = {};
-    bool drew_overlay = overlay_active() &&
-                        overlay_prepare(p->queue, BACK_FORMAT, p->hdr, p->width, p->height, present_us, panel);
-    for (u32 i = 0; i < count && i < PRESENT_MAX_PLANES; i++)
+    if (p->queued_count == QUEUED_FRAMES)
+        show_frames(p, p->queued[p->queued_first].value);
+    u32 index = (p->queued_first + p->queued_count) % QUEUED_FRAMES;
+    QueuedFrame& f = p->queued[index];
+    f.count = count < PRESENT_MAX_PLANES ? count : PRESENT_MAX_PLANES;
+    for (u32 i = 0; i < f.count; i++) {
+        f.planes[i] = planes[i];
         if (planes[i].texture)
-            draw_plane(p, frame, i, planes[i], display, panel);
-    // On top of the planes, before the optional capture copy below (so captures show the HUD).
-    // Same list and queue slot: the presenter's fence signal after Close covers the overlay too.
-    if (drew_overlay)
-        overlay_draw(p->list);
-    u64 capture_index = g_capture.presented;
-    bool capture = capture_this_frame(buffer);
-    if (capture)
-        capture_record(p->list, buffer);
-
-    plane_barriers(p->list, planes, count, false);
-    buffer_barrier(p->list, buffer, false);
-    HRESULT hr = p->list->Close();
-    bool submitted = SUCCEEDED(hr);
-    u64 value = 0;
-    if (submitted) {
-        // The source queue signals this back buffer's incoming fence after the work that produced the
-        // planes; the presentation queue waits for it and runs the presenter's list, then presents and
-        // signals the presenter fence. The source queue waits for that value, so its later work (and the
-        // reserved number) runs after the present, and the planes stay alive until then.
-        u64 ready = ++p->incoming_value[frame];
-        gpu_queue_signal_on(queue, p->incoming[frame], ready);
-        gpu_queue_wait_on(p->queue, p->incoming[frame], ready);
-        ID3D12CommandList* lists[1] = {p->list};
-        gpu_queue_execute(p->queue, p->slot, 1, lists);
-        capture_frame(); // called under the presenter lock
-        UINT flags = p->unsynced && p->tearing ? DXGI_PRESENT_ALLOW_TEARING : 0;
-        hr = p->swap_chain->Present(p->unsynced ? 0 : 1, flags);
-        // DXGI_STATUS_OCCLUDED is not a displayed frame. Neither are failed closes or presents.
-        if (drew_overlay && hr == S_OK)
-            overlay_presented(present_us);
-        if (FAILED(hr) && !gpu_device_lost(hr))
-            LOG_E("present", "Present failed (0x%08lx)", (unsigned long)hr);
-        watch_refresh(p);
-        value = ++p->fence_value;
-        gpu_queue_signal_on(p->queue, p->fence, value);
-        p->frame_fence[frame] = value;
+            planes[i].texture->AddRef();
+    }
+    f.present_us = present_us;
+    u64 value = f.value = ++p->fence_value;
+    f.ready = p->incoming[index];
+    f.ready_value = ++p->incoming_value[index];
+    gpu_queue_signal_on(queue, f.ready, f.ready_value);
+    if (p->single_buffer)
         gpu_queue_wait_on(queue, p->fence, value);
-        // Nothing was drawn here: the number reserved for the present still completes, after the wait.
-        submit_present(queue, slot, number);
-    } else {
-        LOG_E("present", "presentation list failed to close (0x%08lx)", (unsigned long)hr);
-        submit_present(queue, slot, number);
-        value = ++p->fence_value;
-        gpu_queue_signal_on(p->queue, p->fence, value);
-        p->frame_fence[frame] = value;
-    }
-    // A capture copy is only recorded into the list: on a failed close it never ran, so the readback
-    // buffer holds an older frame.
-    if (capture && submitted) {
-        wait_frame(p, value);
-        capture_write(capture_index);
-    }
+    submit_present(queue, slot, number);
+    p->queued_count++;
+    if (p->queued_count == 1)
+        draw_front(p);
+    if (p->unsynced || !count) // (no flip follows a present without planes)
+        show_frames(p, value);
     ReleaseSRWLockExclusive(&p->lock);
     return value;
 }

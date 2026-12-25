@@ -21,7 +21,7 @@ struct EventSchedule {
 
 struct PendingFlip {
     FrameToken token;
-    u64 present_done; // presenter_completed() value at which the GPU is done with it
+    u64 present_done; // what presenter_present returned: presenter_completed() reaches it once it can flip
 };
 
 // A thread waiting for a frame to reach the display (or, without a token, for the next flip).
@@ -102,22 +102,25 @@ static void flip_locked(FrameToken token) {
         signal_event(FRAME_EVENT_FLIP);
 }
 
-// Takes the oldest presented frame off the queue (lock held).
-static FrameToken pop_pending_locked() {
-    FrameToken token = g_pacer.pending[g_pacer.pending_first].token;
+// Flips the oldest presented frame (lock held). Returns its present_done, for presenter_flip without the
+// lock.
+static u64 flip_oldest_locked() {
+    PendingFlip f = g_pacer.pending[g_pacer.pending_first];
     g_pacer.pending_first = (g_pacer.pending_first + 1) % MAX_PENDING;
     g_pacer.pending_count--;
-    return token;
+    flip_locked(f.token);
+    return f.present_done;
 }
 
-// The oldest presented frame flips if the GPU has finished it; returns whether one did (lock held).
-static bool flip_pending_locked() {
+// The oldest presented frame flips if the GPU has finished it; returns whether one did, and its present_done
+// (lock held).
+static bool flip_pending_locked(u64* shown) {
     if (!g_pacer.pending_count)
         return false;
     const PendingFlip& f = g_pacer.pending[g_pacer.pending_first];
     if (f.present_done && presenter_completed() < f.present_done)
         return false;
-    flip_locked(pop_pending_locked());
+    *shown = flip_oldest_locked();
     return true;
 }
 
@@ -141,20 +144,21 @@ static DWORD WINAPI scheduler_thread(void*) {
         u64 boundary = g_pacer.timeline_start + g_pacer.intervals_done * length;
         u64 origin = boundary - length + us_to_qpc(g_pacer.origin_offset_us);
         u64 now = qpc_now();
+        u64 shown = 0;
 
         if (now >= boundary) {
             g_pacer.intervals_done++;
             SetEvent(g_pacer.ready[FRAME_EVENT_VBLANK]);
             if (g_pacer.events[FRAME_EVENT_VBLANK].enabled)
                 signal_event(FRAME_EVENT_VBLANK);
-            g_pacer.vblank_missed = !flip_pending_locked();
+            g_pacer.vblank_missed = !flip_pending_locked(&shown);
             // The origin of the new interval is due at boundary + offset; a pending one from the
             // previous interval that was withheld stays pending.
-        } else if (g_pacer.vblank_missed && presenter_display_vrr() && flip_pending_locked()) {
-            // The display refreshes for the late frame; the title's timeline stays as it is.
+        } else if (g_pacer.vblank_missed && flip_pending_locked(&shown)) {
+            // The display refreshes more often than the title's timeline: a late frame shows at its next
+            // refresh, not a whole interval later. The timeline stays as it is.
             g_pacer.vblank_missed = false;
-            ReleaseSRWLockExclusive(&g_pacer.lock);
-            continue;
+            boundary = now; // an origin may be due that waited for the flip
         } else if (now >= origin && g_pacer.last_origin_interval < g_pacer.intervals_done &&
                    g_pacer.origins_fired == g_pacer.tokens_issued && origin_allowed()) {
             // A withheld origin is not made up later: the next one comes at its regular offset.
@@ -169,7 +173,9 @@ static DWORD WINAPI scheduler_thread(void*) {
             next = origin;
         ReleaseSRWLockExclusive(&g_pacer.lock);
 
-        if (next > now) {
+        if (shown) {
+            presenter_flip(shown);
+        } else if (next > now) {
             LARGE_INTEGER due;
             due.QuadPart = -(s64)((next - now) * 10000000 / g_pacer.qpc_frequency); // relative, 100 ns
             SetWaitableTimer(g_pacer.timer, &due, 0, nullptr, nullptr, FALSE);
@@ -375,21 +381,24 @@ HRESULT frame_wait_event(FrameEventType type, u32 timeout_ms, const FrameWaitLis
 
 void frame_on_present(FrameToken token, u64 present_done) {
     ensure_init();
+    u64 shown = 0;
     AcquireSRWLockExclusive(&g_pacer.lock);
     if (!g_pacer.timeline_running) {
+        shown = present_done;
         flip_locked(token); // no display timeline to wait for
     } else {
         if (g_pacer.pending_count == MAX_PENDING) {
             LOG_W_ONCE("d3d12", "more than %u presented frames wait to flip; flipping the oldest early",
                        MAX_PENDING);
-            flip_locked(pop_pending_locked());
+            shown = flip_oldest_locked();
         }
         PendingFlip& f = g_pacer.pending[(g_pacer.pending_first + g_pacer.pending_count) % MAX_PENDING];
         f.token = token;
         f.present_done = present_done;
         g_pacer.pending_count++;
-        if (presenter_display_vrr())
-            presenter_signal_completed(present_done, g_pacer.wakeup); // it may be late: see scheduler_thread
+        presenter_signal_completed(present_done, g_pacer.wakeup); // it may be late: see scheduler_thread
     }
     ReleaseSRWLockExclusive(&g_pacer.lock);
+    if (shown)
+        presenter_flip(shown);
 }

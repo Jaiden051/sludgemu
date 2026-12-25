@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "common/log.h"
+#include "gpu/presenter.h"
 
 // The display a swap chain is placed on, in whose pixels presents give positions and scales: one of 4K for
 // chains larger than 1080p.
@@ -109,6 +110,7 @@ static HRESULT WINAPI factory_create_swap_chain_for_core_window(void*, void*, vo
         (D3d11SwapChain*)d3d11_alloc(sizeof(D3d11SwapChain), &k_swap_chain_class, g_swap_chain_table);
     s->desc = *desc;
     s->buffer = buffer;
+    presenter_set_single_buffer();
     LOG_I("d3d11", "swap chain: %ux%u, format %d", desc->Width, desc->Height, desc->Format);
     *out = s;
     return S_OK;
