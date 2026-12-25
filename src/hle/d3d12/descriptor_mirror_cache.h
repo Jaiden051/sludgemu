@@ -47,9 +47,6 @@ inline u32 native_uav_cache_set(u64 seg, u64 first_el, u32 num_el) {
 inline NativeUavLookupKind native_uav_tag_lookup(NativeUavTagCache* c, u64 seg, u64 first_el, u32 num_el,
                                                  u32* slot_out) {
     u32 base = native_uav_cache_set(seg, first_el, num_el) * NATIVE_UAV_CACHE_WAYS;
-    u32 victim = ~0u;
-    u32 best_age = 0;
-    bool found_empty = false;
     u32 now = ++c->lru_clock;
     u64 epoch = c->batch_epoch;
     for (u32 w = 0; w < NATIVE_UAV_CACHE_WAYS; w++) {
@@ -60,19 +57,22 @@ inline NativeUavLookupKind native_uav_tag_lookup(NativeUavTagCache* c, u64 seg, 
             *slot_out = base + w;
             return NATIVE_UAV_HIT;
         }
+    }
+    // Only misses need a victim. Prefer the first empty way, then the oldest unpinned one.
+    u32 victim = ~0u;
+    u32 best_age = 0;
+    for (u32 w = 0; w < NATIVE_UAV_CACHE_WAYS; w++) {
+        const NativeUavTagEntry& e = c->entries[base + w];
         if (e.batch_epoch == epoch)
             continue;
-        if (e.seg == 0) {
-            if (!found_empty) {
-                victim = base + w;
-                found_empty = true;
-            }
-        } else if (!found_empty) {
-            u32 age = now - e.lru_tick;
-            if (victim == ~0u || age > best_age) {
-                victim = base + w;
-                best_age = age;
-            }
+        if (!e.seg) {
+            victim = base + w;
+            break;
+        }
+        u32 age = now - e.lru_tick;
+        if (victim == ~0u || age > best_age) {
+            victim = base + w;
+            best_age = age;
         }
     }
     if (victim == ~0u)
