@@ -4,6 +4,8 @@
 #include "hle/d3d12/d3d12_objects.h"
 #include "hle/d3d12/target_tiles.h"
 
+u32 desktop_plane_count(ID3D12Device* device, DXGI_FORMAT format);
+
 // The desktop format and sample count of the render target or depth view in a console slot, and its
 // target texture `target` (target_tiles_id; 0: none that shares tiles).
 struct TargetViewInfo {

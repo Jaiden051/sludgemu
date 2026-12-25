@@ -931,6 +931,7 @@ HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
 struct ComputeMake {
     ID3D12Device* device;
     D3D12_COMPUTE_PIPELINE_STATE_DESC desc;
+    bool cached_only;
 };
 
 static HRESULT call_create_compute(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc,
@@ -947,6 +948,8 @@ static HRESULT call_create_compute(ID3D12Device* device, const D3D12_COMPUTE_PIP
 static HRESULT create_compute(void* context, const D3D12_CACHED_PIPELINE_STATE& cached,
                               ID3D12PipelineState** out) {
     ComputeMake* m = (ComputeMake*)context;
+    if (m->cached_only && !cached.CachedBlobSizeInBytes)
+        return PIPELINE_E_CACHE_MISS;
     m->desc.CachedPSO = cached;
     return call_create_compute(m->device, &m->desc, out);
 }
@@ -987,8 +990,9 @@ bool pipeline_store_has_compute(const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc, u
 }
 
 HRESULT pipeline_store_make_compute(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
-                                    u64 key, ID3D12PipelineState** out, PipelineOrigin* origin) {
+                                    u64 key, ID3D12PipelineState** out, PipelineOrigin* origin,
+                                    bool cached_only) {
     PipelineDigest digest = compute_digest(desc);
-    ComputeMake m = {device, desc};
+    ComputeMake m = {device, desc, cached_only};
     return pipeline_store_make(key, digest, create_compute, &m, out, origin);
 }

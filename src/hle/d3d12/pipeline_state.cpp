@@ -1314,10 +1314,11 @@ static ID3D12PipelineState* create_mesh(const ConsolePipelineState* pso, const P
 }
 
 static ID3D12PipelineState* create_compute(const ConsolePipelineState* pso, ID3D12RootSignature* signature,
-                                           u64 key, HRESULT* result, PipelineOrigin* origin) {
-    const ShaderBinary* csp = shader_program_binary_lock(pso->programs[0]);
+                                           u64 key, HRESULT* result, PipelineOrigin* origin, bool cached_only) {
+    ShaderProgram* program = pso->programs[0];
+    const ShaderBinary* csp = shader_program_binary_lock(program);
     if (!csp) {
-        shader_program_binary_unlock(pso->programs[0]);
+        shader_program_binary_unlock(program);
         *result = E_FAIL; // its DXIL is gone (logged)
         return nullptr;
     }
@@ -1326,25 +1327,24 @@ static ID3D12PipelineState* create_compute(const ConsolePipelineState* pso, ID3D
     d.pRootSignature = signature;
     d.CS = {cs.dxil, cs.dxil_size};
     ID3D12PipelineState* desktop = nullptr;
-    HRESULT hr = pipeline_store_make_compute(g_device, d, key, &desktop, origin);
-    if (hr == PIPELINE_E_DRIVER_CRASH) {
+    HRESULT hr = pipeline_store_make_compute(g_device, d, key, &desktop, origin, cached_only);
+    if (hr == PIPELINE_E_DRIVER_CRASH && !cached_only) {
         LOG_W("d3d12", "driver crashed compiling compute pipeline (cs %016llx); retrying via HLSL/DXC",
-              (unsigned long long)pso->programs[0]->key);
+              (unsigned long long)program->key);
         ShaderBinary fallback = {};
-        if (shader_program_compile_hlsl(pso->programs[0], &fallback)) {
+        if (shader_program_compile_hlsl(program, &fallback)) {
             d.CS = {fallback.dxil, fallback.dxil_size};
             hr = pipeline_store_make_compute(g_device, d, key, &desktop, origin);
             shader_binary_free(&fallback);
         }
     }
     *result = hr;
-    if (FAILED(hr) && hr != E_OUTOFMEMORY) {
+    if (FAILED(hr) && hr != E_OUTOFMEMORY && hr != PIPELINE_E_CACHE_MISS) {
         LOG_W("d3d12", "creating a translated compute pipeline failed (0x%08lx): key %016llx cs %016llx (%zu B)",
-              (unsigned long)hr, (unsigned long long)key, (unsigned long long)pso->programs[0]->key,
-              cs.dxil_size);
-        dump_failed_pso_blob(key, "cs", pso->programs[0]->key, cs.dxil, cs.dxil_size);
+              (unsigned long)hr, (unsigned long long)key, (unsigned long long)program->key, cs.dxil_size);
+        dump_failed_pso_blob(key, "cs", program->key, cs.dxil, cs.dxil_size);
     }
-    shader_program_binary_unlock(pso->programs[0]);
+    shader_program_binary_unlock(program);
     return desktop;
 }
 
@@ -1621,15 +1621,16 @@ static bool compile_compute_isolated(ConsolePipelineState* pso, u64 key, ID3DBlo
 // compute programs are looked up by what they are made from: one kept from other DXIL (an earlier
 // translator's, or the program built flat) is compiled again, and must be admitted and isolated for it.
 static bool pipeline_kept(const ConsolePipelineState* pso, ID3D12RootSignature* signature, u64 key) {
-    if (!pso->compute || !pso->programs[0] || pso->programs[0]->binary.dxil_size < LARGE_COMPUTE_DXIL_MIN)
+    ShaderProgram* program = pso->programs[0];
+    if (!pso->compute || !program || program->binary.dxil_size < LARGE_COMPUTE_DXIL_MIN)
         return pipeline_store_has(key);
-    const ShaderBinary* cs = shader_program_binary_lock(pso->programs[0]);
+    const ShaderBinary* cs = shader_program_binary_lock(program);
     D3D12_COMPUTE_PIPELINE_STATE_DESC d = {};
     d.pRootSignature = signature;
     if (cs)
         d.CS = {cs->dxil, cs->dxil_size};
     bool kept = cs && pipeline_store_has_compute(d, key);
-    shader_program_binary_unlock(pso->programs[0]);
+    shader_program_binary_unlock(program);
     return kept;
 }
 
@@ -1654,7 +1655,10 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
     u64 key = store_key(pso, v->outputs, serialized);
     u64 reserve = pipeline_compile_reserve(pso->compute, programs_dxil_bytes(pso, v));
     bool kept = pipeline_kept(pso, signature, key);
-    for (u32 attempt = 0;; attempt++) {
+    bool large_compute = pso->compute && pso->programs[0] &&
+                         pso->programs[0]->binary.dxil_size >= LARGE_COMPUTE_DXIL_MIN;
+    bool helper_made = false;
+    for (u32 attempt = 0;;) {
         // A pipeline the store keeps is made from its blob in milliseconds, without the compiler's memory:
         // it doesn't queue behind compiles for admission. Small actively-drawn graphics pipelines (e.g.
         // UI/2D shaders) likewise take little compiler memory and should not wait behind long background
@@ -1696,6 +1700,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
             }
             if (ran && iso_status == WARM_MADE) {
                 pipeline_store_note(key);
+                helper_made = true;
                 isolated_made_ms = iso_ms;
                 LOG_I("d3d12",
                       "isolated compile made compute pipeline %016llx (program %016llx, %u KiB DXIL) in %u ms",
@@ -1769,10 +1774,25 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
         {
             ProfActivityGuard act(scope_name, key);
             if (pso->compute)
-                desktop = create_compute(pso, signature, key, &hr, &origin);
+                desktop = create_compute(pso, signature, key, &hr, &origin,
+                                         (large_compute && kept) || helper_made);
             else
                 desktop = pso->mesh ? create_mesh(pso, v->outputs, signature, key, &hr, &origin)
                                     : create_graphics(pso, v->outputs, signature, key, &hr, &origin);
+        }
+        if (hr == PIPELINE_E_CACHE_MISS) {
+            if (admitted)
+                pipeline_compile_end(reserve);
+            // The digest was only a hint: the file may have changed, failed its checksum, or been
+            // refused by the driver. Take the cold path once, with admission and isolation.
+            if (helper_made) {
+                LOG_W("d3d12", "no usable blob after isolated compute compile %016llx; skipping",
+                      (unsigned long long)key);
+                return nullptr;
+            }
+            kept = false;
+            attempt = 0;
+            continue;
         }
         QueryPerformanceCounter(&end);
         QueryPerformanceFrequency(&frequency);
@@ -1838,6 +1858,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
         if (final)
             return nullptr;
         pipeline_compile_wait_after_oom();
+        attempt++;
     }
 }
 

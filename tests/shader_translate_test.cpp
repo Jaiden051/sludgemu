@@ -109,6 +109,7 @@ enum : u32 {
     SMEM_LOAD_DWORDX8 = 3,
     SMEM_LOAD_DWORDX16 = 4,
     SMEM_BUFFER_LOAD_DWORD = 8,
+    SMEM_DCACHE_INV = 32,
     MIMG_SAMPLE_LZ = 39,
     MIMG_SAMPLE_C_LZ = 47,
     VOPC_CMP_EQ_U32 = 0xC2,
@@ -211,9 +212,9 @@ static const ShaderTarget k_target = {32, 32};
 
 // With SLUDGE_TEST_HLSL=<dir>, each translation's HLSL is also written there (<n>_cs.hlsl), to check
 // that the desktop compiler takes it.
-static bool translate(const Asm& a, const ShaderInfo& info) {
+static bool translate(const Asm& a, const ShaderInfo& info, const ShaderTarget& target = k_target) {
     static u32 count = 0;
-    bool ok = shader_translate(a.w, a.n * 4, info, k_target, &g_out);
+    bool ok = shader_translate(a.w, a.n * 4, info, target, &g_out);
     const char* dir = getenv("SLUDGE_TEST_HLSL");
     if (ok && dir) {
         char path[300];
@@ -748,7 +749,7 @@ static void test_view_kinds() {
         CHECK(!hlsl_has(k_shadow_kind_branch));
     }
     {
-        // Only read: through a read-write view all the same, constant buffer reads too.
+        // Without companion views both loads use the UAV. With them only the scalar load switches.
         Asm a = {};
         load_buffer_descriptor(a, 0);
         a.mubuf_offen(MUBUF_LOAD_DWORD, 4, 0, 8);
@@ -758,6 +759,19 @@ static void test_view_kinds() {
         CHECK(!hlsl_has(k_shadow_kind_branch));
         CHECK(hlsl_has("RWByteAddressBuffer b_"));
         CHECK(!hlsl_has("    ByteAddressBuffer b_"));
+        ShaderTarget target = k_target;
+        target.read_views = true;
+        CHECK(translate(a, info, target));
+        CHECK(hlsl_has("RWByteAddressBuffer b_ = ResourceDescriptorHeap[min(s8 >> 5, 995904u)];"));
+        CHECK(hlsl_has("    ByteAddressBuffer b_ = ResourceDescriptorHeap[min(s8 >> 5, 995904u) + 1000000u];"));
+
+        Asm invalidating = {};
+        invalidating.smem(SMEM_DCACHE_INV, 0, 0, 0);
+        load_buffer_descriptor(invalidating, 0);
+        invalidating.smem(SMEM_BUFFER_LOAD_DWORD, 20, 8, 16);
+        invalidating.end();
+        CHECK(translate(invalidating, info, target));
+        CHECK(hlsl_has("RWByteAddressBuffer b_ = ResourceDescriptorHeap[min(s8 >> 5, 995904u)];"));
     }
     {
         // A formatted load from a slot only read: through the read-write typed view, as every buffer read.

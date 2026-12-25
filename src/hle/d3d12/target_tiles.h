@@ -76,6 +76,17 @@ void target_tiles_remove(ConsoleResource* r);
 // the tile queue, see gpu_queue_follow_tiles).
 void target_tiles_submit();
 
+// A partial discard cannot release the tiles holding the other mips, slices or planes. With no
+// mip count the barrier names one flattened subresource or the all-subresources sentinel.
+inline bool target_tiles_whole_range(const D3D12_BARRIER_SUBRESOURCE_RANGE& s, u32 mips, u32 slices,
+                                     u32 planes) {
+    if (!s.NumMipLevels)
+        return s.IndexOrFirstMipLevel == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ||
+               (!s.IndexOrFirstMipLevel && mips == 1 && slices == 1 && planes == 1);
+    return !s.IndexOrFirstMipLevel && s.NumMipLevels >= mips && !s.FirstArraySlice &&
+           s.NumArraySlices >= slices && !s.FirstPlane && s.NumPlanes >= planes;
+}
+
 // Notes in `list` what a title barrier on `r` (its layouts already desktop ones) says of its contents: that
 // they start anew, or that the title is done with all of them.
 void target_tiles_note(ListRecording* list, const ConsoleResource* r, const D3D12_TEXTURE_BARRIER& b);

@@ -361,6 +361,11 @@ void test_pipeline_store() {
     u8 last = file[size - 1] ^ 0xFF;
     CHECK(WriteFile(f, &last, 1, &written, nullptr) && written == 1);
     CloseHandle(f);
+    // The digest still matches, but a cold compile must wait for the caller's memory admission.
+    CHECK(pipeline_store_has_compute(da, key_a));
+    ID3D12PipelineState* cached = nullptr;
+    CHECK(pipeline_store_make_compute(g.device, da, key_a, &cached, &origin, true) == PIPELINE_E_CACHE_MISS);
+    CHECK(!cached && !pipeline_store_has(key_a));
     CHECK(make(g.device, da, key_a, &origin) && origin == PIPELINE_COMPILED);
     CHECK(make(g.device, da, key_a, &origin) && origin == PIPELINE_FROM_STORE);
 

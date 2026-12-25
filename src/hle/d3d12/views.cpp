@@ -564,7 +564,7 @@ static bool texture_view_format(const ConsoleResource* r, DXGI_FORMAT view, bool
 }
 
 // Planes of a desktop format (depth and stencil, or video luma and chroma), asked once per format.
-static u32 desktop_plane_count(ID3D12Device* device, DXGI_FORMAT format) {
+u32 desktop_plane_count(ID3D12Device* device, DXGI_FORMAT format) {
     static volatile u8 s_planes[256]; // 0: not asked yet
     u32 f = (u32)format;
     if (f >= ARRAY_COUNT(s_planes))

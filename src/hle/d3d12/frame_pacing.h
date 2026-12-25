@@ -43,6 +43,6 @@ HRESULT frame_schedule_event(FrameEventType type, u32 offset_us, const FrameSign
 HRESULT frame_wait_event(FrameEventType type, u32 timeout_ms, const FrameWaitList* extra, u32 flags,
                          FrameToken* token);
 
-// A frame was presented; it flips to the display at the first vblank after the GPU has finished
-// it, i.e. once presenter_completed() reaches `present_done` (0: nothing to wait for).
+// Register in presenter order. A frame flips at its vblank, or as soon as the GPU finishes it
+// if late (presenter_completed() reaches `present_done`; 0: nothing to wait for).
 void frame_on_present(FrameToken token, u64 present_done);

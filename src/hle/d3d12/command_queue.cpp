@@ -443,6 +443,22 @@ static void run_execute_batch(BacklogOp* const* ops, u32 op_count, void* ctx_ptr
         gpu_retire_batch(to_retire, total_lists);
 }
 
+// The presenter draws only the front frame. If another queue registered the next frame with the
+// pacer first, the pacer would wait for a draw that needs the front frame to flip. Publish both
+// queues' entries in the same order, including presents drained from a backlog.
+static void present_frame(ConsoleCommandQueue* self, u64 number, const PresentPlane* planes, u32 count,
+                          FrameToken token) {
+    static SRWLOCK order = SRWLOCK_INIT;
+    AcquireSRWLockExclusive(&order);
+    u64 pt0 = !number && prof_enabled() ? prof_now_qpc() : 0;
+    u64 done = presenter_present(self->desktop, self->slot, number, planes, count);
+    if (pt0)
+        prof_record(PROF_PRESENT, prof_qpc_to_us(prof_now_qpc() - pt0), 0, "present", "PresentX");
+    if (count)
+        frame_on_present(token, done);
+    ReleaseSRWLockExclusive(&order);
+}
+
 // Hands one held-back op to the desktop queue. Queue lock held.
 static void run_op(BacklogOp& op, void* ctx_ptr) {
     if (op.kind == BACKLOG_EXECUTE) {
@@ -484,9 +500,7 @@ static void run_op(BacklogOp& op, void* ctx_ptr) {
         break;
     }
     case BACKLOG_PRESENT: {
-        u64 done = presenter_present(self->desktop, self->slot, op.number, op.planes, op.count);
-        if (op.count)
-            frame_on_present(op.token, done);
+        present_frame(self, op.number, op.planes, op.count, op.token);
         IUnknown* planes_retire[PRESENT_MAX_PLANES];
         u32 retire_count = 0;
         for (u32 i = 0; i < op.count; i++) {
@@ -1504,12 +1518,7 @@ HRESULT WINAPI queue_present_x(ConsoleCommandQueue* self, UINT plane_count, cons
                 out[i].texture->AddRef();
         }
     } else {
-        u64 pt0 = prof_enabled() ? prof_now_qpc() : 0;
-        u64 done = presenter_present(self->desktop, self->slot, 0, out, plane_count);
-        if (pt0)
-            prof_record(PROF_PRESENT, prof_qpc_to_us(prof_now_qpc() - pt0), 0, "present", "PresentX");
-        if (plane_count)
-            frame_on_present(planes[0].token, done);
+        present_frame(self, 0, out, plane_count, plane_count ? planes[0].token : 0);
     }
     ReleaseSRWLockExclusive(&self->lock);
     return S_OK;

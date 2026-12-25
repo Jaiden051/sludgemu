@@ -97,9 +97,10 @@ A tiled page the CPU can reach (through any address showing its frame) has two c
   until the CPU signals something, which could wait for that very thread) and copies the tile back.
   From then on the page keeps a snapshot of what its tile holds, and its next upload sends only the
   dwords the CPU changed: GPU work still in flight may write the rest of the tile. Shared memory is
-  windowed, so this is rare. Every buffer view is an unordered access view on desktop (translated
-  programs read buffers through read-write views), but views the title made to read (shader resource
-  and constant buffer views) leave their pages read-only to the GPU, and so do pages the title gave a
+  windowed, so this is rare. Desktop buffer slots have unordered access views. Where the heap has
+  room, scalar loads can use companion read-only views unless the program invalidates or bypasses
+  the scalar cache. Views the title made to read (shader resource and constant buffer views)
+  leave their pages read-only to the GPU, and so do pages the title gave a
   read-only graphics protection (GPU writes there would fault on console), whatever views reach them.
 - **Small values the CPU polls** (fence values, counters written at the end of work) are written to
   title memory through a window as well as to the page tables.
@@ -129,8 +130,9 @@ Render target, depth and UAV textures (`hle/d3d12/target_tiles.h`) are reserved 
 their tiles belong to the title memory under them (`gpu/shared_tiles.h`): tile *i* of such a texture
 is the tile of the frame (or, outside physical memory, the page) *i* × 64 KiB into its memory. Titles
 place the transient targets of different passes on the same memory; textures of the same description
-there share every tile and so their texels, and a pass reusing another's memory takes no video memory
-of its own, as on console. Tiles past the memory's last whole page, and tiles of pages the title
+there share every tile and so their texels. Different descriptions can share tiles once barriers
+establish that their previous contents are no longer needed. Overlapping uses stay separate.
+Tiles past the memory's last whole page, and tiles of pages the title
 hasn't mapped, are the texture's own. A mapping change under such a texture remaps its tiles before
 the next title submission, on a queue of their own that submissions wait for. These tiles are separate
 from the page tables' tiles of the same frames: GPU writes to a render target don't reach buffers over

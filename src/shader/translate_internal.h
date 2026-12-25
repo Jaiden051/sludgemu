@@ -914,6 +914,10 @@ bool is_cache_invalidation(RdnaOp op);
 // Sets t.writes_memory, t.device_scope, t.scalar_invalidation and t.coherent_loads from the reached blocks
 // (translate_prepare).
 void find_memory_ordering(Translator& t);
+// Both backends keep scalar loads on the UAV when the program bypasses or invalidates its cache.
+inline bool scalar_read_views(const Translator& t) {
+    return t.target->read_views && !t.coherent_loads && !t.scalar_invalidation;
+}
 // Whether a fence on unordered access memory comes right before program instruction `i` (only waits
 // between): an invalidation's, or the one an s_barrier carries in stages with groups (`group_barrier`).
 // Front ends emit one fence per run of invalidations, none right after a fenced barrier.

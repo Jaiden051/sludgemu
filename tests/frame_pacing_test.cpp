@@ -10,12 +10,15 @@ u64 presenter_completed() { // the GPU is done with every frame
 }
 
 static u64 g_shown[2], g_shown_at[2]; // the last two frames shown, and when
+static HANDLE g_both_shown;
 
 void presenter_flip(u64 value) {
     g_shown[0] = g_shown[1];
     g_shown_at[0] = g_shown_at[1];
     g_shown[1] = value;
     g_shown_at[1] = GetTickCount64();
+    if (value == 2)
+        SetEvent(g_both_shown);
 }
 
 void presenter_signal_completed(u64, HANDLE event) {
@@ -65,10 +68,19 @@ void test_frame_pacing() {
     FrameToken tokens[2] = {};
     for (FrameToken& token : tokens)
         CHECK(frame_wait_event(FRAME_EVENT_ORIGIN, 2000, nullptr, 0, &token) == S_OK);
+    g_both_shown = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    CHECK(g_both_shown != nullptr);
+    if (!g_both_shown)
+        return;
     frame_on_present(tokens[0], 1);
     frame_on_present(tokens[1], 2);
     CHECK(frame_wait_event(FRAME_EVENT_FLIP, 2000, nullptr, 0, &tokens[1]) == S_OK);
-    Sleep(20); // shown right after the flip
+    // The flip notification precedes presenter_flip on the scheduler thread.
+    DWORD shown = WaitForSingleObject(g_both_shown, 2000);
+    CHECK(shown == WAIT_OBJECT_0);
+    if (shown != WAIT_OBJECT_0)
+        return;
+    CloseHandle(g_both_shown);
     CHECK(g_shown[0] == 1 && g_shown[1] == 2);
     CHECK(g_shown_at[1] - g_shown_at[0] > 65);
 }

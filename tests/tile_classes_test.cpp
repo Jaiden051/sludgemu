@@ -98,6 +98,14 @@ static void test_target_view_touches() {
 }
 
 void test_tile_classes() {
+    CHECK(target_tiles_whole_range({D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES}, 3, 2, 2));
+    CHECK(target_tiles_whole_range({}, 1, 1, 1));
+    CHECK(!target_tiles_whole_range({}, 1, 1, 2));
+    CHECK(!target_tiles_whole_range({0, 3, 0, 2, 0, 1}, 3, 2, 2));
+    CHECK(!target_tiles_whole_range({0, 3, 0, 2, 1, 1}, 3, 2, 2));
+    CHECK(!target_tiles_whole_range({0, 2, 0, 2, 0, 2}, 3, 2, 2));
+    CHECK(!target_tiles_whole_range({0, 3, 0, 1, 0, 2}, 3, 2, 2));
+    CHECK(target_tiles_whole_range({0, 3, 0, 2, 0, 2}, 3, 2, 2));
     test_classes();
     test_map();
     test_target_view_touches();

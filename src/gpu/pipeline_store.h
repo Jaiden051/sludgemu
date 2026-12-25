@@ -99,9 +99,12 @@ HRESULT pipeline_store_make(u64 key, const PipelineDigest& digest,
                                               ID3D12PipelineState** out),
                             void* context, ID3D12PipelineState** out, PipelineOrigin* origin);
 
-// A compute pipeline made through the store (`desc.CachedPSO` is set by this).
+// A compute pipeline made through the store (`desc.CachedPSO` is set by this). A cached-only request
+// returns PIPELINE_E_CACHE_MISS rather than entering the driver without a blob.
+#define PIPELINE_E_CACHE_MISS ((HRESULT)0xE0534C45L)
 HRESULT pipeline_store_make_compute(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
-                                    u64 key, ID3D12PipelineState** out, PipelineOrigin* origin);
+                                    u64 key, ID3D12PipelineState** out, PipelineOrigin* origin,
+                                    bool cached_only = false);
 
 // Pipelines kept, and their bytes, since the store was opened (for reports).
 void pipeline_store_usage(u32* count, u64* bytes);

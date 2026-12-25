@@ -9,6 +9,7 @@
 #include "gpu/shared_tiles.h"
 #include "gpu/tile_classes.h"
 #include "gpu/tile_pool.h"
+#include "hle/d3d12/views.h"
 
 // The tiles of one subresource, or of one slice's packed mips (which desktop D3D12 maps together), in
 // the order a texture's tiles are numbered here: slice by slice, mip by mip, the packed ones last.
@@ -44,6 +45,7 @@ struct TargetTexture {
     u32 mips;                    // of the desktop texture
     u32 standard_mips;           // mips with tiles of their own; the rest are packed per slice
     u32 slices;                  // array slices of the desktop texture (1 for 3D textures)
+    u32 planes;
     D3D12_BARRIER_LAYOUT layout; // the desktop texture was created in
     volatile long active;        // 1 once touched by GPU work or an active same-class sibling
     bool srv_checked;            // SRV shown with no existing same-class shared tiles (re-checked on remap)
@@ -666,6 +668,7 @@ static TargetTexture* make_texture(ConsoleResource* r, ID3D12Resource* texture, 
     t->mips = mips;
     t->standard_mips = standard;
     t->slices = slices;
+    t->planes = desktop_plane_count(gpu_device(), d.Format);
     t->active = 0;
     t->srv_checked = false;
     t->stale = false;
@@ -1011,10 +1014,7 @@ void target_tiles_note(ListRecording* list, const ConsoleResource* r, const D3D1
     bool ends = b.LayoutAfter == D3D12_BARRIER_LAYOUT_UNDEFINED;
     bool starts = !ends && (b.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED ||
                             (b.Flags & D3D12_TEXTURE_BARRIER_FLAG_DISCARD));
-    const D3D12_BARRIER_SUBRESOURCE_RANGE& s = b.Subresources;
-    bool whole = s.NumMipLevels ? !s.IndexOrFirstMipLevel && s.NumMipLevels >= t->mips &&
-                                      !s.FirstArraySlice && s.NumArraySlices >= t->slices
-                                : s.IndexOrFirstMipLevel == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    bool whole = target_tiles_whole_range(b.Subresources, t->mips, t->slices, t->planes);
     if (!starts && !(ends && whole))
         return;
     if (list->target_use_count == list->target_use_capacity) {

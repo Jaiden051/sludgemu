@@ -174,7 +174,7 @@ static IrVal heap_view(IrTranslator& x, u32 reg, const DxilResource& shape) {
 // them (SHADER_READ_VIEW_OFFSET), as the console's scalar cache only reads. Not in programs that read past
 // that cache or invalidate it, to see what is stored while they run.
 static IrVal scalar_load_view(IrTranslator& x, u32 reg) {
-    if (!x.t.target->read_views || x.coherent_views || x.t.scalar_invalidation)
+    if (!scalar_read_views(x.t))
         return heap_view(x, reg, raw_shape(true));
     return ti_heap_handle(x, viewed_slot(x, reg), raw_shape(false), false, SHADER_READ_VIEW_OFFSET);
 }

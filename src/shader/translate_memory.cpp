@@ -614,9 +614,12 @@ static bool emit_scalar_memory(Translator& t, const RdnaInst& in) {
         emit(t, "uint o_ = (0x%xu + %s) & ~3u;", (u32)in.mem.offset, soffset(t, in, 1));
         emit(t, "uint n_ = d2_ * max(st_, 1u);");
         emit(t, "uint a_ = min(o_, 0x%xu) + %s;", SHADER_RAW_VIEW_OFFSET_LIMIT, view_bias(t, base));
-        // Constant buffers too are raw buffer views on desktop, unordered access views as every buffer view.
-        emit(t, "%sRWByteAddressBuffer b_ = ResourceDescriptorHeap[min(%s >> 5, %uu)];", coherence(t),
-             sgpr(t, base), SHADER_HEAP_NULL_SLOT);
+        if (scalar_read_views(t))
+            emit(t, "ByteAddressBuffer b_ = ResourceDescriptorHeap[min(%s >> 5, %uu) + %uu];",
+                 sgpr(t, base), SHADER_HEAP_NULL_SLOT, SHADER_READ_VIEW_OFFSET);
+        else
+            emit(t, "%sRWByteAddressBuffer b_ = ResourceDescriptorHeap[min(%s >> 5, %uu)];", coherence(t),
+                 sgpr(t, base), SHADER_HEAP_NULL_SLOT);
         for (u32 i = 0; i < dwords; i++)
             emit(t, "uint v%u_ = o_ + %uu < n_ ? b_.Load(a_ + %uu) : 0u;", i, 4 * i, 4 * i);
         for (u32 i = 0; i < dwords; i++)
