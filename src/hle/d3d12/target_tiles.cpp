@@ -740,8 +740,11 @@ static void activate_locked(TargetTexture* t) {
     }
 }
 
+// The class of all UAV twins of depth textures.
+#define TWIN_CLASS 1ull
+
 bool target_tiles_add(ConsoleResource* r, ID3D12Resource* texture, const D3D12_RESOURCE_DESC1& desc,
-                      D3D12_BARRIER_LAYOUT layout) {
+                      D3D12_BARRIER_LAYOUT layout, bool twin) {
     D3D12_RESOURCE_ALLOCATION_INFO info = console_resource_allocation_info(r->desc);
     if (info.SizeInBytes == UINT64_MAX || !g_targets.queue)
         return false;
@@ -752,7 +755,7 @@ bool target_tiles_add(ConsoleResource* r, ID3D12Resource* texture, const D3D12_R
     // Only render target and depth textures have metadata a discard initializes.
     const u32 written = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     t->initialized = (desc.Flags & written) == 0;
-    t->klass = target_texture_class(desc, t->mips, t->start);
+    t->klass = twin ? TWIN_CLASS : target_texture_class(desc, t->mips, t->start);
     AcquireSRWLockExclusive(&g_targets.lock);
     // Ids 0 and 1 aren't keys of the id map (and 0 means none).
     if (g_targets.next_id < 2)
@@ -795,7 +798,9 @@ bool target_tiles_add(ConsoleResource* r, ID3D12Resource* texture, const D3D12_R
     g_targets.entries[at] = t;
     g_targets.count++;
     g_targets.max_size = info.SizeInBytes > g_targets.max_size ? info.SizeInBytes : g_targets.max_size;
-    r->target = t;
+    (twin ? r->twin_target : r->target) = t;
+    if (twin)
+        activate_one_locked(t);
     // If an active sibling of the same class already exists at this address, activate immediately so
     // `t` maps the class's live tiles (0 extra VRAM).
     for (u32 i = lower_bound(t->start); i < g_targets.count && g_targets.entries[i]->start == t->start; i++) {
@@ -855,10 +860,7 @@ void target_tiles_touch_srv_id(u32 id) {
     ReleaseSRWLockExclusive(&g_targets.lock);
 }
 
-void target_tiles_remove(ConsoleResource* r) {
-    TargetTexture* t = r->target;
-    if (!t)
-        return;
+static void remove_texture(TargetTexture* t) {
     AcquireSRWLockExclusive(&g_targets.lock);
     // Room for the removed texture before dropping any of its state: on OOM there is no error channel,
     // and half-removed tracking would leave the texture neither live nor unmapped.
@@ -895,13 +897,20 @@ void target_tiles_remove(ConsoleResource* r) {
     // Its id names nothing from now on.
     tile_class_erase(&g_targets.ids, t->id, 0);
     t->resource = nullptr;
-    r->target = nullptr;
     // The title may let go of a texture while work writing it isn't submitted yet (on console the
     // memory is what that work writes). Its tiles stay mapped until the next submission unmaps them:
     // title work submitted after that waits for it (gpu_queue_follow_tiles), so its writes go nowhere.
     g_targets.removed[g_targets.removed_count] = t;
     g_targets.removed_count = g_targets.removed_count + 1;
     ReleaseSRWLockExclusive(&g_targets.lock);
+}
+
+void target_tiles_remove(ConsoleResource* r) {
+    if (r->target)
+        remove_texture(r->target);
+    if (r->twin_target)
+        remove_texture(r->twin_target);
+    r->target = r->twin_target = nullptr;
 }
 
 // Unmaps the tiles of a removed texture on the tile queue and lets go of them. Lock held.

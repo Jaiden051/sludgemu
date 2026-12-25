@@ -660,6 +660,7 @@ struct ConsoleResource {
     // Render target, depth and UAV textures: the desktop texture is reserved, its tiles shared with
     // textures over the same title memory (hle/d3d12/target_tiles.h).
     struct TargetTexture* target;
+    struct TargetTexture* twin_target; // depth_twin's, shared with other twins over the same title memory
     GpuSlots slots; // the desktop texture is small, placed in these slots of the tile pool
     u32 run_first;  // the desktop texture is placed in run_count tiles of the tile pool from this one on
     u32 run_count;  // (0: it isn't)

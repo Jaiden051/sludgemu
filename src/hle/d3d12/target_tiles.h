@@ -29,6 +29,10 @@
 // all (a discard keeps what the tile's last texture left). Subresources sharing tiles with a texture
 // of their class keep them: on console that memory holds what the other texture left there.
 //
+// UAV twins of depth textures (hle/d3d12/depth_twins.h) share tiles the same way among themselves only, all
+// of them: a twin's contents count just while its texture is in an unordered access layout, when the title's
+// memory is that texture's.
+//
 // SLUDGE_TARGET_TILES=0 turns this off (whole desktop textures, as before), for comparisons.
 
 void target_tiles_init();
@@ -41,9 +45,10 @@ bool target_tiles_eligible(const ConsoleResource* r);
 // `layout`; its tiles stay unmapped (Tier 2+ reads return zeros) until first GPU use (`target_tiles_touch`)
 // or an active same-class sibling shares its memory, then are mapped before the next title submission.
 // Takes a reference of its own. False (logged) if its tiles can't be followed: the caller makes a whole
-// texture instead.
+// texture instead. With `twin`, `texture` is the UAV twin of depth texture `r`, whose tiles are mapped before
+// the next title submission.
 bool target_tiles_add(ConsoleResource* r, ID3D12Resource* texture, const D3D12_RESOURCE_DESC1& desc,
-                      D3D12_BARRIER_LAYOUT layout);
+                      D3D12_BARRIER_LAYOUT layout, bool twin = false);
 
 // Marks `r` (or target texture `id`) as used so its tiles are resolved and mapped before the next
 // submission; also activates untouched same-class siblings at the same address. Lock-free once active.
@@ -68,7 +73,7 @@ inline bool target_tiles_view_touches(ViewKeyKind kind, bool has_target, bool lo
     return kind == VIEW_KEY_UAV && !loses_uav && !undefined;
 }
 
-// Before the resource is destroyed: its tiles go back (once the GPU is done with them).
+// Before the resource is destroyed: its tiles (and its twin's) go back (once the GPU is done with them).
 void target_tiles_remove(ConsoleResource* r);
 
 // Before a title submission: maps the tiles of textures made or remapped since the last one, and unmaps
