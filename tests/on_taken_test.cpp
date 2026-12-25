@@ -464,7 +464,6 @@ static bool ring_forget_burst(ID3D12CommandQueue* queue, u32 slot, GpuRing* ring
 static void run_ring_floor_case(ID3D12CommandQueue* queue, u32 slot) {
     u64 base = ring_current_bytes();
     GpuRing ring = {};
-    ring.upload = true;
     ring.slot = slot;
     u64 off = 0;
 
@@ -485,7 +484,6 @@ static void run_ring_floor_case(ID3D12CommandQueue* queue, u32 slot) {
         return;
     CHECK(ring.buffer == nullptr);
     CHECK(ring.address == 0);
-    CHECK(ring.mapped == nullptr);
     CHECK(ring.floor_size == MiB(24));
     CHECK(ring_current_bytes() == base); // released: the rings' current bytes are back at the baseline
     printf("ring-floor: 64 MiB drained shrink -> released, floor 24 MiB, current %llu MiB\n",
@@ -512,11 +510,10 @@ static void run_ring_floor_case(ID3D12CommandQueue* queue, u32 slot) {
     gpu_ring_trim(&ring);
     CHECK(ring.space.size == MiB(24));
 
-    // The serial-scratch path takes the same floor, on a default-heap buffer (scratch is GPU-only): grow
+    // The serial-scratch path takes the same floor: grow
     // to 64 MiB, look (nothing shrinks yet), then shrink to 24 with nothing in flight, then allocate a
     // small batch - the buffer comes back at 24 MiB.
-    gpu_ring_release(&ring); // explicit release clears the floor before the default-heap ring starts
-    ring.upload = false;
+    gpu_ring_release(&ring); // explicit release clears the floor before the next ring starts
     if (!ring_alloc_or_stop(&ring, MiB(64), true, &off))
         return;
     CHECK(ring.space.size == MiB(64));
@@ -553,6 +550,79 @@ static void run_ring_floor_case(ID3D12CommandQueue* queue, u32 slot) {
 
     gpu_wait_idle(); // retirement drain: every buffer the ring made is destroyed
     CHECK(ring_current_bytes() == base);
+}
+
+// An upload ring grows by parts: what was handed out keeps its buffer, regions come back in every part, and
+// parts go one look at a time once unused, those within 256 MiB only after a minute.
+static void run_ring_parts_case(ID3D12CommandQueue* queue, u32 slot) {
+    u64 base = ring_current_bytes();
+    GpuRing ring = {};
+    ring.upload = true;
+    ring.slot = slot;
+    ring.soft_cap = MiB(256);
+    u64 off = 0;
+    if (!ring_alloc_or_stop(&ring, MiB(10), false, &off)) // 16 MiB
+        return;
+    ID3D12Resource* first = ring.buffer;
+    u8* text = ring.mapped + off;
+    memset(text, 0x5a, 64);
+    for (u32 i = 0; i < 6; i++) { // 40 MiB each
+        if (!ring_alloc_or_stop(&ring, MiB(30), false, &off))
+            return;
+        CHECK(off == 0 && ring.space.size == MiB(40) && ring.buffer != first);
+        memset(ring.mapped + off, 0xa5, 64);
+    }
+    CHECK(ring_current_bytes() == base + MiB(256));
+    CHECK(text[0] == 0x5a && text[63] == 0x5a);
+    // What fits beside the regions in use goes there, in any part.
+    if (!ring_alloc_or_stop(&ring, MiB(5), false, &off))
+        return;
+    CHECK(ring_current_bytes() == base + MiB(256));
+    ring.look_at = 0;
+    gpu_ring_trim(&ring); // nothing submitted: every part stays
+    CHECK(ring_current_bytes() == base + MiB(256));
+
+    // At the cap the ring waits for the oldest submission instead of growing.
+    u64 number = gpu_queue_reserve(slot);
+    gpu_ring_submitted(&ring, number);
+    gpu_queue_execute_reserved(queue, slot, number, 0, nullptr);
+    if (!ring_alloc_or_stop(&ring, MiB(30), false, &off))
+        return;
+    CHECK(ring_current_bytes() == base + MiB(256));
+    ring_submit_empty(queue, slot, &ring);
+
+    // Without a cap it grows on. Once unused, a part goes each look down to 256 MiB.
+    ring.soft_cap = 0;
+    for (u32 i = 0; i < 9; i++)
+        if (!ring_alloc_or_stop(&ring, MiB(30), false, &off))
+            return;
+    CHECK(ring_current_bytes() == base + MiB(376));
+    ring_submit_empty(queue, slot, &ring);
+    for (u32 i = 0; i < 8; i++) {
+        if (!ring_alloc_or_stop(&ring, MiB(4), false, &off))
+            return;
+        ring_submit_empty(queue, slot, &ring);
+        u64 before = ring_current_bytes();
+        ring.look_at = 0;
+        gpu_ring_trim(&ring);
+        CHECK(before - ring_current_bytes() <= MiB(40));
+    }
+    CHECK(ring_current_bytes() > base + MiB(200) && ring_current_bytes() <= base + MiB(256));
+    // Unused for the looks remembered, the rest goes too.
+    for (u32 i = 0; i < RING_SPACE_LOOKS + 8; i++) {
+        ring.look_at = 0;
+        gpu_ring_trim(&ring);
+    }
+    CHECK(ring.buffer == nullptr && !ring.next);
+    CHECK(ring_current_bytes() == base);
+
+    // More than a part at once gets one of its size; a release gives up all parts.
+    if (!ring_alloc_or_stop(&ring, MiB(4), false, &off) || !ring_alloc_or_stop(&ring, MiB(50), false, &off))
+        return;
+    CHECK(ring.space.size == MiB(50) && ring.next);
+    gpu_ring_release(&ring);
+    CHECK(ring.buffer == nullptr && !ring.next && ring_current_bytes() == base);
+    gpu_wait_idle();
 }
 
 // Completed slots are reclaimed by the normal reclaim paths (gpu_tiles_reclaim, and the periodic
@@ -921,6 +991,7 @@ static int run_tile_reclaim(ID3D12Device13* device) {
     gpu_wait_idle();
 
     run_ring_floor_case(queue, slot);
+    run_ring_parts_case(queue, slot);
     gpu_queue_unregister(slot);
     queue->Release();
     printf("on_taken: tile-reclaim %s (%d failures)\n", g_failures ? "FAILED" : "passed", g_failures);

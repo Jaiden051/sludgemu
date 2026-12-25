@@ -20,6 +20,11 @@ struct GpuRing {
     u64 address; // the buffer's GPU address
     u32 slot;    // the queue's submission tracking (gpu_queue_register)
     RingSpace space;
+    // The list of an upload ring's other parts, each with a buffer and space of its own; the last region came
+    // from this one. It grows by a part instead of moving to a larger buffer: mapping video memory for the
+    // CPU takes the driver a third of a millisecond per MiB, as does giving it back, and other threads can't
+    // create resources meanwhile.
+    GpuRing* next;
     u64 look_at;  // when gpu_ring_trim looks next (GetTickCount64)
     u64 soft_cap; // 0: grow unbounded (title queues). Non-zero (non-blocking internal queues only): wait for
                   // oldest submissions on slot before growing past soft_cap.
@@ -27,10 +32,11 @@ struct GpuRing {
                     // made at least this big, until it is used or `look_at` (the next look) passes
 };
 
-// Hands out `bytes` (aligned to `alignment`). Never waits for the GPU: when the regions still in use
-// leave no room, the ring grows to hold them and the request again (at least doubling). Regions handed out
-// before the call stay valid: a grown ring has a new buffer, the old one retired with gpu_retire (users hold
-// a reference until their work is submitted). Fails, logged, without memory.
+// Hands out `bytes` (aligned to `alignment`) of `buffer`, which may be another one than before the call.
+// Doesn't wait for the GPU below soft_cap: when the regions still in use leave no room, an upload ring gets
+// another part, and other rings grow to hold them and the request again (at least doubling). Regions handed
+// out before the call stay valid: the buffer a ring grew out of is retired with gpu_retire (users hold a
+// reference until their work is submitted). Fails, logged, without memory.
 bool gpu_ring_alloc(GpuRing* ring, u64 bytes, u64 alignment, u64* offset);
 
 // Allocates a whole serialized batch at offset 0 of the ring buffer, growing it (retiring the old
@@ -43,7 +49,9 @@ bool gpu_ring_alloc_serial_scratch(GpuRing* ring, u64 bytes, u64 alignment, u64*
 // The regions handed out since the last call are used by submission `number` of the ring's queue.
 void gpu_ring_submitted(GpuRing* ring, u64 number);
 
-// Gives back what a burst of work grew the ring to: every few seconds it is recreated at the size
+// Gives back what a burst of work grew the ring to. An upload ring loses a part every few seconds: one
+// nothing was taken from for a minute, or since the last look if the ring is larger than 256 MiB.
+// Another ring is every few seconds recreated at the size
 // ring_space_look finds for it, when that is half of it or less, and released altogether when nothing was
 // taken from it for a minute. A shrink with nothing in flight releases the buffer instead of
 // creating the replacement, keeping its size as the next allocation's floor (one look period at most):
