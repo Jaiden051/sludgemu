@@ -127,6 +127,8 @@ void WINAPI list_resolve_subresource(ConsoleCommandList* self, void* dst, UINT d
 // ROOT_VIEW_REACH. 0 (logged) outside of GPU-visible memory.
 #define ROOT_VIEW_REACH MiB(4)
 u64 list_root_view_address(ConsoleCommandList* self, u64 address, GpuAccess access, bool constants = false);
+// Views without a size may reach further into [address, address + size) than before.
+void console_root_views_changed(u64 address, u64 size);
 
 extern const ConsoleEntry k_list_work_entries[];
 extern const u32 k_list_work_entry_count;

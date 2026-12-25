@@ -29,6 +29,7 @@ add_executable(sludgemu_tests
     texture_source_plan_test.cpp
     reserved_pool_test.cpp
     page_entries_test.cpp
+    page_origins_test.cpp
     submit_group_test.cpp
     page_write_test.cpp
     dxil_writer_test.cpp
@@ -100,6 +101,7 @@ add_executable(sludgemu_tests
     ${PROJECT_SOURCE_DIR}/src/gpu/shared_tiles.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/tile_classes.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/page_entries.cpp
+    ${PROJECT_SOURCE_DIR}/src/gpu/page_origins.cpp
     ${PROJECT_SOURCE_DIR}/src/gpu/page_write.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/dstorage/bcpack.cpp
     ${PROJECT_SOURCE_DIR}/src/hle/dstorage/swizzle.cpp

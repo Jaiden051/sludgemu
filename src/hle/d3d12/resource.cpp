@@ -11,6 +11,7 @@
 #include "core/memory.h"
 #include "hle/d3d12/barriers.h"
 #include "hle/d3d12/d3d12_objects.h"
+#include "hle/d3d12/command_list.h"
 #include "hle/d3d12/depth_twins.h"
 #include "hle/d3d12/placed_targets.h"
 #include "hle/d3d12/reserved_pool.h"
@@ -22,6 +23,7 @@
 #include "gpu/formats.h"
 #include "gpu/gpu_ring.h"
 #include "gpu/gpu_window.h"
+#include "gpu/page_origins.h"
 #include "gpu/page_tables.h"
 #include "gpu/rt_structures.h"
 #include "gpu/shader_programs.h"
@@ -1093,6 +1095,9 @@ bool console_resource_buffer_cached(const ConsoleResource* r, GpuAccess access, 
 
 static void resource_destroy(void* object) {
     ConsoleResource* r = (ConsoleResource*)object;
+    if (r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+        page_origins_remove_texture(r->gpu_address, r->console_bytes, r->origin_time))
+        console_root_views_changed(r->gpu_address, r->console_bytes);
     if (r->shared_backing) {
         console_release(r->shared_backing);
         r->shared_backing = nullptr;
@@ -1309,6 +1314,8 @@ static ConsoleResource* new_resource(u64 gpu_address, const D3D12_RESOURCE_DESC1
         r->sync_tracks = texture_sync_tracks(r->desc);
         r->loses_uav = !r->sync_tracks && console_texture_loses_uav(r->desc);
     }
+    if (r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+        r->origin_time = page_origins_add_texture(gpu_address, r->console_bytes);
     if (placed_view)
         r->view_first_mip = 0xFFFFFFFFu;
     if (r->sync_tracks && !shared_backing)

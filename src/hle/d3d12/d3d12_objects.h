@@ -683,6 +683,7 @@ struct ConsoleResource {
     u32 texture_index;
     u64 desktop_bytes;
     u64 console_bytes;
+    u32 origin_time; // textures': from page_origins_add_texture
 
     bool placed_view; // made for views of placed memory, never seen by the title (console_placed_texture)
     // A texture whose contents come from title memory (texture_sync_tracks) that GPU copies or resolves wrote

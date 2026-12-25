@@ -494,6 +494,10 @@ static void on_root_view_mapping_changed(const MemChange* changes, u32 count) {
         root_view_epoch_bump_range(&g_root_view_epochs, (u64)changes[i].base, changes[i].size);
 }
 
+void console_root_views_changed(u64 address, u64 size) {
+    root_view_epoch_bump_range(&g_root_view_epochs, address, size);
+}
+
 static u64 root_address(ConsoleCommandList* self, u64 address, u64 reach, GpuAccess access) {
     GpuAddress a;
     if (!address)
