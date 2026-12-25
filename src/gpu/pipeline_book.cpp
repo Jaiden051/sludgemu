@@ -609,8 +609,7 @@ u32 book_warm_order(const PipelineBook* book, const WarmSet* done, u32* out, boo
     u32 count = 0;
     for (u32 i = 0; i < book->pipelines.count; i++) {
         const BookPipeline& p = book->pipelines[i];
-        // Those a dispatch used, or the others, which would hold the title's start for compiles it may never
-        // need: they are made only when asked for.
+        // Those a dispatch used, or the others, which come last: the title may never need them.
         if (((p.flags & BOOK_DISPATCHED) == 0) == never_dispatched && p.program &&
             book_find_signature(book, p.signature) && !warm_set_has(done, book_entry_id(p)))
             out[count++] = i;

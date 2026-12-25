@@ -173,10 +173,10 @@ Shaders and pipelines are built in the background and cached for later runs.
 A draw waits for its exact pipeline if compilation is still in progress.
 
 Before startup, sludgemu prepares previously drawn graphics pipelines and
-dispatched compute pipelines. Compute pipelines that were only created
-do not delay startup. **Translating shaders** rebuilds shaders
-from cached title code. **Preparing shaders** compiles pipelines to populate
-the driver's cache. If the driver rejects a recorded pipeline during preparation,
+dispatched compute pipelines, then compute pipelines that were only created. Past
+the dispatched ones it stops after three minutes, and the next launch goes on.
+**Translating shaders** rebuilds shaders from cached title code. **Preparing
+shaders** compiles pipelines to populate the driver's cache. If the driver rejects a recorded pipeline during preparation,
 later launches with the same driver and shader generation leave it to the title
 to create on demand. Use `--no-warm-pipelines` to skip preparation at startup
 and compile on demand instead.
@@ -184,9 +184,8 @@ and compile on demand instead.
 A pipeline that no earlier run used is compiled when the title first needs it,
 which can freeze the picture for several seconds. To avoid that, launch once with
 `--warm-all-pipelines` after a session that reached gameplay. Without a time limit,
-it prepares the compute pipelines the title has created so far, and one graphics
-pipeline for each large shader: drivers keep compiled shaders, and make other
-pipelines of the same ones in milliseconds. For 5,500 graphics pipelines that took
+it prepares all of these, and one graphics pipeline for each large shader: drivers
+keep compiled shaders, and make other pipelines of the same ones in milliseconds. For 5,500 graphics pipelines that took
 17 minutes on a laptop and 3 GB in the driver's shader cache, once per driver and
 shader generation. Launching with the option again checks that the driver still has
 them all, in under a minute, and makes what it lost. Close the window to stop: what
