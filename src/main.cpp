@@ -47,6 +47,7 @@
 #include "gpu/console_layout.h"
 #include "gpu/frame_dump.h"
 #include "gpu/gpu.h"
+#include "gpu/gpu_window.h"
 #include "gpu/pipeline_warmup.h"
 #include "gpu/presenter.h"
 #include "gpu/streamline.h"
@@ -568,5 +569,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
             LOG_W("main", "DLSS is unavailable; FidelityFX upscales");
     }
 
+    // Before the title takes memory: the heaps over physical memory open while nothing uses it.
+    if (gpu_device())
+        gpu_window_init();
     g_loader.run_main();
 }

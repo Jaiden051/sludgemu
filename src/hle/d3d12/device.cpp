@@ -390,7 +390,6 @@ HRESULT console_create_device(void* adapter, const ConsoleDeviceParams* params, 
         console_fence_init();
         console_command_allocator_init();
         console_command_list_init();
-        gpu_window_init();
         gpu_directory_init(); // before the first heap, which takes its views
         gpu_eager_init();
         gpu_page_tables_init();

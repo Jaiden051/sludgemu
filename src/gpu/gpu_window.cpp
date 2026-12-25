@@ -564,8 +564,8 @@ static ID3D12Resource* place_window(ID3D12Heap* heap, u64 offset, u64 size) {
 // physical memory stays valid. It is opened as the chunk is made, while nothing uses the memory yet:
 // opening a heap makes Windows read and write back the first byte of every page, which undoes what others
 // (the title, the decoders) write there in between.
-// shortcut: without room for it then (see upload_window_fits), or a device yet, it opens when the GPU first
-// reaches the chunk, over memory in use; needs smaller chunks if that loses writes on such systems.
+// shortcut: without room for it then (see upload_window_fits), it opens when the GPU first reaches the chunk,
+// over memory in use; needs smaller chunks if that loses writes on such systems.
 struct ChunkWindow {
     ID3D12Resource* buffer;
     u64 desktop_address;
