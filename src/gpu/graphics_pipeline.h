@@ -106,6 +106,7 @@ enum PipelineVariantState : u32 {
     VARIANT_BUILDING,
     VARIANT_READY,
     VARIANT_FAILED,
+    VARIANT_LET_GO, // a guess, made and released: a draw makes it again from the pipeline store
 };
 
 #define PIPELINE_MAX_VARIANTS 8
@@ -129,6 +130,7 @@ struct PipelineVariant {
     // Something came to wait for it while it was built ahead: its compile goes before those made ahead
     // when memory is short (gpu/pipeline_admission.h).
     volatile bool wanted;
+    volatile bool guessed; // made as a draw waited for a pipeline created next to it; no draw used it yet
     u64 done_us; // shader_wait_now_us() when it was made or failed (set before `state`)
 };
 

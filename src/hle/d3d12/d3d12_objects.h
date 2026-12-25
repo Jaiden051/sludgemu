@@ -1234,6 +1234,10 @@ struct ConsolePipelineState {
     ConsolePipelineState* twin;
     ConsolePipelineState* next_listed; // in the list of pipelines later ones can be twins of
     bool listed;
+    // Graphics pipelines without a twin, in creation order, and the formats each was created for.
+    ConsolePipelineState* created_before;
+    ConsolePipelineState* created_after;
+    PipelineOutputs created_for;
     u64 created_us;                    // shader_wait_now_us() at creation, for the log of long waits
     volatile long dispatch_remembered; // compute: dispatched, and remembered for later runs
     volatile long dispatch_book_noted; // compute: BOOK_DISPATCHED noted in the pipeline book
