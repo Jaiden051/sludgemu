@@ -1369,6 +1369,12 @@ bool mem_commit_available(u64 bytes) {
     return !GlobalMemoryStatusEx(&m) || m.ullAvailPageFile >= bytes;
 }
 
+static MemChunkListener g_chunk_listener;
+
+void mem_set_chunk_listener(MemChunkListener listener) {
+    g_chunk_listener = listener;
+}
+
 // Creates the section for a chunk and maps it into its slot of the linear view. phys_lock held.
 static void create_chunk(u32 index) {
     HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_COMMIT,
@@ -1387,6 +1393,8 @@ static void create_chunk(u32 index) {
                   MEM_CHUNK_SIZE, MEM_VA_CAT_CHUNK_LINEAR, MEM_VA_COMMIT, 0);
     LOG_I("memory", "physical chunk %u committed (%llu MiB) at %llu ms, bound %llu MiB", index,
           MEM_CHUNK_SIZE >> 20, g_mem.chunk_created_ms[index], g_mem.bound_real * MEM_PAGE_SIZE >> 20);
+    if (g_chunk_listener)
+        g_chunk_listener(index, slot);
 }
 
 // Whether the chunks made so far have frames free beyond a slack of an eighth: worth filling before

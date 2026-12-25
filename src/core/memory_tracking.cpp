@@ -3293,6 +3293,43 @@ void mem_poll_device_writes() {
     }
 }
 
+// A store that faults meanwhile waits for the range lock, finds its page writable and is retried.
+void mem_with_writes_held(const void* base, u64 size, void (*fn)(void* context), void* context) {
+    SmallList<Span, 16> held;
+    SmallList<DWORD, 16> protections;
+    u64 end = (u64)base + size;
+    DWORD old;
+    AcquireSRWLockExclusive(&g_mem.range_lock);
+    for (u64 va = (u64)base; va < end;) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery((const void*)va, &mbi, sizeof(mbi)))
+            break;
+        u64 stop = (u64)mbi.BaseAddress + mbi.RegionSize;
+        stop = stop < end ? stop : end;
+        if (mbi.State == MEM_COMMIT && (mbi.Protect & 0xFF) == PAGE_READWRITE) {
+            if (mem_device_writes_pending(va, stop - va)) { // page by page then
+                u64 page_end = ALIGN_DOWN(va, MEM_PAGE_SIZE) + MEM_PAGE_SIZE;
+                stop = stop < page_end ? stop : page_end;
+            }
+            if (!mem_device_writes_pending(va, stop - va) &&
+                VirtualProtect((void*)va, stop - va, PAGE_READONLY, &old)) {
+                held.push({va, stop});
+                protections.push(mbi.Protect);
+            }
+        }
+        va = stop;
+    }
+    // Nor do stores sent around a watch land.
+    tracking_ranges_changed();
+    FlushProcessWriteBuffers();
+    wait_served_stores(nullptr, 0);
+    fn(context);
+    for (u32 i = 0; i < held.count; i++)
+        VirtualProtect((void*)held.items[i].start, held.items[i].end - held.items[i].start,
+                       protections.items[i], &old);
+    ReleaseSRWLockExclusive(&g_mem.range_lock);
+}
+
 // --- where frames show -------------------------------------------------------------------------------
 
 u32 mem_frame_addresses(u64 pfn, u64* vas, u32 max) {

@@ -102,6 +102,11 @@ u8* mem_physical_bound_ptr(u64 pfn);
 typedef void (*MemFramesFreedListener)(u64 count, const u64* pfns);
 void mem_set_frames_freed_listener(MemFramesFreedListener listener);
 
+// Called when a chunk of physical memory was made (see below), with its place in the linear view, before
+// any of its frames is given out. The physical memory lock is held: the listener can't use frames.
+typedef void (*MemChunkListener)(u32 chunk, void* view);
+void mem_set_chunk_listener(MemChunkListener listener);
+
 // Physical memory chunks (committed sections, nullptr until first used). Chunk i holds frames
 // [i * MEM_CHUNK_PAGES, (i + 1) * MEM_CHUNK_PAGES). Allocations that fit in a chunk get consecutive
 // frames of one chunk where possible, so the GPU can see them as one block.
@@ -580,6 +585,11 @@ bool mem_device_writes_outstanding();
 u32 mem_device_writes_finished();
 // Reports the device writes that finished.
 void mem_poll_device_writes();
+
+// Runs `fn` while no store of the title's lands in [base, base + size) of one GPU memory section: threads
+// storing there wait until it is done. Memory a device is writing isn't held (its writes would fail). The
+// memory system is locked: `fn` can't use it.
+void mem_with_writes_held(const void* base, u64 size, void (*fn)(void* context), void* context);
 
 // The title addresses showing the page frame with page number `pfn`: up to `max` of them in `vas`,
 // returning how many there are.

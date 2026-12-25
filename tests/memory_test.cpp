@@ -1557,6 +1557,51 @@ static void on_gpu_protection(const u8* base, u64 size) {
 // GPU protection per page: pieces record read-only or writable, clipped to their range; a change is
 // reported only where the GPU may have reached the pages already (frames mapped in a placeholder range, any
 // page of other ranges); a slot reused after a release starts with nothing recorded.
+// Opening a GPU heap over memory reads and writes back the first byte of every page.
+static void write_back_page_starts(void* context) {
+    volatile u8* view = *(u8**)context;
+    for (u32 round = 0; round < 50; round++)
+        for (u64 at = 0; at < MiB(1); at += 4096)
+            view[at] = view[at];
+}
+
+static DWORD WINAPI store_page_starts(void* context) {
+    volatile u32* p = *(volatile u32**)context;
+    volatile long* stop = ((volatile long**)context)[1];
+    for (u32 value = 1; !*stop; value++) {
+        for (u64 at = 0; at < MiB(1) / 4; at += 1024) {
+            if (value > 1 && p[at] != value - 1)
+                return 1; // the store before was undone
+            p[at] = value;
+        }
+    }
+    return 0;
+}
+
+static void test_writes_held() {
+    MemAddressLimits limits = {0x180000000ull, 0x5FFFFFFFFFull, 0};
+    u8* p = (u8*)mem_alloc_virtual(nullptr, MiB(1), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, limits,
+                                   MEM_RANGE_GPU, 0);
+    CHECK(p != nullptr);
+    if (!p)
+        return;
+    u8* host = mem_backing_host_ptr(p, MiB(1), false);
+    CHECK(host && host != p);
+    volatile long stop = 0;
+    void* context[2] = {p, (void*)&stop};
+    HANDLE thread = CreateThread(nullptr, 0, store_page_starts, context, 0, nullptr);
+    for (u32 i = 0; i < 50 && host; i++)
+        mem_with_writes_held(p, MiB(1), write_back_page_starts, &host);
+    stop = 1;
+    WaitForSingleObject(thread, INFINITE);
+    DWORD undone = 1;
+    CHECK(GetExitCodeThread(thread, &undone) && !undone);
+    CloseHandle(thread);
+    p[0] = 7; // writable again
+    CHECK(host && host[0] == 7);
+    CHECK(mem_release(p));
+}
+
 static void test_gpu_protection() {
     mem_set_gpu_protection_listener(on_gpu_protection);
     MemAddressLimits limits = {};
@@ -4986,6 +5031,7 @@ int main(int argc, char** argv) {
     test_pending_pages();
     test_lazy_commit();
     test_gpu_section_ranges();
+    test_writes_held();
     test_release_after_listeners();
     test_gpu_protection();
     test_write_watches();
