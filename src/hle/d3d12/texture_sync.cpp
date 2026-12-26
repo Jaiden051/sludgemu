@@ -3861,7 +3861,7 @@ static struct {
     volatile LONG next;
     volatile LONG closed; // a failure to close a part's list
     GpuRing* scratch;
-    GpuRing* staging;
+    GpuRing* staging; // null for batches with no staged copies
     u64 base, staged_base;
     bool detiles;
     D3D12_BARRIER_GROUP before[2], after[2];
@@ -4763,6 +4763,8 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
 
 // Copies what a part's loads read from staging there.
 static u64 stage_part(const UploadPart& part) {
+    if (!s_recording.staging)
+        return 0;
     u8* staged = s_recording.staging->mapped + s_recording.staged_base;
     u64 bytes = 0;
     for (u32 l = part.first; l < part.end; l++) {
@@ -5493,7 +5495,7 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
         }
     }
     s_recording.scratch = scratch;
-    s_recording.staging = staging;
+    s_recording.staging = staged_total ? staging : nullptr;
     s_recording.base = base;
     s_recording.staged_base = staged_base;
     s_recording.detiles = total > 0;

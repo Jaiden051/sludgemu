@@ -587,9 +587,9 @@ u32 mem_device_writes_finished();
 void mem_poll_device_writes();
 
 // Runs `fn` while no store of the title's lands in [base, base + size) of one GPU memory section: threads
-// storing there wait until it is done. Memory a device is writing isn't held (its writes would fail). The
-// memory system is locked: `fn` can't use it.
-void mem_with_writes_held(const void* base, u64 size, void (*fn)(void* context), void* context);
+// storing there wait until it is done. Returns false without calling `fn` if a device is writing there
+// or the range cannot be protected. The memory system is locked: `fn` can't use it.
+bool mem_with_writes_held(const void* base, u64 size, void (*fn)(void* context), void* context);
 
 // The title addresses showing the page frame with page number `pfn`: up to `max` of them in `vas`,
 // returning how many there are.

@@ -1441,8 +1441,9 @@ static void variant_arm_stall(PipelineVariant* v) {
 static void finish_variant(PipelineVariant* v, ID3D12PipelineState* desktop, ID3D12RootSignature* signature) {
     // A guess no draw came for yet: the pipeline store and the driver keep what it took to make, not this
     // process its memory (most are never drawn with).
-    bool let_go = desktop && v->guessed;
-    if (let_go) {
+    // A speculative failure must not permanently fail a later real draw either.
+    bool let_go = v->guessed;
+    if (let_go && desktop) {
         desktop->Release();
         desktop = nullptr;
     }
@@ -2558,11 +2559,14 @@ static ID3D12PipelineState* wait_for_pipeline(ConsolePipelineState* pso, const P
         v = find_variant(pso, key);
         if (!v)
             v = request_variant(pso, key);
-        if (v && !pso->compute)
-            take_guess(pso, v);
+        // Decide from one observation. A guess can publish LET_GO between a failed
+        // claim and a second state read; either observation must enter the wait path.
+        u32 state = v ? v->state : VARIANT_FAILED;
         if (!v) {
             r = SHADER_WAIT_FAILED;
-        } else if (v->state == VARIANT_BUILDING) {
+        } else if (state == VARIANT_BUILDING || state == VARIANT_LET_GO) {
+            if (!pso->compute)
+                take_guess(pso, v);
             // A dispatch's pipeline is known from now on, as in console_pipeline_request.
             if (pso->compute) {
                 remember_variant(pso, key, true);
@@ -3395,10 +3399,9 @@ static void build_guess(const ColdGuess& guess) {
         outputs.rect_list = guess.rect_list;
         bool added;
         PipelineVariant* v = add_variant(pso, variant_key(pso, &outputs), 0, &added);
-        if (added) {
-            v->guessed = true;
-            if (!InterlockedExchange(&v->build_claimed, 1)) // a draw may have come to wait for it
-                build_variant(pso, v, false, false, false, false);
+        if (added && !InterlockedExchange(&v->build_claimed, 1)) {
+            v->guessed = !v->wanted;
+            build_variant(pso, v, false, false, false, false);
         }
     }
     console_release(pso);

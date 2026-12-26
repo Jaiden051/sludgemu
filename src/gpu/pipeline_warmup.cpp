@@ -83,7 +83,7 @@ struct Warmup {
     HWND window;
     bool shown;
     bool closed;
-    u32 cut_from_ms;    // when the phases that are cut short began, the graphics programs translated
+    u32 cut_from_ms;    // start of the shared budget after dispatched compute
     bool out_of_time;   // WARM_TITLE_WAIT_MS passed since: the helpers are ended, the title starts
     u32 title_finished; // the progress the window shows (on_tick)
     const wchar_t* display_name;
@@ -825,13 +825,9 @@ static int compare_heavy_desc(const void* a, const void* b) {
 // what is in the file it gets: the title's, starting alone, gets the first.
 static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorded) {
     bool quit = false;
-    u32 began_ms = elapsed_ms(w);
     count = provide_programs(w, count, &quit);
     if (quit)
         return false;
-    // The time graphics pipelines get is for making them, not for translating their programs after an update.
-    if (w->graphics && !w->out_of_time)
-        w->cut_from_ms += elapsed_ms(w) - began_ms;
     // Rectangle list pipelines' geometry shaders, compiled before the book is held (a compile takes a
     // while): those that can't be had are dropped, the rest compacted in order (on_done finds a recipe
     // by its index in the list).

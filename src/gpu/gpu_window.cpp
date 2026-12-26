@@ -672,7 +672,8 @@ static ID3D12Resource* open_private_window(const MemBlock& block) {
         o->hr =
             gpu_device()->OpenExistingHeapFromAddress1(o->block.host, o->block.size, IID_PPV_ARGS(&o->heap));
     };
-    mem_with_writes_held(block.base, block.size, open, &opening);
+    if (!mem_with_writes_held(block.base, block.size, open, &opening))
+        return nullptr; // leave it to the page tables rather than race a writer
     ID3D12Heap* heap = opening.heap;
     HRESULT hr = opening.hr;
     if (FAILED(hr)) {

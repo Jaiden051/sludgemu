@@ -1554,9 +1554,6 @@ static void on_gpu_protection(const u8* base, u64 size) {
     g_protection_size = size;
 }
 
-// GPU protection per page: pieces record read-only or writable, clipped to their range; a change is
-// reported only where the GPU may have reached the pages already (frames mapped in a placeholder range, any
-// page of other ranges); a slot reused after a release starts with nothing recorded.
 // Opening a GPU heap over memory reads and writes back the first byte of every page.
 static void write_back_page_starts(void* context) {
     volatile u8* view = *(u8**)context;
@@ -1587,11 +1584,33 @@ static void test_writes_held() {
         return;
     u8* host = mem_backing_host_ptr(p, MiB(1), false);
     CHECK(host && host != p);
+    auto mark = [](void* context) { *(bool*)context = true; };
+    bool opened = false;
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    MemSpan destination = {(u64)p + 4096, 1};
+    mem_expect_device_writes(done, &destination, 1);
+    CHECK(!mem_with_writes_held(p, MiB(1), mark, &opened) && !opened);
+    p[4096] = 3;
+    SetEvent(done);
+    mem_poll_device_writes();
+    CHECK(mem_with_writes_held(p, MiB(1), mark, &opened) && opened);
+
+    // A hole after a writable region must cancel the open and undo the partial hold.
+    u8* partial = (u8*)VirtualAlloc(nullptr, 2 * PAGE, MEM_RESERVE, PAGE_READWRITE);
+    CHECK(partial && VirtualAlloc(partial, PAGE, MEM_COMMIT, PAGE_READWRITE) == partial);
+    if (partial) {
+        opened = false;
+        CHECK(!mem_with_writes_held(partial, 2 * PAGE, mark, &opened) && !opened);
+        MEMORY_BASIC_INFORMATION mbi;
+        CHECK(VirtualQuery(partial, &mbi, sizeof(mbi)) && mbi.Protect == PAGE_READWRITE);
+        VirtualFree(partial, 0, MEM_RELEASE);
+    }
+
     volatile long stop = 0;
     void* context[2] = {p, (void*)&stop};
     HANDLE thread = CreateThread(nullptr, 0, store_page_starts, context, 0, nullptr);
     for (u32 i = 0; i < 50 && host; i++)
-        mem_with_writes_held(p, MiB(1), write_back_page_starts, &host);
+        CHECK(mem_with_writes_held(p, MiB(1), write_back_page_starts, &host));
     stop = 1;
     WaitForSingleObject(thread, INFINITE);
     DWORD undone = 1;
@@ -1602,6 +1621,9 @@ static void test_writes_held() {
     CHECK(mem_release(p));
 }
 
+// GPU protection per page: pieces record read-only or writable, clipped to their range; a change is
+// reported only where the GPU may have reached the pages already (frames mapped in a placeholder range, any
+// page of other ranges); a slot reused after a release starts with nothing recorded.
 static void test_gpu_protection() {
     mem_set_gpu_protection_listener(on_gpu_protection);
     MemAddressLimits limits = {};
