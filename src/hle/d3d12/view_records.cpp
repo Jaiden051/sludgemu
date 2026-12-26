@@ -520,7 +520,8 @@ bool view_records_tick(ViewRecords* t, u64 now_ms) {
             if (view_record_refs(r) != 0 || InterlockedCompareExchange(&r->listed, 1, 0) != 0)
                 continue;
         }
-        if (epoch - r->used < VIEW_RECORD_GRACE_EPOCHS) {
+        u32 grace = r->key.keeper ? VIEW_RECORD_KEEPER_GRACE_EPOCHS : VIEW_RECORD_GRACE_EPOCHS;
+        if (epoch - r->used < grace) {
             t->orphans[kept++] = index;
             continue;
         }
