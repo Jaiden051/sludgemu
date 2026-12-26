@@ -11,6 +11,10 @@
 #include "hle/xgameruntime/text_entry.h"
 #include "hle/xgameruntime/user.h"
 
+#ifdef SLUDGE_RECORD_PROFILE
+extern "C" int __llvm_profile_write_file(void); // see CMakeLists.txt
+#endif
+
 #define MIN_CLIENT_WIDTH 320
 #define MIN_CLIENT_HEIGHT 180
 
@@ -242,6 +246,9 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             prof_dump_summary("window_destroy");
             // Overlay resources are process-lifetime (gpu/overlay.cpp): exiting now is their teardown.
             log_shutdown();
+#ifdef SLUDGE_RECORD_PROFILE
+            __llvm_profile_write_file(); // ExitProcess skips the runtime's own exit handler
+#endif
             ExitProcess(0);
         }
         break;

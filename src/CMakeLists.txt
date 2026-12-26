@@ -262,6 +262,8 @@ set(SLUDGE_RUNTIME_SOURCES
     gpu/pt_watch_map.h
     gpu/page_entries.h
     gpu/page_entries.cpp
+    gpu/page_origins.h
+    gpu/page_origins.cpp
     gpu/page_write.h
     gpu/page_write.cpp
     gpu/compiler_prime.h

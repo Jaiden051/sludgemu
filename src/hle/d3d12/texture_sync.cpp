@@ -2109,6 +2109,8 @@ static bool unrestricted_copy_pitch() {
 
 #define TILE_BITMAP_WORDS 64
 #define MAX_UPLOADS      256
+#define UPLOAD_PARTS      4u   // threads that record a batch at most
+#define UPLOAD_PART_MIN   256u // copies worth a thread
 
 // O(1) generation-stamped pointer set for keep_source() under g_sync.lock.
 #define SRC_SET_SLOTS 4096u
@@ -3651,7 +3653,7 @@ static TxExtentRef s_extents[MAX_UPLOADS * 16];           // planned copies' ext
 static LinearMipCopy s_linear_mips[MAX_UPLOADS * 16];     // under g_sync.lock
 static Load s_loads[MAX_UPLOADS];                         // under g_sync.lock
 static DirectLinearLoad s_direct_linear[MAX_UPLOADS];     // under g_sync.lock
-static D3D12_TEXTURE_BARRIER s_tex_barriers[MAX_UPLOADS]; // under g_sync.lock
+static D3D12_TEXTURE_BARRIER s_tex_barriers[2][MAX_UPLOADS]; // before and after, under g_sync.lock
 
 static void scratch_barrier(ID3D12GraphicsCommandList8* list, ID3D12Resource* buffer,
                             D3D12_BARRIER_SYNC sync_before, D3D12_BARRIER_ACCESS before,
@@ -3825,6 +3827,10 @@ struct UploadListAcquire {
     ID3D12GraphicsCommandList8* list;
     u32 entry;
     bool failed;
+    // The lists of the parts after the first (upload_parts_get), run after `list` in this order.
+    ID3D12GraphicsCommandList8* more[UPLOAD_PARTS * 2 - 1];
+    u32 more_entries[UPLOAD_PARTS * 2 - 1];
+    u32 more_count;
 };
 
 static ID3D12GraphicsCommandList8* upload_list_get(UploadListAcquire* acq) {
@@ -3838,6 +3844,56 @@ static ID3D12GraphicsCommandList8* upload_list_get(UploadListAcquire* acq) {
     if (!acq->list)
         acq->failed = true;
     return acq->list;
+}
+
+// A batch's loads being recorded, some of them by other threads: a burst of streamed textures has thousands
+// of small copies, and the title's submission (often its frame) waits until all are recorded. Each part
+// detiles into one list and copies into another, all parts' detiling running first, as in a single list.
+struct UploadPart {
+    u32 first, end; // in s_loads
+    ID3D12GraphicsCommandList8* detile;
+    ID3D12GraphicsCommandList8* copy; // the same one if there is a single part
+};
+
+static struct {
+    UploadPart parts[UPLOAD_PARTS];
+    u32 count;
+    volatile LONG next;
+    volatile LONG closed; // a failure to close a part's list
+    GpuRing* scratch;
+    GpuRing* staging; // null for batches with no staged copies
+    u64 base, staged_base;
+    bool detiles;
+    D3D12_BARRIER_GROUP before[2], after[2];
+    u32 group_count;
+} s_recording; // under g_sync.lock
+
+static GpuListPool s_part_pools[UPLOAD_PARTS * 2 - 1]; // a pool has one list recording; under g_sync.lock
+
+static void upload_parts_discard(UploadListAcquire* acq) {
+    for (u32 i = 0; i < acq->more_count; i++)
+        gpu_list_pool_discard(&s_part_pools[i], acq->more_entries[i]);
+    acq->more_count = 0;
+}
+
+// The lists for `parts` parts of a batch besides acq->list, which its caller has. False without them.
+static bool upload_parts_get(UploadListAcquire* acq, u32 parts) {
+    if (!acq->pool) // the caller submits its one list itself
+        return false;
+    u64 completed = gpu_queue_completed(acq->slot);
+    while (acq->more_count < parts * 2 - 1) {
+        GpuListPool* pool = &s_part_pools[acq->more_count];
+        pool->type = acq->pool->type;
+        pool->name = "texture upload parts";
+        ID3D12GraphicsCommandList8* list =
+            gpu_list_pool_begin(pool, completed, &acq->more_entries[acq->more_count]);
+        if (!list) {
+            upload_parts_discard(acq);
+            return false;
+        }
+        acq->more[acq->more_count++] = list;
+    }
+    return true;
 }
 
 // The uploads record_uploads cleared dirty for the list being recorded, with the masks it
@@ -4603,6 +4659,8 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
     }
     if (list) {
         HRESULT hr = list->Close();
+        if (SUCCEEDED(hr) && acq.more_count)
+            hr = s_recording.closed;
         if (FAILED(hr)) {
             if (!gpu_device_lost(hr))
                 LOG_E("d3d12", "texture uploads: cannot close list (0x%08lx)", (unsigned long)hr);
@@ -4611,6 +4669,7 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
             rollback_recorded_locked(&s_rollback);
             hit_limit = true;
             gpu_list_pool_discard(lists, acq.entry);
+            upload_parts_discard(&acq);
             recorded = false;
             list = nullptr;
             close_failed = true;
@@ -4640,19 +4699,24 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
                 prof_record(PROF_UPLOADS_PT_SUBMIT, prof_qpc_to_us(prof_now_qpc() - pt0), 0, "d3d12",
                             "UploadsPTSubmit");
         }
-        ID3D12CommandList* cmd_lists[1] = {list};
+        ID3D12CommandList* cmd_lists[UPLOAD_PARTS * 2] = {list};
+        u32 list_count = recorded ? 1 + acq.more_count : 0;
+        for (u32 i = 1; i < list_count; i++)
+            cmd_lists[i] = acq.more[i - 1];
         u64 exec_num;
         if (read_pt) {
             gpu_page_tables_read_begin();
             gpu_page_tables_wait_submitted(queue);
-            exec_num = gpu_queue_execute(queue, slot, 1, cmd_lists);
+            exec_num = gpu_queue_execute(queue, slot, list_count, cmd_lists);
             gpu_page_tables_read_end();
         } else {
-            exec_num = gpu_queue_execute(queue, slot, recorded ? 1 : 0, cmd_lists);
+            exec_num = gpu_queue_execute(queue, slot, list_count, cmd_lists);
         }
         *number = exec_num;
         if (recorded)
             gpu_list_pool_submitted(lists, acq.entry, exec_num);
+        for (u32 i = 1; i < list_count; i++)
+            gpu_list_pool_submitted(&s_part_pools[i - 1], acq.more_entries[i - 1], exec_num);
     }
     if (on_tile_queue) {
         u64 fin0 = prof ? prof_now_qpc() : 0;
@@ -4695,6 +4759,156 @@ bool texture_sync_submit(ID3D12CommandQueue* queue, u32 slot, u64* number, GpuLi
         prof_record(PROF_TS_EXEC_CLOSE, prof_qpc_to_us((ts6 - ts4) - unmap_post_ticks), sources->count);
     }
     return recorded;
+}
+
+// Copies what a part's loads read from staging there.
+static u64 stage_part(const UploadPart& part) {
+    if (!s_recording.staging)
+        return 0;
+    u8* staged = s_recording.staging->mapped + s_recording.staged_base;
+    u64 bytes = 0;
+    for (u32 l = part.first; l < part.end; l++) {
+        const Load& ld = s_loads[l];
+        for (u32 k = 0; k < ld.count; k++) {
+            const SubresourceCopy& c = s_copies[ld.first + k];
+            // Through mem_copy_mapped only: memory may be unmapped meanwhile, and pages never written read
+            // as zeros without being backed.
+            if (ld.linear_direct) {
+                u8* dst = staged + c.offset;
+                const u8* src = (const u8*)(ld.entry->start + c.src_offset);
+                u64 size = (u64)(c.block_rows - 1) * c.src_pitch + c.row_bytes;
+                if (c.src_pitch == c.row_pitch)
+                    mem_copy_mapped(dst, src, size, true, false);
+                else
+                    mem_copy_mapped_2d(dst, c.row_pitch, src, c.src_pitch, c.row_bytes, c.block_rows, true,
+                                       false);
+                bytes += size;
+            } else if (c.src_len && c.staged_off != ~0ull) {
+                // Group leads carry the run length: each staged group is copied once, at its head.
+                mem_copy_mapped(staged + c.staged_off, (const void*)(ld.entry->start + c.src_off), c.src_len,
+                                !ld.entry->resource->reserved, false);
+                bytes += c.src_len;
+            }
+        }
+    }
+    if (bytes)
+        mem_wc_fence();
+    return bytes;
+}
+
+// Detiles a part's swizzled loads into the scratch ring.
+static void detile_part(const UploadPart& part) {
+    ID3D12GraphicsCommandList8* list = part.detile;
+    if (!s_recording.detiles || !gpu_untile_begin(list))
+        return;
+    u64 scratch = s_recording.scratch->address + s_recording.base;
+    u64 bound_source = 0;
+    bool mixed_bound = false;
+    for (u32 l = part.first; l < part.end; l++) {
+        const Load& ld = s_loads[l];
+        if (ld.linear_direct)
+            continue;
+        u32 mips = desktop_mips(ld.entry->resource);
+        for (u32 k = 0; k < ld.count; k++) {
+            const SubresourceCopy& c = s_copies[ld.first + k];
+            ConsoleSubresourceAddressing a = ld.entry->addressing[c.slice * mips + c.mip];
+            a.base -= c.src_off; // the source starts there (at or before the base)
+            if (c.mixed != ~0u) {
+                const MixedGroup& mg = s_mixed_groups[c.mixed];
+                // The plan validated the pipeline and the runs: either failing now is an
+                // invariant violation, and silently dropping the copy would leave the
+                // texture marked loaded with stale contents.
+                if (!mixed_bound) {
+                    if (!gpu_untile_mixed_begin(list))
+                        FATAL("mixed detile pipeline unavailable after an accepted plan");
+                    mixed_bound = true;
+                }
+                if (!gpu_untile_dispatch_mixed(list, mg.runs, mg.count, a, scratch + c.offset,
+                                               (u32)c.row_pitch, (u32)c.slice_pitch))
+                    FATAL("mixed detile rejected its planned runs");
+                continue;
+            }
+            if (mixed_bound) {
+                gpu_untile_begin(list); // the single-source pipeline and its binding
+                bound_source = 0;
+                mixed_bound = false;
+            }
+            // Per-copy source: its group starts at src_off in the source its copies share.
+            u64 src_addr = c.src_addr ? c.src_addr
+                                      : s_recording.staging->address + s_recording.staged_base + c.staged_off;
+            gpu_untile_dispatch(list, src_addr, a, scratch + c.offset, (u32)c.row_pitch, (u32)c.slice_pitch,
+                                &bound_source);
+        }
+    }
+}
+
+// Copies a load into its texture, detiled from scratch or straight from staging.
+static void copy_load(ID3D12GraphicsCommandList8* list, const Load& ld) {
+    u32 mips = desktop_mips(ld.entry->resource);
+    DXGI_FORMAT format = upload_format(ld.entry->resource->desc.Format);
+    ID3D12Resource* buffer = ld.linear_direct ? s_recording.staging->buffer : s_recording.scratch->buffer;
+    u64 base = ld.linear_direct ? s_recording.staged_base : s_recording.base;
+    for (u32 k = 0; k < ld.count; k++) {
+        const SubresourceCopy& c = s_copies[ld.first + k];
+        D3D12_TEXTURE_COPY_LOCATION dst = {ld.texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        dst.SubresourceIndex = c.mip + c.slice * mips;
+        D3D12_TEXTURE_COPY_LOCATION src = {buffer, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+        src.PlacedFootprint.Offset = base + c.offset;
+        src.PlacedFootprint.Footprint = {format, c.width, c.height, c.depth, (UINT)c.row_pitch};
+        list->CopyTextureRegion(&dst, 0, c.dst_y, 0, &src, nullptr);
+    }
+}
+
+// Records the parts no thread took yet.
+static void CALLBACK record_parts(PTP_CALLBACK_INSTANCE, void*, PTP_WORK) {
+    for (;;) {
+        u32 i = (u32)InterlockedIncrement(&s_recording.next) - 1;
+        if (i >= s_recording.count)
+            return;
+        const UploadPart& part = s_recording.parts[i];
+        u64 t0 = prof_enabled() ? prof_now_qpc() : 0;
+        u64 bytes = stage_part(part);
+        u64 t1 = t0 ? prof_now_qpc() : 0;
+        detile_part(part);
+        if (i == 0)
+            part.copy->Barrier(s_recording.group_count, s_recording.before);
+        for (u32 l = part.first; l < part.end; l++)
+            copy_load(part.copy, s_loads[l]);
+        if (i + 1 == s_recording.count)
+            part.copy->Barrier(s_recording.group_count, s_recording.after);
+        // The driver finishes a list's commands as it closes. The caller closes the first.
+        HRESULT hr = i ? part.detile->Close() : S_OK;
+        if (SUCCEEDED(hr) && s_recording.count > 1)
+            hr = part.copy->Close();
+        if (FAILED(hr))
+            InterlockedExchange(&s_recording.closed, hr);
+        if (t0) {
+            prof_record(PROF_TS_REC_COPY, prof_qpc_to_us(t1 - t0), bytes);
+            prof_record(PROF_TS_REC_CMD, prof_qpc_to_us(prof_now_qpc() - t1), part.end - part.first);
+        }
+    }
+}
+
+// Splits the first `load_count` loads (`copy_count` copies) into parts of about as many copies each, with
+// lists of their own if there are several.
+static void split_loads(UploadListAcquire* acq, u32 load_count, u32 copy_count, bool single) {
+    u32 parts = single ? 1 : copy_count / UPLOAD_PART_MIN;
+    parts = parts > UPLOAD_PARTS ? UPLOAD_PARTS : parts;
+    if (parts < 2 || !upload_parts_get(acq, parts))
+        parts = 1;
+    u32 load = 0;
+    for (u32 i = 0; i < parts; i++) {
+        UploadPart& part = s_recording.parts[i];
+        part.first = load;
+        while (load < load_count && s_loads[load].first < (u64)copy_count * (i + 1) / parts)
+            load++;
+        part.end = i + 1 == parts ? load_count : load;
+        part.detile = i ? acq->more[i - 1] : acq->list;
+        part.copy = parts > 1 ? acq->more[parts - 1 + i] : acq->list;
+    }
+    s_recording.count = parts;
+    s_recording.next = 0;
+    s_recording.closed = S_OK;
 }
 
 // Records the uploads of marked textures into `acq` (acquiring a list lazily on first recorded command),
@@ -5261,87 +5475,15 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
     }
     if (total)
         keep_source(sources, scratch->buffer);
-    if (staged_total) {
+    if (staged_total)
         keep_source(sources, staging->buffer);
-        for (u32 l = 0; l < load_count; l++) {
-            Load& ld = loads[l];
-            if (ld.linear_direct) {
-                for (u32 k = 0; k < ld.count; k++) {
-                    const SubresourceCopy& c = s_copies[ld.first + k];
-                    u8* dst = staging->mapped + staged_base + c.offset;
-                    const u8* src = (const u8*)(ld.entry->start + c.src_offset);
-                    // Through mem_copy_mapped only: memory may be unmapped meanwhile, and pages never
-                    // written read as zeros without being backed.
-                    if (c.src_pitch == c.row_pitch) {
-                        mem_copy_mapped(dst, src, (u64)(c.block_rows - 1) * c.src_pitch + c.row_bytes, true,
-                                        false);
-                    } else {
-                        mem_copy_mapped_2d(dst, c.row_pitch, src, c.src_pitch, c.row_bytes, c.block_rows,
-                                           true, false);
-                    }
-                }
-            } else {
-                // Group leads carry the run length: each staged group is copied once, at its head.
-                for (u32 k = 0; k < ld.count; k++) {
-                    const SubresourceCopy& c = s_copies[ld.first + k];
-                    if (c.src_len && c.staged_off != ~0ull)
-                        mem_copy_mapped(staging->mapped + staged_base + c.staged_off,
-                                        (const void*)(ld.entry->start + c.src_off), c.src_len,
-                                        !ld.entry->resource->reserved, false);
-                }
-            }
-        }
-        mem_wc_fence();
-    }
-    u64 r_copy = prof ? prof_now_qpc() : 0;
 
-    // Detile swizzled loads into the scratch ring (setting pipeline/root-signature once), then copy all
-    // loads (both detiled from scratch and linear_direct from staging) into textures.
+    // Detile swizzled loads into the scratch ring, then copy all loads (both detiled from scratch and
+    // linear_direct from staging) into textures.
     ID3D12GraphicsCommandList8* list = acq->list;
-    if (total > 0) {
+    if (total > 0)
         scratch_barrier(list, scratch->buffer, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS,
                         D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
-        if (gpu_untile_begin(list)) {
-            u64 bound_source = 0;
-            bool mixed_bound = false;
-            for (u32 l = 0; l < load_count; l++) {
-                const Load& ld = loads[l];
-                if (ld.linear_direct)
-                    continue;
-                u32 mips = desktop_mips(ld.entry->resource);
-                for (u32 k = 0; k < ld.count; k++) {
-                    const SubresourceCopy& c = s_copies[ld.first + k];
-                    ConsoleSubresourceAddressing a = ld.entry->addressing[c.slice * mips + c.mip];
-                    a.base -= c.src_off; // the source starts there (at or before the base)
-                    if (c.mixed != ~0u) {
-                        const MixedGroup& mg = s_mixed_groups[c.mixed];
-                        // The plan validated the pipeline and the runs: either failing now is an
-                        // invariant violation, and silently dropping the copy would leave the
-                        // texture marked loaded with stale contents.
-                        if (!mixed_bound) {
-                            if (!gpu_untile_mixed_begin(list))
-                                FATAL("mixed detile pipeline unavailable after an accepted plan");
-                            mixed_bound = true;
-                        }
-                        if (!gpu_untile_dispatch_mixed(list, mg.runs, mg.count, a,
-                                                       scratch->address + base + c.offset,
-                                                       (u32)c.row_pitch, (u32)c.slice_pitch))
-                            FATAL("mixed detile rejected its planned runs");
-                        continue;
-                    }
-                    if (mixed_bound) {
-                        gpu_untile_begin(list); // the single-source pipeline and its binding
-                        bound_source = 0;
-                        mixed_bound = false;
-                    }
-                    // Per-copy source: its group starts at src_off in the source its copies share.
-                    u64 src_addr = c.src_addr ? c.src_addr : staging->address + staged_base + c.staged_off;
-                    gpu_untile_dispatch(list, src_addr, a, scratch->address + base + c.offset, (u32)c.row_pitch,
-                                        (u32)c.slice_pitch, &bound_source);
-                }
-            }
-        }
-    }
     bool has_dup_tex = false;
     if (load_count > 1) {
         dup_set_begin_locked();
@@ -5352,6 +5494,12 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
             }
         }
     }
+    s_recording.scratch = scratch;
+    s_recording.staging = staged_total ? staging : nullptr;
+    s_recording.base = base;
+    s_recording.staged_base = staged_base;
+    s_recording.detiles = total > 0;
+    split_loads(acq, load_count, copy_count, has_dup_tex);
     if (!has_dup_tex) {
         D3D12_BUFFER_BARRIER pre_buf = {D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                                         D3D12_BARRIER_SYNC_COPY,
@@ -5363,9 +5511,8 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
         D3D12_BARRIER_SYNC pre_sync = dedicated_queue ? D3D12_BARRIER_SYNC_COPY : D3D12_BARRIER_SYNC_ALL;
         D3D12_BARRIER_ACCESS pre_access =
             dedicated_queue ? D3D12_BARRIER_ACCESS_COPY_DEST : D3D12_BARRIER_ACCESS_COMMON;
-        D3D12_TEXTURE_BARRIER* tex_barriers = s_tex_barriers;
         for (u32 l = 0; l < load_count; l++) {
-            D3D12_TEXTURE_BARRIER& b = tex_barriers[l];
+            D3D12_TEXTURE_BARRIER& b = s_tex_barriers[0][l];
             b = {};
             b.SyncBefore = pre_sync;
             b.SyncAfter = D3D12_BARRIER_SYNC_COPY;
@@ -5376,7 +5523,7 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
             b.pResource = loads[l].texture;
             b.Subresources.IndexOrFirstMipLevel = 0xFFFFFFFF;
         }
-        D3D12_BARRIER_GROUP pre_groups[2] = {};
+        D3D12_BARRIER_GROUP* pre_groups = s_recording.before;
         u32 pre_n = 0;
         if (total > 0) {
             pre_groups[pre_n].Type = D3D12_BARRIER_TYPE_BUFFER;
@@ -5386,28 +5533,8 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
         }
         pre_groups[pre_n].Type = D3D12_BARRIER_TYPE_TEXTURE;
         pre_groups[pre_n].NumBarriers = load_count;
-        pre_groups[pre_n].pTextureBarriers = tex_barriers;
+        pre_groups[pre_n].pTextureBarriers = s_tex_barriers[0];
         pre_n++;
-        list->Barrier(pre_n, pre_groups);
-
-        for (u32 l = 0; l < load_count; l++) {
-            const Load& ld = loads[l];
-            const D3D12_RESOURCE_DESC1& d = ld.entry->resource->desc;
-            u32 mips = desktop_mips(ld.entry->resource);
-            DXGI_FORMAT fmt = upload_format(d.Format);
-            ID3D12Resource* src_buf = ld.linear_direct ? staging->buffer : scratch->buffer;
-            u64 src_base = ld.linear_direct ? staged_base : base;
-            for (u32 k = 0; k < ld.count; k++) {
-                const SubresourceCopy& c = s_copies[ld.first + k];
-                D3D12_TEXTURE_COPY_LOCATION dst = {ld.texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-                dst.SubresourceIndex = c.mip + c.slice * mips;
-                D3D12_TEXTURE_COPY_LOCATION src = {src_buf, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
-                src.PlacedFootprint.Offset = src_base + c.offset;
-                src.PlacedFootprint.Footprint = {fmt, c.width, c.height, c.depth, (UINT)c.row_pitch};
-                list->CopyTextureRegion(&dst, 0, c.dst_y, 0, &src, nullptr);
-            }
-        }
-
         D3D12_BUFFER_BARRIER post_buf = {D3D12_BARRIER_SYNC_COPY,
                                          D3D12_BARRIER_SYNC_NONE,
                                          D3D12_BARRIER_ACCESS_COPY_SOURCE,
@@ -5419,13 +5546,14 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
         D3D12_BARRIER_ACCESS post_access =
             dedicated_queue ? D3D12_BARRIER_ACCESS_NO_ACCESS : D3D12_BARRIER_ACCESS_COMMON;
         for (u32 l = 0; l < load_count; l++) {
-            D3D12_TEXTURE_BARRIER& b = tex_barriers[l];
+            D3D12_TEXTURE_BARRIER& b = s_tex_barriers[1][l];
+            b = s_tex_barriers[0][l];
             b.SyncBefore = D3D12_BARRIER_SYNC_COPY;
             b.SyncAfter = post_sync;
             b.AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST;
             b.AccessAfter = post_access;
         }
-        D3D12_BARRIER_GROUP post_groups[2] = {};
+        D3D12_BARRIER_GROUP* post_groups = s_recording.after;
         u32 post_n = 0;
         if (total > 0) {
             post_groups[post_n].Type = D3D12_BARRIER_TYPE_BUFFER;
@@ -5435,10 +5563,21 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
         }
         post_groups[post_n].Type = D3D12_BARRIER_TYPE_TEXTURE;
         post_groups[post_n].NumBarriers = load_count;
-        post_groups[post_n].pTextureBarriers = tex_barriers;
+        post_groups[post_n].pTextureBarriers = s_tex_barriers[1];
         post_n++;
-        list->Barrier(post_n, post_groups);
+        s_recording.group_count = post_n;
+
+        static PTP_WORK s_helpers; // nullptr if it can't be had: this thread records every part
+        if (s_recording.count > 1 && !s_helpers)
+            s_helpers = CreateThreadpoolWork(record_parts, nullptr, nullptr);
+        for (u32 i = 1; i < s_recording.count && s_helpers; i++)
+            SubmitThreadpoolWork(s_helpers);
+        record_parts(nullptr, nullptr, nullptr);
+        if (s_recording.count > 1 && s_helpers)
+            WaitForThreadpoolWorkCallbacks(s_helpers, TRUE); // those not started have nothing left to do
     } else {
+        stage_part(s_recording.parts[0]);
+        detile_part(s_recording.parts[0]);
         if (total > 0) {
             scratch_barrier(list, scratch->buffer, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
                             D3D12_BARRIER_ACCESS_UNORDERED_ACCESS, D3D12_BARRIER_SYNC_COPY,
@@ -5446,21 +5585,8 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
         }
         for (u32 l = 0; l < load_count; l++) {
             const Load& ld = loads[l];
-            const D3D12_RESOURCE_DESC1& d = ld.entry->resource->desc;
-            u32 mips = desktop_mips(ld.entry->resource);
-            ID3D12Resource* src_buf = ld.linear_direct ? staging->buffer : scratch->buffer;
-            u64 src_base = ld.linear_direct ? staged_base : base;
             texture_barrier(list, ld.texture, true, dedicated_queue);
-            for (u32 k = 0; k < ld.count; k++) {
-                const SubresourceCopy& c = s_copies[ld.first + k];
-                D3D12_TEXTURE_COPY_LOCATION dst = {ld.texture, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
-                dst.SubresourceIndex = c.mip + c.slice * mips;
-                D3D12_TEXTURE_COPY_LOCATION src = {src_buf, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
-                src.PlacedFootprint.Offset = src_base + c.offset;
-                src.PlacedFootprint.Footprint = {upload_format(d.Format), c.width, c.height, c.depth,
-                                                 (UINT)c.row_pitch};
-                list->CopyTextureRegion(&dst, 0, c.dst_y, 0, &src, nullptr);
-            }
+            copy_load(list, ld);
             texture_barrier(list, ld.texture, false, dedicated_queue);
         }
         if (total > 0) {
@@ -5483,8 +5609,6 @@ static bool record_uploads(UploadListAcquire* acq, TextureUploadSources* sources
             prof_record(PROF_TS_SCAN_WATCH, prof_qpc_to_us(scan_watch));
         prof_record(PROF_TS_REC_STAGE, prof_qpc_to_us(r2 - r1), total + staged_total);
         prof_record(PROF_TS_REC_ALLOC, prof_qpc_to_us(r_alloc - r1), total + staged_total);
-        prof_record(PROF_TS_REC_COPY, prof_qpc_to_us(r_copy - r_alloc), staged_total);
-        prof_record(PROF_TS_REC_CMD, prof_qpc_to_us(r2 - r_copy), copy_count);
     }
     return true;
 }

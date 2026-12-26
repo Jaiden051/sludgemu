@@ -5,6 +5,8 @@
 #include "gpu/upload_attempt.h"
 
 #define RING_MIN_SIZE MiB(16)
+// The parts an upload ring grows by: a batch of texture uploads or page copies, 32 MiB and a little, fits.
+#define RING_PART_SIZE MiB(40)
 // A ring this large means the GPU is far behind the submissions using it (or blocked on later work).
 #define RING_LARGE_SIZE MiB(256)
 
@@ -129,8 +131,12 @@ static bool create(GpuRing* r, u64 size) {
         return false;
     }
     gpu_set_name(buffer, "GPU ring (%llu MiB)", size >> 20);
-    if (r->buffer)
+    if (r->buffer && r->upload) {
+        r->next = new GpuRing(*r);
+        ring_space_reset(&r->space, 0);
+    } else if (r->buffer) {
         retire_buffer(r); // what was handed out from it is kept alive by its users' references
+    }
     u32 kind = in_local ? 0 : 1;
     InterlockedAdd64(&g_ring_current[kind], (s64)size);
     count_buffer(buffer, kind, size);
@@ -152,6 +158,55 @@ static u64 ring_floor(const GpuRing* r, u64 now, u64 least) {
     return r->floor_size > least ? r->floor_size : least;
 }
 
+static bool take_from(GpuRing* p, u64 done, u64 bytes, u64 alignment, u64* offset) {
+    ring_space_reclaim(&p->space, done);
+    return ring_space_take(&p->space, bytes, alignment, offset);
+}
+
+// gpu_ring_alloc for upload rings that have a buffer.
+static bool alloc_upload(GpuRing* r, u64 bytes, u64 alignment, u64* offset) {
+    u64 size = ALIGN_UP(bytes, MiB(1));
+    if (RING_PART_SIZE > size)
+        size = RING_PART_SIZE;
+    for (;;) {
+        u64 done = gpu_queue_completed(r->slot);
+        if (take_from(r, done, bytes, alignment, offset))
+            return true;
+        u64 total = r->space.size;
+        u64 oldest = r->space.count ? r->space.uses[r->space.first].submission : 0;
+        for (GpuRing* p = r->next; p; p = p->next) {
+            if (take_from(p, done, bytes, alignment, offset)) { // the ring's owner reads it from `r`
+                GpuRing part = *p;
+                p->in_local = r->in_local;
+                p->buffer = r->buffer;
+                p->mapped = r->mapped;
+                p->address = r->address;
+                p->space = r->space;
+                r->in_local = part.in_local;
+                r->buffer = part.buffer;
+                r->mapped = part.mapped;
+                r->address = part.address;
+                r->space = part.space;
+                return true;
+            }
+            total += p->space.size;
+            u64 used_by = p->space.count ? p->space.uses[p->space.first].submission : 0;
+            if (used_by && (!oldest || used_by < oldest))
+                oldest = used_by;
+        }
+        // Non-blocking internal queues (page tables, tile queue) never wait on title queues, so waiting for
+        // their oldest in-flight submission before growing past soft_cap avoids multi-GiB upload rings
+        // without any deadlock risk. On title queues it could wait for work that waits for the caller's
+        // thread to submit more.
+        if (!r->soft_cap || total + size <= r->soft_cap || !oldest) {
+            if (total + size >= RING_LARGE_SIZE)
+                LOG_W("gpu", "a GPU ring grows to %llu MiB: its queue is far behind", (total + size) >> 20);
+            return create(r, size) && ring_space_take(&r->space, bytes, alignment, offset);
+        }
+        gpu_queue_wait(r->slot, oldest);
+    }
+}
+
 bool gpu_ring_alloc(GpuRing* r, u64 bytes, u64 alignment, u64* offset) {
     if (!r->buffer) {
         u64 least = ALIGN_UP(bytes, MiB(1));
@@ -160,21 +215,11 @@ bool gpu_ring_alloc(GpuRing* r, u64 bytes, u64 alignment, u64* offset) {
         if (!create(r, ring_floor(r, GetTickCount64(), least)))
             return false;
     }
+    if (r->upload)
+        return alloc_upload(r, bytes, alignment, offset);
     ring_space_reclaim(&r->space, gpu_queue_completed(r->slot));
     if (ring_space_take(&r->space, bytes, alignment, offset))
         return true;
-    // Non-blocking internal queues (page tables, tile queue) never wait on title queues, so waiting for
-    // their oldest in-flight submission before growing past soft_cap avoids multi-GiB upload rings and
-    // CreateCommittedResource stalls on 16 GiB hosts without any deadlock risk.
-    if (r->soft_cap && (r->space.size >= r->soft_cap || ring_space_in_use(&r->space) + bytes > r->soft_cap)) {
-        while (r->space.count && r->space.uses[r->space.first].submission) {
-            u64 oldest = r->space.uses[r->space.first].submission;
-            gpu_queue_wait(r->slot, oldest);
-            ring_space_reclaim(&r->space, gpu_queue_completed(r->slot));
-            if (ring_space_take(&r->space, bytes, alignment, offset))
-                return true;
-        }
-    }
     // Waiting for the GPU to finish older regions could wait for work that waits for the caller's
     // thread to submit more: grow instead, to what is in flight and the request (they stay in the old
     // buffer, so the new one holds them again once the work settles). ring_space_grown_size bases
@@ -213,7 +258,38 @@ bool gpu_ring_alloc_serial_scratch(GpuRing* r, u64 bytes, u64 alignment, u64* of
 }
 
 void gpu_ring_submitted(GpuRing* r, u64 number) {
-    ring_space_submitted(&r->space, number);
+    for (; r; r = r->next)
+        ring_space_submitted(&r->space, number);
+}
+
+// gpu_ring_trim for upload rings: a part at most, as giving one back holds up other threads too.
+static void trim_upload(GpuRing* r) {
+    u64 done = gpu_queue_completed(r->slot);
+    u64 total = 0;
+    for (GpuRing* p = r; p; p = p->next)
+        total += p->space.size;
+    auto look = [&](GpuRing* p) {
+        ring_space_reclaim(&p->space, done);
+        bool unused = !p->space.takes && !p->space.count;
+        bool idle = ring_space_look(&p->space, RING_MIN_SIZE) == RING_SPACE_IDLE;
+        return idle || (unused && total > RING_LARGE_SIZE);
+    };
+    bool idle = look(r);
+    GpuRing** gone = nullptr;
+    for (GpuRing** p = &r->next; *p; p = &(*p)->next)
+        if (look(*p))
+            gone = p;
+    if (gone) {
+        GpuRing* p = *gone;
+        LOG_I("gpu", "an unused part of a GPU ring goes (%llu of %llu MiB)", p->space.size >> 20,
+              total >> 20);
+        *gone = p->next;
+        retire_buffer(p);
+        delete p;
+    } else if (idle && !r->next) {
+        LOG_I("gpu", "an idle GPU ring of %llu MiB goes", total >> 20);
+        gpu_ring_release(r);
+    }
 }
 
 void gpu_ring_trim(GpuRing* r) {
@@ -223,6 +299,10 @@ void gpu_ring_trim(GpuRing* r) {
     if (now < r->look_at)
         return;
     r->look_at = now + GPU_RING_LOOK_PERIOD_MS;
+    if (r->upload) {
+        trim_upload(r);
+        return;
+    }
     ring_space_reclaim(&r->space, gpu_queue_completed(r->slot));
     u64 size = ring_space_look(&r->space, RING_MIN_SIZE);
     if (size == RING_SPACE_IDLE) {
@@ -246,6 +326,11 @@ void gpu_ring_trim(GpuRing* r) {
 
 void gpu_ring_release(GpuRing* r) {
     drop_buffer(r);
+    while (GpuRing* p = r->next) {
+        r->next = p->next;
+        retire_buffer(p);
+        delete p;
+    }
     r->floor_size = 0; // an explicit release drops the shrink target too (trim re-sets it after releasing)
     ring_space_reset(&r->space, 0);
 }

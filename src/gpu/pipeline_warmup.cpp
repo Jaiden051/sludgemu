@@ -54,11 +54,12 @@ struct WarmCounts {
     u32 finished, made, reused, bad, skipped, later, unflushed;
 };
 
-// Only pipelines seen in actual work delay launch: dispatched compute first, then drawn graphics. Asked to
-// make everything, the compute pipelines no run dispatched and the undrawn graphics recipes
-// (gpu/pipeline_book.h) follow, and nothing is cut short.
+// Dispatched compute first, then drawn graphics, then the compute pipelines no run dispatched, then the
+// undrawn graphics recipes (gpu/pipeline_book.h) recorded next to drawn ones. Asked to make everything, all
+// undrawn ones, and nothing is cut short.
 struct Warmup {
     bool everything;
+    bool dispatched; // the phase running makes dispatched compute pipelines, which isn't cut short
     LUID adapter;
     bool graphics;         // the phase running
     BookPipeline* entries; // dispatched compute pipelines (list order)
@@ -82,7 +83,7 @@ struct Warmup {
     HWND window;
     bool shown;
     bool closed;
-    u32 cut_from_ms;    // when the graphics phase (the one cut short) began, its programs translated
+    u32 cut_from_ms;    // start of the shared budget after dispatched compute
     bool out_of_time;   // WARM_TITLE_WAIT_MS passed since: the helpers are ended, the title starts
     u32 title_finished; // the progress the window shows (on_tick)
     const wchar_t* display_name;
@@ -305,10 +306,10 @@ static bool on_tick(void* context) {
         }
     }
     // Translating compute programs and making dispatched compute pipelines aren't cut short: the title's
-    // dispatches wait for them (and large ones can exceed title GPU watchdogs). Graphics pipelines are cut
-    // off WARM_TITLE_WAIT_MS after they began, whatever the first took (it would leave them no time on a cold
+    // dispatches wait for them (and large ones can exceed title GPU watchdogs). The others are cut off
+    // WARM_TITLE_WAIT_MS after they began, whatever the first took (it would leave them no time on a cold
     // cache, and the title's first draws all compile in play), and continue next run.
-    if (w->graphics && !w->everything && !w->out_of_time &&
+    if (!w->dispatched && !w->everything && !w->out_of_time &&
         elapsed_ms(w) - w->cut_from_ms >= WARM_TITLE_WAIT_MS) {
         w->out_of_time = true;
         LOG_I("gpu", "pipeline warm-up: the title starts after %u s; the rest waits for the next run",
@@ -827,9 +828,6 @@ static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorde
     count = provide_programs(w, count, &quit);
     if (quit)
         return false;
-    // The time graphics pipelines get is for making them, not for translating their programs after an update.
-    if (w->graphics && !w->out_of_time)
-        w->cut_from_ms = elapsed_ms(w);
     // Rectangle list pipelines' geometry shaders, compiled before the book is held (a compile takes a
     // while): those that can't be had are dropped, the rest compacted in order (on_done finds a recipe
     // by its index in the list).
@@ -1053,7 +1051,7 @@ static bool run_phase(Warmup* w, const wchar_t* exe_path, u32 count, u32 recorde
 
     // Sub-pass 3: Dispatched compute pipelines past the 3 GiB cap, their programs built flat: one helper,
     // one at a time, uncapped.
-    if (!w->graphics && w->again_count && !w->closed) {
+    if (!w->graphics && w->again_count && !w->closed && !w->out_of_time) {
         u32 n = w->again_count;
         for (u32 k = 0; k < n; k++)
             w->entries[k] = flat_entry(w, w->again[k]);
@@ -1133,7 +1131,7 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, b
     // are available, including the actual rectangle geometry shader for recipes that require it.
     for (u32 i = 0; i < recorded; i++)
         recorded_dispatched += (book->pipelines[i].flags & BOOK_DISPATCHED) != 0;
-    u32 recorded_undrawn = everything ? book->undrawn.count : 0;
+    u32 recorded_undrawn = book->undrawn.count;
     w.shader_slots = recorded_recipes + recorded_undrawn;
     if (w.shader_slots)
         w.shaders = (WarmShader*)calloc(w.shader_slots, sizeof(WarmShader));
@@ -1154,11 +1152,11 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, b
         ordered_recipes = 0;
     for (u32 i = 0; i < ordered_recipes; i++)
         w.recipes[i] = book->recipes[order[i]];
-    // The compute pipelines no run dispatched, each of which holds a queue for up to seconds the first time
-    // the title does come to it (a time of day, an effect).
+    // The compute pipelines no run dispatched: large ones hold a queue for seconds each when the title does
+    // come to them (a time of day, an effect), and a start meets many new ones. Only the store gets them.
     u32 ordered_rest = 0;
     BookPipeline* rest = nullptr;
-    u32* rest_order = everything ? (u32*)malloc(((usize)recorded + 1) * sizeof(u32)) : nullptr;
+    u32* rest_order = (u32*)malloc(((usize)recorded + 1) * sizeof(u32));
     if (rest_order)
         ordered_rest = book_warm_order(book, &done, rest_order, true);
     if (ordered_rest)
@@ -1168,12 +1166,14 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, b
     for (u32 i = 0; i < ordered_rest; i++)
         rest[i] = book->pipelines[rest_order[i]];
     free(rest_order);
-    // For each large program and root signature no draw used yet, a pipeline of them.
+    // For large programs and root signatures no draw used yet, a pipeline of them: the title's own then takes
+    // milliseconds, where a first draw waited up to seconds. Not all of them unless asked to: titles create
+    // far more than they draw with, and the driver's cache grows with each.
     u32 ordered_undrawn = 0;
     BookRecipe* undrawn = nullptr;
     u32* undrawn_order = recorded_undrawn ? (u32*)malloc((usize)recorded_undrawn * sizeof(u32)) : nullptr;
     if (undrawn_order)
-        ordered_undrawn = book_undrawn_warm_order(book, &done, undrawn_order);
+        ordered_undrawn = book_undrawn_warm_order(book, &done, undrawn_order, !everything);
     if (ordered_undrawn)
         undrawn = (BookRecipe*)malloc((usize)ordered_undrawn * sizeof(BookRecipe));
     if (!undrawn)
@@ -1206,8 +1206,10 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, b
     g_warmup = &w;
     w.window = create_window();
     bool open = true;
+    w.dispatched = true;
     if (ordered_compute)
         open = run_phase(&w, exe_path, ordered_compute, recorded_dispatched);
+    w.dispatched = false;
     w.cut_from_ms = elapsed_ms(&w);
     // Graphics pipelines immediately after dispatched compute: what isn't made goes on in the next run.
     if (open && ordered_recipes && !w.out_of_time) {
@@ -1216,7 +1218,7 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, b
     }
     WarmCounts c = w.counts[0];
     u32 recipes_left_out = w.graphics ? 0 : ordered_recipes;
-    if (open && ordered_rest) {
+    if (open && ordered_rest && !w.out_of_time) {
         w.graphics = false;
         w.entries = rest;
         w.counts[0] = {};
@@ -1225,7 +1227,7 @@ void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, b
     }
     WarmCounts g = w.counts[1];
     BookRecipe* drawn = w.recipes;
-    if (open && ordered_undrawn) {
+    if (open && ordered_undrawn && !w.out_of_time) {
         w.graphics = true;
         w.recipes = undrawn;
         w.counts[1] = {};

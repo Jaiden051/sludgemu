@@ -16,6 +16,7 @@
 #include "gpu/gpu_window.h"
 #include "gpu/list_pool.h"
 #include "gpu/page_entries.h"
+#include "gpu/page_origins.h"
 #include "gpu/page_write.h"
 #include "gpu/pt_watch_map.h"
 #include "gpu/tile_pool.h"
@@ -1570,6 +1571,7 @@ bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* o
     u64 want_end = address + reach;
     if (want_end < address || want_end > segment_end)
         want_end = segment_end;
+    want_end = page_origins_reach_end(address, want_end);
     const volatile u32* entries = g_pt.entries.segments[index];
     u32 first = (u32)((address - segment_base) >> MEM_PAGE_SHIFT);
     u32 last = (u32)((want_end - 1 - segment_base) >> MEM_PAGE_SHIFT);
@@ -2329,6 +2331,7 @@ static void mapping_changed_locked(u64 start, u64 size) {
 }
 
 static void on_mapping_changed(const MemChange* changes, u32 count) {
+    page_origins_mapped(changes, count);
     if (!g_pt.live)
         return;
     AcquireSRWLockExclusive(&g_pt.lock);
@@ -3045,7 +3048,8 @@ static u64 prepare_units(u64* work_ticks, u64* diff_ticks) {
             // so the page goes up again before any work submitted after them, and work submitted before
             // them reads memory the title was still writing on console too.
             GpuAddress w;
-            if ((up.key & FRAME_KEY) && gpu_window_upload_frame((void*)up.host, &w) && w.available >= GPU_TILE_SIZE) {
+            if ((up.key & FRAME_KEY) && gpu_window_open_frame((void*)up.host, &w) &&
+                w.available >= GPU_TILE_SIZE) {
                 up.window = w.buffer;
                 up.window_offset = w.offset;
                 up.staged_bytes = 0;

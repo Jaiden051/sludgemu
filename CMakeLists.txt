@@ -38,6 +38,30 @@ if(SLUDGE_LTO_JOBS)
     add_link_options("$<$<NOT:$<CONFIG:Debug>>:/opt:lldltojobs=${SLUDGE_LTO_JOBS}>")
 endif()
 
+# Profile-guided optimization: cmake/sludgemu.profdata counts how often code ran while titles played, so
+# the compiler inlines and lays out by what runs often. Code changed since simply goes without. To renew it,
+# configure another build folder with -DSLUDGE_RECORD_PROFILE=<folder>, play, close the window, and run its
+# `shader_tool dxil-all` on some hundred dumped shaders, as titles rarely translate any with warm caches.
+# Then merge the .profraw files this leaves and build anew:
+#   llvm-profdata merge -sparse -o cmake/sludgemu.profdata <folder>/*.profraw
+# -sparse leaves out the code that never ran, which is then optimized as usual instead of for size.
+set(SLUDGE_RECORD_PROFILE "" CACHE PATH "Record a profile of optimized builds into this folder")
+# The profile names static functions by file: without the folder, so it fits every checkout.
+add_compile_options("$<$<NOT:$<CONFIG:Debug>>:SHELL:-mllvm -static-func-full-module-prefix=false>")
+if(SLUDGE_RECORD_PROFILE)
+    execute_process(COMMAND ${CMAKE_CXX_COMPILER} /clang:-print-resource-dir
+        OUTPUT_VARIABLE resource_dir OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    add_compile_options("$<$<NOT:$<CONFIG:Debug>>:/clang:-fprofile-generate=${SLUDGE_RECORD_PROFILE}>")
+    add_link_options("$<$<NOT:$<CONFIG:Debug>>:/libpath:${resource_dir}/lib/windows>")
+    link_libraries("$<$<NOT:$<CONFIG:Debug>>:clang_rt.profile-x86_64.lib>")
+    add_compile_definitions("$<$<NOT:$<CONFIG:Debug>>:SLUDGE_RECORD_PROFILE>")
+else()
+    set(profile "${CMAKE_SOURCE_DIR}/cmake/sludgemu.profdata")
+    add_compile_options("$<$<NOT:$<CONFIG:Debug>>:/clang:-fprofile-use=${profile}>")
+    # Changed functions going without is expected: no warning for each.
+    add_compile_options("$<$<NOT:$<CONFIG:Debug>>:SHELL:-mllvm -no-pgo-warn-mismatch>")
+endif()
+
 # Everything targets the AVX2 generation of x86-64 (x86-64-v3: AVX2, FMA, BMI1/2, F16C, LZCNT, MOVBE):
 # titles we run require AVX2, so every machine that runs them has it. The entry point checks it first
 # (src/cpu_check.cpp).

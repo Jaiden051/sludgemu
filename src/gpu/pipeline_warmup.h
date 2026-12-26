@@ -10,8 +10,9 @@
 // title (DXIL can be reloaded after a shrink). Missing inputs are left to the title, as are programs
 // still building when the warm-up stops seeing progress.
 // Compute pipelines dispatched before come first and are never cut short, nor is translating their programs.
-// Graphics pipelines get three minutes from there on (their programs too), the rest waiting for the next
-// run. Compute pipelines that were only created wait for their first dispatch. Helper crashes, hangs
+// Graphics pipelines get three minutes from there on (their programs too), and what is left of them goes to
+// compute pipelines that were only created, then to graphics ones created next to drawn ones; the rest waits
+// for the next run. Helper crashes, hangs
 // and runaway compiles are isolated; a normal driver refusal is recorded as such, so later warm-ups skip
 // it for that driver while the title's process stays free to make it on demand.
 //
@@ -24,7 +25,6 @@
 #include "common/types.h"
 
 // Runs the warm-up (creating the desktop device and opening the shader cache first, as the title would
-// on its first D3D12 call). Returns once it is done. `everything`: makes also the recorded compute
-// pipelines no run has dispatched and the undrawn graphics recipes, and lets nothing wait for the next run. It takes minutes the first time;
-// what is made when its window is closed is kept.
+// on its first D3D12 call). Returns once it is done. `everything`: makes all the undrawn
+// graphics recipes, and lets nothing wait for the next run. What is made when its window is closed is kept.
 void pipeline_warmup_run(const wchar_t* display_name, const wchar_t* exe_path, bool everything);

@@ -103,8 +103,9 @@ void gpu_page_tables_segment_pin(ID3D12Resource* segment_buffer, u64 offset, u64
 
 // Translates an address whose access has no stated size (root descriptors): windows reach the rest of
 // their block anyway; through the page tables, the pages up to `reach` bytes on are mapped too, as far as
-// the title's range goes. With `pin_view`, acquires one exact view_refs pin over the page-table span
-// translated and returns its page-aligned [base, bytes) in `*out_pin_base` / `*out_pin_bytes`.
+// the title's range goes and they can be the same buffer's (page_origins_reach_end). With `pin_view`,
+// acquires one exact view_refs pin over the page-table span translated and returns its page-aligned [base,
+// bytes) in `*out_pin_base` / `*out_pin_bytes`.
 bool gpu_translate_reach(u64 address, u64 reach, GpuAccess access, GpuAddress* out,
                          bool escape_window = false, bool route_pin = false, bool* out_page_table = nullptr,
                          bool pin_view = false, u64* out_pin_base = nullptr, u64* out_pin_bytes = nullptr);

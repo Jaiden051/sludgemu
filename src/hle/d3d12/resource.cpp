@@ -11,6 +11,7 @@
 #include "core/memory.h"
 #include "hle/d3d12/barriers.h"
 #include "hle/d3d12/d3d12_objects.h"
+#include "hle/d3d12/command_list.h"
 #include "hle/d3d12/depth_twins.h"
 #include "hle/d3d12/placed_targets.h"
 #include "hle/d3d12/reserved_pool.h"
@@ -22,6 +23,7 @@
 #include "gpu/formats.h"
 #include "gpu/gpu_ring.h"
 #include "gpu/gpu_window.h"
+#include "gpu/page_origins.h"
 #include "gpu/page_tables.h"
 #include "gpu/rt_structures.h"
 #include "gpu/shader_programs.h"
@@ -810,10 +812,11 @@ static ID3D12Resource* materialize_texture(ConsoleResource* r, bool allow_whole)
 
 // --- depth twins ---------------------------------------------------------------------------------------
 
-// A committed colour texture of format `format` shaped as the depth texture `d`, created in the unordered
-// access layout, which twins stay in outside copies; nullptr (logged) if it can't be made.
-static ID3D12Resource* create_twin_texture(const ConsoleResource* r, const D3D12_RESOURCE_DESC& d, DXGI_FORMAT format,
-                                           const char* what) {
+// A colour texture of format `format` shaped as the depth texture `d`, created in the unordered access
+// layout, which twins stay in outside copies; nullptr (logged) if it can't be made. With `share`, its tiles
+// are shared with the other twins over the title memory of `r` where they can be (see target_tiles.h).
+static ID3D12Resource* create_twin_texture(ConsoleResource* r, const D3D12_RESOURCE_DESC& d,
+                                           DXGI_FORMAT format, const char* what, bool share) {
     D3D12_RESOURCE_DESC1 desc = {};
     desc.Dimension = d.Dimension;
     desc.Width = d.Width;
@@ -825,10 +828,22 @@ static ID3D12Resource* create_twin_texture(const ConsoleResource* r, const D3D12
     desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
+    const D3D12_BARRIER_LAYOUT layout = D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS;
     ID3D12Resource* twin = nullptr;
-    HRESULT hr = gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                                                        D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS, nullptr, nullptr, 0,
-                                                        nullptr, IID_PPV_ARGS(&twin));
+    if (share && target_tiles_eligible(r) && reserved_texture_supported(desc)) {
+        D3D12_RESOURCE_DESC reserved = desc0_from_desc1(desc);
+        reserved.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+        if (SUCCEEDED(gpu_device()->CreateReservedResource2(&reserved, layout, nullptr, nullptr, 0, nullptr,
+                                                            IID_PPV_ARGS(&twin))) &&
+            !target_tiles_add(r, twin, desc, layout, true)) {
+            twin->Release(); // never used
+            twin = nullptr;
+        }
+    }
+    HRESULT hr =
+        twin ? S_OK
+             : gpu_device()->CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc, layout, nullptr,
+                                                      nullptr, 0, nullptr, IID_PPV_ARGS(&twin));
     if (FAILED(hr)) {
         if (!gpu_device_lost(hr))
             LOG_W("d3d12",
@@ -842,10 +857,10 @@ static ID3D12Resource* create_twin_texture(const ConsoleResource* r, const D3D12
     return twin;
 }
 
-// The twins of depth texture `r` (desktop texture `depth`), always whole textures (no tiles shared with
-// other textures: the title's memory holds the depth texture's contents, the twins only what UAVs wrote in
-// between, see depth_twins.h): the twin of the depth texture or its depth plane, returned, and for
-// depth-stencil textures r->stencil_twin and r->twin_through. nullptr if the texture gets none. r->lock held.
+// The twins of depth texture `r` (desktop texture `depth`), which share no tiles with other textures than
+// twins (the title's memory holds the depth texture's contents, the twins only what UAVs wrote in between,
+// see depth_twins.h): the twin of the depth texture or its depth plane, returned, and for depth-stencil
+// textures r->stencil_twin and r->twin_through. nullptr if the texture gets none. r->lock held.
 static ID3D12Resource* create_depth_twins(ConsoleResource* r, ID3D12Resource* depth) {
     D3D12_RESOURCE_DESC d = depth->GetDesc();
     // The console's 16-bit depth with stencil (a 24-bit stand-in on desktop): its shaders write 16-bit steps.
@@ -863,7 +878,7 @@ static ID3D12Resource* create_depth_twins(ConsoleResource* r, ID3D12Resource* de
                   d.SampleDesc.Count > 1 ? "multisampled" : "such", r->desc.Format);
         return nullptr;
     }
-    ID3D12Resource* twin = create_twin_texture(r, d, plane_format, "UAV twin");
+    ID3D12Resource* twin = create_twin_texture(r, d, plane_format, "UAV twin", true);
     if (!twin || stencil_format == DXGI_FORMAT_UNKNOWN) {
         if (twin)
             depth_twins_count(DEPTH_TWIN_MADE);
@@ -874,7 +889,8 @@ static ID3D12Resource* create_depth_twins(ConsoleResource* r, ID3D12Resource* de
     ID3D12Resource* stencil = nullptr;
     ID3D12Resource* through = nullptr;
     if (depth_twin_through_layout(gpu_device(), d, twin->GetDesc(), &layout)) {
-        stencil = create_twin_texture(r, d, stencil_format, "stencil plane UAV twin");
+        // Not shared: its tiles would be named by the pages the depth plane's twin takes.
+        stencil = create_twin_texture(r, d, stencil_format, "stencil plane UAV twin", false);
         D3D12_RESOURCE_DESC1 b = {};
         b.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
         b.Width = layout.size;
@@ -1093,6 +1109,9 @@ bool console_resource_buffer_cached(const ConsoleResource* r, GpuAccess access, 
 
 static void resource_destroy(void* object) {
     ConsoleResource* r = (ConsoleResource*)object;
+    if (r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+        page_origins_remove_texture(r->gpu_address, r->console_bytes, r->origin_time))
+        console_root_views_changed(r->gpu_address, r->console_bytes);
     if (r->shared_backing) {
         console_release(r->shared_backing);
         r->shared_backing = nullptr;
@@ -1309,6 +1328,8 @@ static ConsoleResource* new_resource(u64 gpu_address, const D3D12_RESOURCE_DESC1
         r->sync_tracks = texture_sync_tracks(r->desc);
         r->loses_uav = !r->sync_tracks && console_texture_loses_uav(r->desc);
     }
+    if (r->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER)
+        r->origin_time = page_origins_add_texture(gpu_address, r->console_bytes);
     if (placed_view)
         r->view_first_mip = 0xFFFFFFFFu;
     if (r->sync_tracks && !shared_backing)

@@ -660,6 +660,7 @@ struct ConsoleResource {
     // Render target, depth and UAV textures: the desktop texture is reserved, its tiles shared with
     // textures over the same title memory (hle/d3d12/target_tiles.h).
     struct TargetTexture* target;
+    struct TargetTexture* twin_target; // depth_twin's, shared with other twins over the same title memory
     GpuSlots slots; // the desktop texture is small, placed in these slots of the tile pool
     u32 run_first;  // the desktop texture is placed in run_count tiles of the tile pool from this one on
     u32 run_count;  // (0: it isn't)
@@ -683,6 +684,7 @@ struct ConsoleResource {
     u32 texture_index;
     u64 desktop_bytes;
     u64 console_bytes;
+    u32 origin_time; // textures': from page_origins_add_texture
 
     bool placed_view; // made for views of placed memory, never seen by the title (console_placed_texture)
     // A texture whose contents come from title memory (texture_sync_tracks) that GPU copies or resolves wrote
@@ -1234,6 +1236,10 @@ struct ConsolePipelineState {
     ConsolePipelineState* twin;
     ConsolePipelineState* next_listed; // in the list of pipelines later ones can be twins of
     bool listed;
+    // Graphics pipelines without a twin, in creation order, and the formats each was created for.
+    ConsolePipelineState* created_before;
+    ConsolePipelineState* created_after;
+    PipelineOutputs created_for;
     u64 created_us;                    // shader_wait_now_us() at creation, for the log of long waits
     volatile long dispatch_remembered; // compute: dispatched, and remembered for later runs
     volatile long dispatch_book_noted; // compute: BOOK_DISPATCHED noted in the pipeline book

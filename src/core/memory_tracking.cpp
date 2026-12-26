@@ -3194,14 +3194,8 @@ u32 mem_device_writes_finished() {
     return (u32)InterlockedCompareExchange(&g_device.finished, 0, 0);
 }
 
-bool mem_device_writes_pending(u64 base, u64 size) {
-    if (!size || *(volatile u32*)&g_device.addr_groups == 0)
-        return false;
-    u64 end = base + size;
-    if (end < base)
-        end = UINT64_MAX;
+static bool device_writes_pending_locked(u64 base, u64 end) {
     bool pending = false;
-    AcquireSRWLockShared(&g_device.lock);
     if (g_device.all_lo < end && g_device.all_hi > base) {
         for (u32 i = 0; i < g_device.count && !pending; i++) {
             const DeviceWrites& g = g_device.groups[i];
@@ -3210,6 +3204,17 @@ bool mem_device_writes_pending(u64 base, u64 size) {
             pending = span_overlaps(g.addr_iv, g.addr_count, base, end);
         }
     }
+    return pending;
+}
+
+bool mem_device_writes_pending(u64 base, u64 size) {
+    if (!size || *(volatile u32*)&g_device.addr_groups == 0)
+        return false;
+    u64 end = base + size;
+    if (end < base)
+        end = UINT64_MAX;
+    AcquireSRWLockShared(&g_device.lock);
+    bool pending = device_writes_pending_locked(base, end);
     ReleaseSRWLockShared(&g_device.lock);
     return pending;
 }
@@ -3291,6 +3296,56 @@ void mem_poll_device_writes() {
                          g.spans[k].frames ? MEM_DEVICE_WROTE_FRAMES : MEM_DEVICE_WROTE);
         free(g.spans);
     }
+}
+
+// A store that faults meanwhile waits for the range lock, finds its page writable and is retried.
+bool mem_with_writes_held(const void* base, u64 size, void (*fn)(void* context), void* context) {
+    struct Held {
+        u64 start, size;
+        DWORD protection;
+    };
+    SmallList<Held, 16> held;
+    u64 va = (u64)base, end = va + size;
+    AcquireSRWLockExclusive(&g_mem.range_lock);
+    // Don't protect a device destination or let a new write enroll during the open.
+    AcquireSRWLockShared(&g_device.lock);
+    bool pending = device_writes_pending_locked(va, end);
+    while (!pending && va < end) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery((const void*)va, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT)
+            break;
+        u64 stop = (u64)mbi.BaseAddress + mbi.RegionSize;
+        stop = stop < end ? stop : end;
+        DWORD access = mbi.Protect & 0xFF;
+        if (access != PAGE_READONLY && access != PAGE_NOACCESS && access != PAGE_EXECUTE_READ &&
+            access != PAGE_EXECUTE) {
+            DWORD old;
+            DWORD to = access == PAGE_EXECUTE_READWRITE || access == PAGE_EXECUTE_WRITECOPY
+                           ? PAGE_EXECUTE_READ : PAGE_READONLY;
+            if (!VirtualProtect((void*)va, stop - va, to, &old))
+                break;
+            held.push({va, stop - va, old});
+        }
+        va = stop;
+    }
+    bool ready = !pending && va == end;
+    if (ready) {
+        // Nor do stores sent around a watch land.
+        tracking_ranges_changed();
+        FlushProcessWriteBuffers();
+        wait_served_stores(nullptr, 0);
+        fn(context);
+    }
+    for (u32 i = 0; i < held.count; i++) {
+        const Held& h = held.items[i];
+        DWORD old;
+        if (!VirtualProtect((void*)h.start, h.size, h.protection, &old))
+            FATAL("cannot restore write protection at %p after opening a GPU heap (%lu)",
+                  (void*)h.start, GetLastError());
+    }
+    ReleaseSRWLockShared(&g_device.lock);
+    ReleaseSRWLockExclusive(&g_mem.range_lock);
+    return ready;
 }
 
 // --- where frames show -------------------------------------------------------------------------------

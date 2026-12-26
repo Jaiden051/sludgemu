@@ -125,12 +125,6 @@ bool gpu_translate_bound_physical(u64 address, u64 size, bool allow_open_chunk, 
 // permanent (the window lives for the process); offset/desktop_address/available start at `host`.
 bool gpu_window_open_frame(void* host, GpuAddress* out);
 
-// The same for a page upload to copy from: a chunk whose pages keep being asked for gets a window for
-// that alone, as long as the adapter's shared memory budget has room for it. Such a window serves
-// gpu_window_open_frame and this; translations see the chunk as closed, so nothing else comes to be
-// read in place because of it. One caller at a time (the page tables, under their lock).
-bool gpu_window_upload_frame(void* host, GpuAddress* out);
-
 // The window translation already made for `address`, without making one: false if there is none.
 // For a private (own-heap) window the result's buffer is AddRef'd for the caller (release it when
 // done unless permanent); permanent chunk windows need no release. This closes the borrowed-after-

@@ -1580,7 +1580,7 @@ static BOOL CALLBACK init_desktop(PINIT_ONCE, void*, void**) {
     }
 
     // Decoding stands in for the console's hardware decoders. Requests are independent, so they
-    // spread over a few threads.
+    // spread over a few threads, which give way to the title's: they share its cores here.
     u32 threads = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) / 4;
     if (threads < 2)
         threads = 2;
@@ -1591,6 +1591,7 @@ static BOOL CALLBACK init_desktop(PINIT_ONCE, void*, void**) {
         if (!t)
             FATAL("cannot create DirectStorage decoder thread (%lu)", GetLastError());
         SetThreadDescription(t, L"sludgemu dstorage decoder");
+        SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL);
         CloseHandle(t);
     }
     LOG_I("dstorage", "desktop DirectStorage ready, %u decoder threads", threads);

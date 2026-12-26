@@ -344,7 +344,8 @@ static void decode_fixed_state(const u8* ctx, const u8* metadata, PipelineFixedS
 
 static void pipeline_created(ConsolePipelineState* pso);
 struct StreamPipeline;
-static void record_undrawn(ConsolePipelineState* pso, const StreamPipeline& sp);
+static void record_undrawn(ConsolePipelineState* pso);
+static PipelineOutputs stream_outputs(const StreamPipeline& sp);
 
 // ShaderInfo::ps_db_shader_control for a pipeline: alpha to coverage takes pixels away after the program, which
 // the register's kill bit stands for.
@@ -992,9 +993,11 @@ static HRESULT create_stream_pipeline(const StreamPipeline& sp, bool readable, c
                 }
             }
         }
+        if (!compute)
+            pso->created_for = stream_outputs(sp);
         pipeline_created(pso);
         if (pso->translated && !compute)
-            record_undrawn(pso, sp);
+            record_undrawn(pso);
     }
     if (fixed_oom) {
         LOG_W("d3d12", "pipeline state %p from a stream: out of memory interning its fixed state; not created", pso);
@@ -1103,6 +1106,7 @@ HRESULT console_derive_pipeline_state(ConsoleDevice*, void* source, u32 count, c
         new_pipeline_state(src->compute, src->root_signature, src->packet, sizeof(src->packet));
     pso->translated = src->translated;
     pso->mesh = src->mesh;
+    pso->created_for = src->created_for;
     memcpy(pso->programs, src->programs, sizeof(pso->programs));
     if (!src->compute && src->fixed) {
         PipelineFixedState fixed = *src->fixed;
@@ -1435,11 +1439,21 @@ static void variant_arm_stall(PipelineVariant* v) {
 }
 
 static void finish_variant(PipelineVariant* v, ID3D12PipelineState* desktop, ID3D12RootSignature* signature) {
+    // A guess no draw came for yet: the pipeline store and the driver keep what it took to make, not this
+    // process its memory (most are never drawn with).
+    // A speculative failure must not permanently fail a later real draw either.
+    bool let_go = v->guessed;
+    if (let_go && desktop) {
+        desktop->Release();
+        desktop = nullptr;
+    }
     v->signature = signature;
     v->desktop = desktop;
     v->done_us = shader_wait_now_us();
     shader_compile_progress();
-    InterlockedExchange((volatile LONG*)&v->state, desktop ? VARIANT_READY : VARIANT_FAILED);
+    InterlockedExchange((volatile LONG*)&v->state, let_go    ? VARIANT_LET_GO
+                                                   : desktop ? VARIANT_READY
+                                                             : VARIANT_FAILED);
     WakeByAddressAll((void*)&v->state);
     bool stall_cleared = false;
     if (InterlockedExchange(&v->stall_counted, 0) == 1) {
@@ -1835,7 +1849,7 @@ static ID3D12PipelineState* compile_variant(ConsolePipelineState* pso, PipelineV
             driver_ms = isolated_made_ms;
         if (desktop && serialized && pso->compute)
             note_compute_pipeline(pso, serialized, driver_ms);
-        else if (desktop && serialized)
+        else if (desktop && serialized && !v->guessed)
             note_graphics_pipeline(pso, v->outputs, serialized, driver_ms);
         if (admitted)
             pipeline_compile_end(reserve);
@@ -1881,6 +1895,15 @@ static void compute_ahead_done(const ConsolePipelineState* pso);
 #define RECORDING_BANDS 8
 #define AHEAD_BANDS (2 + RECORDING_BANDS)
 
+// A pipeline created next to one a draw waited for (guess_next). Made only while a draw waits; older guesses
+// make room for later ones, unmade.
+#define GUESSES_KEPT 32
+
+struct ColdGuess {
+    ConsolePipelineState* pso; // referenced
+    u8 rect_list;              // the waiting draw's topology, not known at creation
+};
+
 struct ColdCompileJob {
     ColdCompileJob* next;
     ConsolePipelineState* pso; // referenced for the job
@@ -1909,6 +1932,10 @@ static struct {
     bool ahead_ranked_next; // ranked turn: ranked and FIFO lanes alternate when both are pending
     u32 ahead_active;
     u32 max_ahead;
+    u32 threads;
+    ColdGuess guesses[GUESSES_KEPT]; // the latest last
+    u32 guess_count;
+    volatile long draws_waiting;
     bool started;
 } g_cold = {SRWLOCK_INIT, CONDITION_VARIABLE_INIT};
 
@@ -2069,13 +2096,30 @@ static void cold_compile_wake() {
         WakeAllConditionVariable(&g_cold.ready);
 }
 
+// Whether to make a guess now (the caller holds the lock). The frame's draws are recorded one after another
+// behind the one that waits, while its dispatches' pipelines are made side by side: with all of those first,
+// the draws' would only start after them. So guesses share the threads with them.
+static bool cold_guess_ready() {
+    u32 most = g_cold.held_head ? g_cold.threads / 2 : g_cold.threads - 2;
+    return g_cold.guess_count && g_cold.draws_waiting && g_cold.ahead_active < most;
+}
+
+static void build_guess(const ColdGuess& guess);
+
 static DWORD WINAPI cold_worker_main(void*) {
     thread_opt_out_eco_qos();
     for (;;) {
         ColdCompileJob* job = nullptr;
+        ColdGuess guess = {};
         bool is_ahead = false;
         AcquireSRWLockExclusive(&g_cold.lock);
         for (;;) {
+            if (cold_guess_ready()) {
+                guess = g_cold.guesses[--g_cold.guess_count];
+                g_cold.ahead_active++;
+                is_ahead = true;
+                break;
+            }
             if (g_cold.held_head) {
                 job = cold_pop(&g_cold.held_head, &g_cold.held_tail);
                 is_ahead = false;
@@ -2095,17 +2139,20 @@ static DWORD WINAPI cold_worker_main(void*) {
             DWORD wait_ms = (cold_ahead_pending() && g_cold.ahead_active < g_cold.max_ahead) ? 250 : INFINITE;
             SleepConditionVariableSRW(&g_cold.ready, &g_cold.lock, wait_ms, 0);
         }
-        bool more = g_cold.held_head || g_cold.urgent_head || cold_ahead_ready();
+        bool more = g_cold.held_head || g_cold.urgent_head || cold_ahead_ready() || cold_guess_ready();
         ReleaseSRWLockExclusive(&g_cold.lock);
         if (more)
             WakeConditionVariable(&g_cold.ready);
 
-        run_cold_job(job);
+        if (job)
+            run_cold_job(job);
+        else
+            build_guess(guess);
 
         if (is_ahead) {
             AcquireSRWLockExclusive(&g_cold.lock);
             g_cold.ahead_active--;
-            bool wake = cold_ahead_ready();
+            bool wake = cold_ahead_ready() || cold_guess_ready();
             ReleaseSRWLockExclusive(&g_cold.lock);
             if (wake)
                 WakeConditionVariable(&g_cold.ready);
@@ -2120,6 +2167,7 @@ static void cold_compile_init() {
     ShaderSchedule schedule = shader_programs_schedule();
     u32 threads = schedule.workers < 4 ? 4 : schedule.workers;
     g_cold.max_ahead = schedule.background;
+    g_cold.threads = threads;
     u32 made = 0;
     for (u32 i = 0; i < threads; i++) {
         DWORD tid = 0;
@@ -2371,16 +2419,12 @@ static void wait_variant(ConsolePipelineState* pso, PipelineVariant* v, u64 dead
 }
 
 // A new variant a draw needs, built on a worker ahead of other work.
-static PipelineVariant* request_variant(ConsolePipelineState* pso, const PipelineOutputs& key) {
-    bool added;
-    PipelineVariant* v = add_variant(pso, key, 0, &added);
-    if (!added)
-        return v;
+static void queue_variant(ConsolePipelineState* pso, PipelineVariant* v) {
     VariantJob* job = (VariantJob*)malloc(sizeof(VariantJob));
     if (!job || !console_try_add_ref(pso)) {
         free(job);
         finish_variant(v, nullptr, nullptr);
-        return v;
+        return;
     }
     job->pso = pso;
     job->variant = v;
@@ -2389,7 +2433,24 @@ static PipelineVariant* request_variant(ConsolePipelineState* pso, const Pipelin
         free(job);
         finish_variant(v, nullptr, nullptr);
     }
+}
+
+static PipelineVariant* request_variant(ConsolePipelineState* pso, const PipelineOutputs& key) {
+    bool added;
+    PipelineVariant* v = add_variant(pso, key, 0, &added);
+    if (added)
+        queue_variant(pso, v);
     return v;
+}
+
+// A draw uses a variant made as a guess: made again if it was let go, from the pipeline store.
+static void take_guess(ConsolePipelineState* pso, PipelineVariant* v) {
+    v->guessed = false;
+    if (InterlockedCompareExchange((volatile LONG*)&v->state, VARIANT_BUILDING, VARIANT_LET_GO) !=
+        VARIANT_LET_GO)
+        return;
+    InterlockedExchange(&v->build_claimed, 0);
+    queue_variant(pso, v);
 }
 
 // Waits worth knowing about are logged, each once: a pipeline waits at most once per set of formats.
@@ -2479,6 +2540,8 @@ bool console_pipeline_quad_mask_usable(ConsolePipelineState* pso) {
     return false;
 }
 
+static void guess_next(ConsolePipelineState* pso, u8 rect_list);
+
 static ID3D12PipelineState* wait_for_pipeline(ConsolePipelineState* pso, const PipelineOutputs* outputs,
                                               ID3D12RootSignature** signature) {
     ShaderWait wait = {};
@@ -2496,9 +2559,14 @@ static ID3D12PipelineState* wait_for_pipeline(ConsolePipelineState* pso, const P
         v = find_variant(pso, key);
         if (!v)
             v = request_variant(pso, key);
+        // Decide from one observation. A guess can publish LET_GO between a failed
+        // claim and a second state read; either observation must enter the wait path.
+        u32 state = v ? v->state : VARIANT_FAILED;
         if (!v) {
             r = SHADER_WAIT_FAILED;
-        } else if (v->state == VARIANT_BUILDING) {
+        } else if (state == VARIANT_BUILDING || state == VARIANT_LET_GO) {
+            if (!pso->compute)
+                take_guess(pso, v);
             // A dispatch's pipeline is known from now on, as in console_pipeline_request.
             if (pso->compute) {
                 remember_variant(pso, key, true);
@@ -2509,10 +2577,19 @@ static ID3D12PipelineState* wait_for_pipeline(ConsolePipelineState* pso, const P
             v->wanted = true;
             cold_compile_promote(pso, v);
             begin_wait(&wait, &begun, pso->compute);
+            if (!pso->compute) {
+                InterlockedIncrement(&g_cold.draws_waiting);
+                guess_next(pso, key.rect_list);
+            }
             u64 pkey = pso->programs[0] ? pso->programs[0]->key : 0;
             ProfActivityGuard act("wait_pipeline", pkey);
             u64 wt0 = prof_now_qpc();
             wait_variant(pso, v, wait.deadline_us);
+            if (!pso->compute) {
+                take_guess(pso, v); // let go just as this draw, or another that waits, came
+                wait_variant(pso, v, wait.deadline_us);
+                InterlockedDecrement(&g_cold.draws_waiting);
+            }
             prof_record(PROF_WAIT_PIPELINE, prof_qpc_to_us(prof_now_qpc() - wt0), pkey, "wait", "wait_pipeline");
             // Build-ahead completions don't append draw records. Learn the exact formats that
             // actually blocked recording, even when the variant already existed in the book.
@@ -3039,7 +3116,17 @@ static void record_undrawn_job(void* context) {
     free(job);
 }
 
-static void record_undrawn(ConsolePipelineState* pso, const StreamPipeline& sp) {
+static PipelineOutputs stream_outputs(const StreamPipeline& sp) {
+    PipelineOutputs o = {};
+    o.render_target_count = (u8)(sp.targets.NumRenderTargets < 8 ? sp.targets.NumRenderTargets : 8);
+    for (u32 i = 0; i < o.render_target_count; i++)
+        o.render_target_formats[i] = (u8)format_desktop(sp.targets.RTFormats[i]);
+    o.depth_format = (u8)format_desktop(sp.depth_format);
+    o.sample_count = (u8)(sp.sample_count ? sp.sample_count : 1);
+    return o;
+}
+
+static void record_undrawn(ConsolePipelineState* pso) {
     if (pso->twin || pso->programs[2]) // the same as one seen before, or none a recipe can hold
         return;
     UndrawnJob* job = (UndrawnJob*)calloc(1, sizeof(UndrawnJob));
@@ -3048,12 +3135,7 @@ static void record_undrawn(ConsolePipelineState* pso, const StreamPipeline& sp) 
         return;
     }
     job->pso = pso;
-    PipelineOutputs& o = job->outputs;
-    o.render_target_count = (u8)(sp.targets.NumRenderTargets < 8 ? sp.targets.NumRenderTargets : 8);
-    for (u32 i = 0; i < o.render_target_count; i++)
-        o.render_target_formats[i] = (u8)format_desktop(sp.targets.RTFormats[i]);
-    o.depth_format = (u8)format_desktop(sp.depth_format);
-    o.sample_count = (u8)(sp.sample_count ? sp.sample_count : 1);
+    job->outputs = pso->created_for;
     if (!gpu_job_queue_background(record_undrawn_job, job)) {
         console_release(pso);
         free(job);
@@ -3196,6 +3278,7 @@ static u32 add_book_outputs(u64 identity, PipelineOutputs* outputs, u32 count) {
 #define LISTED_BUCKETS 16384 // power of two
 
 static ConsolePipelineState* g_listed[LISTED_BUCKETS];
+static ConsolePipelineState* g_last_created; // the graphics ones, linked in creation order
 static SRWLOCK g_listed_lock = SRWLOCK_INIT;
 
 // The live pipeline equal to `pso`, referenced; or nullptr, and `pso` is listed for later ones.
@@ -3214,6 +3297,12 @@ static ConsolePipelineState* find_twin_or_list(ConsolePipelineState* pso) {
     pso->next_listed = *bucket;
     pso->listed = true;
     *bucket = pso;
+    if (!pso->compute) {
+        pso->created_before = g_last_created;
+        if (g_last_created)
+            g_last_created->created_after = pso;
+        g_last_created = pso;
+    }
     ReleaseSRWLockExclusive(&g_listed_lock);
     return nullptr;
 }
@@ -3227,6 +3316,12 @@ static void unlist_pipeline(ConsolePipelineState* pso) {
         link = &(*link)->next_listed;
     if (*link)
         *link = pso->next_listed;
+    if (pso->created_before)
+        pso->created_before->created_after = pso->created_after;
+    if (pso->created_after)
+        pso->created_after->created_before = pso->created_before;
+    else if (g_last_created == pso)
+        g_last_created = pso->created_before;
     ReleaseSRWLockExclusive(&g_listed_lock);
 }
 
@@ -3247,6 +3342,69 @@ static void queue_prepare(ConsolePipelineState* pso, const PrepareJob& found) {
         console_release(pso);
         free(job);
     }
+}
+
+// A draw waits for a pipeline no earlier run drew with. Titles create a pass's pipelines together, so the
+// draws after it mostly use those created just before and after it, with its root signature. A recording
+// thread finds them missing one at a time, each only once the one before is made: they are made meanwhile,
+// side by side, the nearest first. Titles create far more pipelines than they draw with (on a title's first
+// start, 250 of 35,000 in its first frame), so not before a draw waits.
+#define GUESSES_EITHER_SIDE (GUESSES_KEPT / 2)
+
+static void guess_next(ConsolePipelineState* pso, u8 rect_list) {
+    ColdGuess guesses[GUESSES_KEPT]; // the nearest first, then the latest others there is room for
+    u32 near_count = 0;
+    auto add = [&](ConsolePipelineState* p) {
+        // (Serialized pipelines give no formats.)
+        if (p && p->root_signature == pso->root_signature && !p->variant_store.count &&
+            p->created_for.sample_count && console_try_add_ref(p))
+            guesses[near_count++] = {p, rect_list};
+    };
+    AcquireSRWLockShared(&g_listed_lock);
+    ConsolePipelineState* before = pso->created_before;
+    ConsolePipelineState* after = pso->created_after;
+    for (u32 i = 0; i < GUESSES_EITHER_SIDE; i++) {
+        add(after);
+        add(before);
+        after = after ? after->created_after : nullptr;
+        before = before ? before->created_before : nullptr;
+    }
+    ReleaseSRWLockShared(&g_listed_lock);
+
+    ConsolePipelineState* dropped[GUESSES_KEPT]; // released outside the lock: it may destroy them
+    u32 count = near_count, dropped_count = 0;
+    AcquireSRWLockExclusive(&g_cold.lock);
+    while (g_cold.guess_count) {
+        const ColdGuess& g = g_cold.guesses[--g_cold.guess_count];
+        bool again = false;
+        for (u32 i = 0; i < near_count && !again; i++)
+            again = guesses[i].pso == g.pso;
+        if (again || count == GUESSES_KEPT)
+            dropped[dropped_count++] = g.pso;
+        else
+            guesses[count++] = g;
+    }
+    while (count)
+        g_cold.guesses[g_cold.guess_count++] = guesses[--count];
+    ReleaseSRWLockExclusive(&g_cold.lock);
+    cold_compile_wake();
+    for (u32 i = 0; i < dropped_count; i++)
+        console_release(dropped[i]);
+}
+
+static void build_guess(const ColdGuess& guess) {
+    ConsolePipelineState* pso = guess.pso;
+    if (programs_ready(pso) && desktop_signature_exists(pso)) {
+        PipelineOutputs outputs = pso->created_for;
+        outputs.rect_list = guess.rect_list;
+        bool added;
+        PipelineVariant* v = add_variant(pso, variant_key(pso, &outputs), 0, &added);
+        if (added && !InterlockedExchange(&v->build_claimed, 1)) {
+            v->guessed = !v->wanted;
+            build_variant(pso, v, false, false, false, false);
+        }
+    }
+    console_release(pso);
 }
 
 // A new pipeline: its identity, then the twin it uses, or the variants drawn with that identity
@@ -3282,9 +3440,9 @@ static void pipeline_created(ConsolePipelineState* pso) {
     // compile. A dispatch asking for one requests it (request_variant), and one a queue holds back for
     // gets a compile of its own (console_pipeline_front). Not those the book knows no dispatch of: titles
     // create far more compute pipelines than they use (well over half never run), and each desktop
-    // pipeline holds the driver's compiled code in memory (most of a MiB). The warm-up makes only the
-    // compute pipelines a dispatch used (gpu/pipeline_warmup.cpp), so one no run dispatched is made at its
-    // first dispatch, from the pipeline store when an earlier run kept it there.
+    // pipeline holds the driver's compiled code in memory (most of a MiB). One no run
+    // dispatched is made at its first dispatch, from the pipeline store when the warm-up or an earlier run
+    // kept it there.
     if (!found.count && pso->compute && !pipeline_book_never_dispatched(pso->identity)) {
         found.outputs[0] = variant_key(pso, nullptr);
         found.count = 1;
